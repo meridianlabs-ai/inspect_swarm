@@ -87,7 +87,7 @@ def test_inject_selection_is_validated_and_logged() -> None:
         with pytest.raises(ValueError, match="inject"):
             messages(inject=invalid)  # type: ignore[arg-type]
 
-    @agent
+    @agent(name="injection_test_selection_worker")
     def worker() -> Agent:
         raise AssertionError("construction must not build the members")
 
@@ -124,7 +124,7 @@ def test_inject_selection_is_validated_and_logged() -> None:
 def test_inject_refuses_selected_bridged_members(
     selection: bool | list[str], namespace: bool
 ) -> None:
-    @agent
+    @agent(name="injection_test_bridge_worker")
     def worker() -> Agent:
         raise AssertionError("construction must not build the members")
 
