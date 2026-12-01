@@ -18,6 +18,7 @@ from inspect_ai.model import (
     ModelOutput,
 )
 from inspect_ai.util import suspend_working_limit
+from inspect_ai.util._span import current_agent_span_id
 from pydantic import JsonValue
 
 from ._budget import Lever, MemberContext, SwarmTimeNode
@@ -211,9 +212,15 @@ class MemberGate:
     # Whether callbacks were registered, or the member is persistent, but the member's
     # own loop never reached the gate, so they never ran.
     def unsupervised(self) -> bool:
-        return (self.registered or self.persistent) and not self.reached
+        return (
+            self.registered or self.persistent or self.context.inject
+        ) and not self.reached
 
     def unsupervised_error(self) -> RuntimeError:
+        if self.context.inject:
+            return RuntimeError(
+                f"Member {self.name!r} has automatic message injection, but it never reached a turn boundary of an agent loop."
+            )
         if self.persistent and not self.registered:
             return RuntimeError(
                 f"Member {self.name!r} is persistent, but it never reached a turn boundary of an agent loop, so it could not be held after an answer."
@@ -314,6 +321,7 @@ class MemberGate:
             # the loop returns from the exit it was at, and the member ends
             # `unsubmitted`
             return False
+        self.check_injection_wiring()
         self.record_answer(state.output)
         self.answered = True
         return True
@@ -340,6 +348,8 @@ class MemberGate:
         bound = loop is None
         if bound:
             self.context.turn_loop = channel
+            if self.context.inject:
+                self.context.loop_span = current_agent_span_id()
         elif loop is not channel:
             if not self._turn_closed:
                 # a nested loop inside one of the own loop's turns
@@ -355,6 +365,10 @@ class MemberGate:
             if self._callbacks:
                 raise RuntimeError(
                     f"Member {self.name!r} started a second agent loop after its first one ended. A member with boundary callbacks may run only one agent loop."
+                )
+            if self.context.inject:
+                raise RuntimeError(
+                    f"Member {self.name!r} started a second agent loop after its first one ended. A member with automatic message injection may run only one agent loop."
                 )
             # None for a loop that does not pass its state, so that an earlier loop's
             # state is not kept for this one's output
@@ -405,6 +419,12 @@ class MemberGate:
         error = self._reader_error()
         if error is not None:
             raise error
+
+    def check_injection_wiring(self) -> None:
+        if self.context.inject and self.context.loop is None:
+            raise RuntimeError(
+                f"Member {self.name!r} has automatic message injection and must use swarm_tools() in its own loop."
+            )
 
     # The boundary after a persistent member's answer: the admission (the stop and end
     # checks, background work, the reader rule, then the time limit in the hold), each

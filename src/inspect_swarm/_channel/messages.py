@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeGuard, cast
 
 from inspect_ai.tool import Tool, ToolDef, ToolError, ToolParams
 from pydantic import JsonValue
@@ -97,15 +97,24 @@ class _Messages(Channel):
         rate: tuple[int, float] | None,
         dedupe: bool,
         max_wait: int,
+        inject: bool | tuple[str, ...],
     ) -> None:
         self.storm = StormControls(max_bytes=max_bytes, rate=rate)
         self.max_bytes = max_bytes
         self.max_unread = max_unread
         self.dedupe = dedupe
         self.max_wait = max_wait
+        self.inject = inject
 
     def check(self, roster: Sequence[MemberInfo]) -> None:
         check_member_names(CHANNEL, roster)
+        if isinstance(self.inject, tuple):
+            names = {info.name for info in roster}
+            for name in self.inject:
+                if name not in names:
+                    raise ValueError(
+                        f"messages(): inject names {name!r}, which is not a member of the swarm."
+                    )
 
     def open(self, run: ChannelRun) -> ChannelState | None:
         return MessagesState(self, run)
@@ -121,6 +130,7 @@ def messages(
     rate: tuple[int, float] | list[int | float] | None = (20, 60.0),
     dedupe: bool = True,
     max_wait: int = 120,
+    inject: bool | list[str] = False,
 ) -> Channel:
     """Direct messages between the members of the swarm.
 
@@ -142,22 +152,40 @@ def messages(
         rate: The most messages one member may send in a sliding window of seconds, as `(count, seconds)`; `None` for no limit. A message to several members counts once.
         dedupe: Whether to refuse a message whose text a recipient still has unread from the same sender.
         max_wait: The channel's longest `swarm_wait` in seconds, at least 1. With other channels that wake waits, the longest of theirs applies.
+        inject: Automatically deliver unread messages at native members' own turn boundaries. `False` or `[]` selects none, `True` selects all, and a list selects exact member names after roster expansion. Selected members must use `swarm_tools()` in their own loop.
 
     Returns:
         The channel.
 
     Raises:
-        ValueError: If a bound is below its minimum, or `rate` is not a positive count and a finite, positive window.
+        ValueError: If a bound is below its minimum, `rate` is not a positive count and a finite, positive window, or `inject` is not a boolean or a list of distinct member names.
     """
     check_bound(CHANNEL, "max_bytes", max_bytes, 1)
     check_bound(CHANNEL, "max_unread", max_unread, 1)
     check_bound(CHANNEL, "max_wait", max_wait, 1)
+    given = cast(object, inject)
+    if isinstance(given, bool):
+        selection: bool | tuple[str, ...] = given
+    elif isinstance(given, list):
+        names: list[str] = []
+        for item in cast(list[object], given):
+            if not isinstance(item, str):
+                raise ValueError("messages(): inject must list member names.")
+            if item in names:
+                raise ValueError(f"messages(): inject names {item!r} more than once.")
+            names.append(item)
+        selection = tuple(names)
+    else:
+        raise ValueError(
+            "messages(): inject must be a boolean or a list of member names."
+        )
     return _Messages(
         max_bytes,
         max_unread,
         None if rate is None else check_rate(CHANNEL, rate),
         bool(dedupe),
         max_wait,
+        selection,
     )
 
 
@@ -406,7 +434,7 @@ def builtin_messages(states: Mapping[str, ChannelState]) -> str | None:
 
 
 # Whether a channel is the built-in messages channel, which swarm_bridged_tools() serves.
-def is_builtin_messages(channel: Channel) -> bool:
+def is_builtin_messages(channel: Channel) -> TypeGuard[_Messages]:
     return type(channel) is _Messages
 
 

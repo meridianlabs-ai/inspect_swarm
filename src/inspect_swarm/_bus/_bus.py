@@ -67,7 +67,7 @@ class Caller:
     """The member's name."""
 
     nested: bool
-    """Whether the calling loop is not the member's own, such as a subagent's. The member's own loop is the first in which it resolves `swarm_tools()`, or until then the loop its agent runs directly. An agent run with `run()` from it is nested. A bridged member's CLI is one loop, its own."""
+    """Whether the calling loop is not the member's own, such as a subagent's. With automatic message injection, the turn gate identifies the member's own loop, and callers before it binds are nested. Otherwise the own loop is the first in which it resolves `swarm_tools()`, or until then the loop its agent runs directly. An agent run with `run()` from it is nested. A bridged member's CLI is one loop, its own."""
 
     loop_span_id: str | None
     """The agent span of the calling loop."""
@@ -435,6 +435,12 @@ class SwarmBus:
         # loop binds, the own loop is the one in the member's agent span. A bridged
         # member binds no loop, so its CLI is one loop, its own, whichever of its
         # conversations calls
+        if context.inject:
+            return (
+                context.turn_loop is None
+                or current_agent_channel() is not context.turn_loop
+                or current_agent_span_id() != context.loop_span
+            )
         if context.loop is not None:
             return (
                 current_agent_channel() is not context.loop

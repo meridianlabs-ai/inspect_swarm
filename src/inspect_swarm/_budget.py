@@ -329,14 +329,15 @@ class MemberContext:
     name: str
     # declared, or an inspect_swe agent; recorded in the ledger
     bridged: bool
+    inject: bool = False
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
     span_id: str | None = None
     # the agent channel of the member's own loop, bound by swarm_tools() where it is
     # first resolved, and whether ACP was bound to that channel then
     loop: AgentChannel | None = None
     acp_bound: bool | None = None
-    # the agent span of that loop, recorded at the same binding: the loop whose views
-    # clear a persistent member's news while it is idle
+    # the agent span of that loop, recorded at the gate for injecting members and
+    # otherwise at tool resolution: whose views clear a persistent member's news
     loop_span: str | None = None
     # the agent channel of the loop the turn gate holds: the first loop to reach the
     # gate in the member's own task, which can differ from `loop`

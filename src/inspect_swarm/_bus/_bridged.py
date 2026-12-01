@@ -150,7 +150,7 @@ def _bus(tool: str, channels: Sequence[str]) -> SwarmBus:
     if bus is None or context is None:
         raise ToolError(f"{tool} can only be used by a member of a swarm.")
     # a native member's bridged subagent would be a second reader of its inbox
-    if context.loop is not None:
+    if context.inject or context.loop is not None:
         raise ToolError(
             f"{tool} is for a bridged member; {context.name} uses the swarm's tools from swarm_tools()."
         )

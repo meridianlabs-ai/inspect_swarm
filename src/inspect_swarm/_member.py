@@ -659,6 +659,8 @@ async def _run_member(
                         returned = True
                         status = _returned(gate, result, stopped)
                         requested = status == "stopped"
+                        if gate.reached and not stopped and not requested:
+                            gate.check_injection_wiring()
                     except Exception as ex:
                         cap, owned, foreign = classify_errors(ex, caps, nodes)
                         if foreign is None and cap:

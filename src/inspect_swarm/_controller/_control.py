@@ -417,6 +417,8 @@ class MemberRun:
         name: str,
         share: Sequence[Limit],
         identity: MemberIdentity | None = None,
+        *,
+        inject: bool = False,
     ) -> None:
         self.record = record
         self.name = name
@@ -461,6 +463,7 @@ class MemberRun:
         self.context = MemberContext(
             name,
             bridged=is_bridged(cast(Agent, agent), record.bridged),
+            inject=inject,
         )
         self.lever, self.nodes = member_nodes(record, name, share)
         self.gate = MemberGate(
@@ -605,6 +608,7 @@ class SwarmRun:
         budget: Budget,
         shares: Mapping[str, Sequence[Limit]] | None = None,
         channels: Sequence["Channel"] = (),
+        injecting: frozenset[str] = frozenset(),
         chain: Sequence[FinalName | FinalMode] = ("first",),
         result: ResultSpec | None = None,
         isolation: IsolationSetup | None = None,
@@ -618,7 +622,13 @@ class SwarmRun:
         self._isolation = isolation
         identities = {} if isolation is None else isolation.identities
         self._members = [
-            MemberRun(record, name, self._shares.get(name, ()), identities.get(name))
+            MemberRun(
+                record,
+                name,
+                self._shares.get(name, ()),
+                identities.get(name),
+                inject=name in injecting,
+            )
             for record, name in records
         ]
         # the channel states open here, before any member starts
