@@ -2,7 +2,7 @@
 
 ## Overview
 
-A native member receives unread peer messages at its next eligible turn boundary without calling `read_messages`. Injection is configurable per channel or member; the member's own loop remains its sole reader, with manual reads still available.
+A native member receives unread peer messages at its next eligible turn boundary without calling `read_messages`. The messages channel selects recipients; the member's own loop stays its sole reader, with manual reads available.
 
 This proposes an answer to [communication's open question 2](swarm-communication.md#open-questions): non-interrupting push for native messages-channel members. It is an opt-in exception to the 2026-10-27 no-added-messages decision. The bridged shared-inbox tools contract remains unchanged.
 
@@ -52,16 +52,16 @@ The bus already records the provenance and dependencies of a read (`_bus/_bus.py
 ```python
 team = swarm(
     [
-        member(researcher, name="researcher", inject=True),
-        member(reviewer, name="reviewer", inject=False),
+        member(researcher, name="researcher", count=2),
+        member(reviewer, name="reviewer"),
     ],
-    channels=[messages()],
+    channels=[messages(inject=["researcher-2"])],
 )
 ```
 
-`messages(inject: bool = False)` sets the channel default; `member(inject: bool | None = None)` overrides it, with `None` inheriting. Both are ordinary logged parameters. The Member serializer omits an unset override and retains an explicit `False`; an omitted or null field reconstructs as `None`. The default Member representation is unchanged. A swarm resolves the effective setting once, before opening its channel states.
+`messages(inject: bool | list[str] = False)` logs selection: `False` or `[]` selects none, `True` all resolved members, a list exact expanded names (duplicates ignored). Other values fail. Unlike communication's member-override sketch, channel ownership keeps `Member`, `member()` and their serialization unchanged.
 
-Effective `True` requires the built-in messages channel and a native member. The existing bridged determination, including an explicit `bridged` declaration, applies without inspecting factory internals or invoking deferred factories. Construction refuses an enabled bridged member, naming the member. In a mixed swarm with injection enabled by default, bridged members must override it with `inject=False`. Their existing manual tools, shared inboxes and waiting rules are unaffected.
+`_Messages.check` rejects unknown names at swarm construction. The swarm refuses selected bridged members by name (including `True` in mixed swarms), using existing agent or factory identity and explicit `bridged` declarations without building deferred factories. Unselected bridged members retain manual tools, shared inboxes and waiting rules. Selection resolves once before states open.
 
 ### The reader
 
@@ -141,7 +141,7 @@ Analysts join a commitment to `ModelEvent.input` using the inserted id or harnes
 
 ## Compatibility and migration
 
-Existing experiments retain tools-only defaults. Manual read text, tool reach and evidence are unchanged in those arms. An enabled arm requires a native own-loop reader, not a bridged registration or an agent with only child tools. The new metrics default to zero when reading old logs; old read events without `via` still count as manual. Additional fields in the version-1 producer payload are additive. No dependency floor or other Inspect package change is needed.
+Existing experiments retain tools-only defaults with unchanged manual read text, tool reach and evidence. A selected member requires a native own-loop reader, not a bridged registration or an agent with only child tools. The new metrics default to zero when reading old logs; old read events without `via` still count as manual. Additional fields in the version-1 producer payload are additive. No dependency floor or other Inspect package change is needed.
 
 ## Security
 
@@ -149,7 +149,7 @@ As in [communication's security discussion](swarm-communication.md#security), us
 
 ## Testing
 
-- **Configuration** (`test_api_log.py`, `test_messages_channel.py`, **new** `test_inject.py`): channel defaults and member overrides round-trip with distinct task identities, including explicit false and omitted fields. Enabled members without messages or with effective bridged identity are refused without building deferred factories; mixed and default arms keep their manual behaviour.
+- **Configuration** (`test_api_log.py`, `test_messages_channel.py`, **new** `test_inject.py`): omitted, `False`, `[]` and no-channel arms retain budget, tools, inputs and evidence (including mixed swarms). `True` selects all in native swarms; lists select exact names once, including counted and roster-numbered names. Invalid types, items and unknown names (including unsuffixed counted names) fail. Selected bridged members (namespace or declaration) and `True` in mixed swarms fail at construction without building factories; native-only lists leave others manual. Registry replay preserves selection and eval-arm identifiers; different logged values stay distinct. Member API and serialization stay unchanged.
 - **Own loop** (`test_inject.py`, `test_turn_seam.py`): first-boundary injection precedes tool binding, persists and participates in compaction. React, deepagent and wrapped own-loop tools work; native children, including another span sharing the channel, get only member-reach tools. All bridged-tool calls for an injecting member fail before and after binding, member-reach calls included, without setting `bridge_used`. Never-reached member-produced endings fail, including own limits (setup included) and errors; normal return without wiring (including unsubmitted) fails. Wired, disabled, runtime stop/end, cap, cancellation and pre-call failure controls preserve ordinary outcomes. Second top-level loops and immutable inputs (empty inbox and pending record) fail without new consumption.
 - **Packing and consumption** (`test_messages.py`, `test_inject.py`): maximum UTF-8 payload and envelope, both header and remainder templates, whole-record batching, known reply ids, one batch per cutoff, cap and deduplication, and manual reads before and after commitment retain the existing inbox rules. Failure, stopping or cancellation before commitment leaves records unread; afterward none are requeued. No duplicate read follows a retry or later input.
 - **Turn timing** (`test_turn_seam.py`, `test_inject.py`): first, later and recovery inputs preserve tool-result and operator ordering. Callback arrivals are eligible after success; failed or ending callbacks do not consume. For a member configured with own tools, a boundary-zero append hitting a member limit retains that outcome and leaves records unread. Callback limits/errors keep their outcome; an operator-drain limit after gate return remains a member limit and earlier commitments stay read. After `swarm_wait`, with `preamble=False`, actual inputs contain the fixed read/peer explanation both without a remainder and with a backlog. Peer input does not release initial operator waiting.
@@ -158,7 +158,7 @@ As in [communication's security discussion](swarm-communication.md#security), us
 
 ## Implementation plan
 
-1. **Configuration and reader.** Add logged options and construction validation in `_swarm.py`, `_member.py` and `_channel/messages.py`. Set each effective flag on its `MemberContext` (`_budget.py`) when `_controller/_control.py` constructs member runs and gates, before the bus opens channels. The concrete bus exposes whether any member injects to the built-in messages state; no public `MemberInfo`, `ChannelRun` or `Bus` change. Apply reader, source-exclusivity and separate ending checks in `_seam.py`, `_member.py` and `_bus`. Update the `swarm_tools()`, `Channel.reach` and `Caller.nested` docstrings for enabled gate ownership versus disabled first-resolution and bridged rules. Tests: configuration and own-loop.
+1. **Configuration and reader.** Add selection and roster-name validation in `_channel/messages.py`. Resolve the built-in channel's selection and reject selected bridges in `_swarm.py`, independent of other channels. Set each effective flag on its `MemberContext` (`_budget.py`) when `_controller/_control.py` constructs member runs and gates, before the bus opens channels. The concrete bus exposes whether any member injects to the built-in messages state; no public `MemberInfo`, `ChannelRun` or `Bus` change. Apply reader, source-exclusivity and separate ending checks in `_seam.py`, `_member.py` and `_bus`. Update the `swarm_tools()`, `Channel.reach` and `Caller.nested` docstrings for enabled gate ownership versus disabled first-resolution and bridged rules. Tests: configuration and own-loop.
 2. **Insertion.** Refactor the messages state's read packing and acknowledgment into shared operations, accounting for the injection templates in the budget. Append through the existing gate after callbacks, before operator draining, with its stop checks and rewrite return preserved. Tests: packing, turn timing and native lifecycle cases.
 3. **Evidence and analysis.** Extend the existing read writer and bus accounting in `_evidence.py` and `_bus/_bus.py`; carry the discriminator and byte count through `_ledger.py` to `_metrics.py`. Document the feature, wiring, timing and metric meanings in `docs/messages.qmd` and `docs/analysis.qmd`. Tests: evidence and existing metrics and critical-path cases.
 
