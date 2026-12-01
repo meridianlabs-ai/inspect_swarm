@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.4](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.3...0.4.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* accept raise_for_equal in member turn-limit checks ([#241](https://github.com/meridianlabs-ai/inspect_swarm/issues/241)) ([e1d8b65](https://github.com/meridianlabs-ai/inspect_swarm/commit/e1d8b6525cb279c8c90cba60d383c7b577aa803d))
+
 ## [0.4.3](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.2...0.4.3) (2026-11-20)
 
 
