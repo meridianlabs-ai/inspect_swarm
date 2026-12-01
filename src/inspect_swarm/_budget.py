@@ -603,9 +603,11 @@ class SwarmTurnNode(SwarmNode, _TurnLimit):
         self.owner = owner
         self.role = "limit"
 
-    def _check_self(self) -> None:
+    def _check_self(self, raise_for_equal: bool = False) -> None:
         limit = self.limit
-        if limit is not None and self._turns > limit:
+        if limit is not None and (
+            self._turns > limit or (raise_for_equal and self._turns == limit)
+        ):
             self.exceeded(
                 "turn",
                 "turn",

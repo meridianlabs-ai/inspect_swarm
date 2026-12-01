@@ -915,6 +915,20 @@ def test_node_raises_its_own_error_without_a_sample_limit_event(
     assert stops == (["swarm_cap"] if case.stops_swarm else [])
 
 
+def test_member_turn_limit_raises_at_equality_when_asked() -> None:
+    # Inspect checks every limit node with `raise_for_equal` (inspect_ai#6886)
+    node = SwarmTurnNode(1, owner="a")
+    with _entered([node]):
+        record_turn()
+        node._check_self()  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(LimitExceededError) as raised:
+            node._check_self(raise_for_equal=True)  # pyright: ignore[reportPrivateUsage]
+    assert raised.value.source is node
+    assert raised.value.message == (
+        "Swarm member 'a' turn limit reached. value: 1; limit: 1"
+    )
+
+
 @pytest.mark.anyio
 async def test_cost_pair_stops_sequential_child_token_exhaustion() -> None:
     outputs = _Outputs()

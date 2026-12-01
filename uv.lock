@@ -21,8 +21,20 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
+anthropic = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+azure-ai-inference = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+google-genai = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+groq = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+huggingface-hub = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
 inspect-ai = false
+inspect-scout = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+inspect-sentinel = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
 inspect-swe = false
+mistralai = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+openai = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+pytest-inspect-evals = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+together = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
+xai-sdk = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
 
 [[package]]
 name = "agent-client-protocol"
