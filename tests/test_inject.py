@@ -1,3 +1,4 @@
+import time
 from collections.abc import Sequence
 from contextlib import aclosing
 from typing import Any, Literal
@@ -8,6 +9,7 @@ from inspect_ai._eval.task.log import plan_to_eval_plan
 from inspect_ai._util.registry import create_registry_object
 from inspect_ai.agent import (
     Agent,
+    AgentChannel,
     AgentState,
     agent,
     as_solver,
@@ -28,7 +30,13 @@ from inspect_ai.model import (
 )
 from inspect_ai.solver import Plan
 from inspect_ai.tool import Tool, ToolChoice, ToolDef, ToolError, ToolInfo, tool
-from inspect_ai.util import Limit, LimitExceededError, message_limit, token_limit
+from inspect_ai.util import (
+    Limit,
+    LimitExceededError,
+    message_limit,
+    time_limit,
+    token_limit,
+)
 
 from inspect_swarm import (
     Boundary,
@@ -69,6 +77,7 @@ from .test_turn_seam import (
     _submit,
     _Summarizing,
     _swarm,
+    stall,
     two_loops,
 )
 
@@ -489,6 +498,59 @@ async def test_inject_append_failure_preserves_the_real_message_limit() -> None:
     assert not _reads(ran)
 
 
+async def _time_limit_boundary_case(overdue: bool) -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    conversations: list[list[ChatMessage]] = []
+
+    @agent
+    def receiver() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_channel() as channel:
+                await channel.before_turn(state.messages, state)
+                await swarm_tools().tools()
+                ready.set()
+                await sent.wait()
+                conversations.append(state.messages)
+                if overdue:
+                    # Let the actual member deadline elapse without giving the
+                    # backend a checkpoint at which to deliver cancellation.
+                    time.sleep(
+                        max(
+                            0, anyio.current_effective_deadline() - anyio.current_time()
+                        )
+                        + 0.02
+                    )
+                await channel.before_turn(state.messages, state)
+                await anyio.sleep(0.02)
+            return state
+
+        return execute
+
+    ran = await _run(
+        [
+            member(receiver(), name="receiver", limits=[time_limit(2)]),
+            member(_send_batch(ready, sent, ["pending peer message"]), name="sender"),
+        ],
+        _starting({}),
+        channels=[messages(inject=["receiver"])],
+    )
+    assert _statuses(ran)["receiver"] == (
+        "member_limit:time" if overdue else "submitted"
+    )
+    assert len(conversations) == 1
+    assert len(_injected(conversations[0])) == int(not overdue)
+    assert len(_reads(ran)) == int(not overdue)
+    assert next(m.holds for m in _metrics(ran).members if m.name == "receiver") == 0
+
+
+@pytest.mark.anyio
+async def test_inject_checks_elapsed_time_limit_before_nonholding_boundary_commitment() -> (
+    None
+):
+    await _time_limit_boundary_case(False)
+    await _time_limit_boundary_case(True)
+
+
 @agent
 def _immutable_conversation() -> Agent:
     async def execute(state: AgentState) -> AgentState:
@@ -555,6 +617,104 @@ async def test_inject_is_retained_for_compaction_without_another_read() -> None:
     [message] = _injected(script.inputs[0])
     assert any(message.id == m.id for messages_ in script.summarized for m in messages_)
     assert len(_reads(ran)) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("submit", [True, False])
+async def test_inject_arrival_during_compaction_reaches_recovery_input(
+    submit: bool,
+) -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+
+    class SummarizingDuringArrival(_Summarizing):
+        async def __call__(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            if input and "tasked with summarizing" in input[-1].text:
+                ready.set()
+                await sent.wait()
+            return await super().__call__(input, tools, tool_choice, config)
+
+    script = SummarizingDuringArrival(
+        [_overflow(), _submit() if submit else output("done")], ["summary"]
+    )
+    ran = await _run(
+        [
+            member(
+                _react(
+                    script,
+                    tools=[swarm_tools()],
+                    submit=submit,
+                    compaction=CompactionSummary(threshold=1500),
+                ),
+                name="receiver",
+            ),
+            member(
+                _send_batch(ready, sent, ["arrived during compaction"]), name="sender"
+            ),
+        ],
+        _starting({}),
+        channels=[messages(inject=["receiver"])],
+    )
+    assert not _injected(script.inputs[0])
+    assert len(script.summarized) == 1 and not _injected(script.summarized[0])
+    [injected] = _injected(script.inputs[1])
+    assert "arrived during compaction" in injected.text
+    assert script.inputs[1][-1].id == injected.id
+    assert any("summary" in (m.metadata or {}) for m in script.inputs[1][:-1])
+    [read] = _reads(ran)
+    assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+    delivery = read.data["delivery"]
+    assert isinstance(delivery, dict) and delivery["message_id"] == injected.id
+    assert _statuses(ran)["receiver"] == "submitted"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("submit", [True, False])
+async def test_inject_interrupt_recovery_follows_repaired_tool_and_operator_redirect(
+    submit: bool,
+) -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    channels: list[AgentChannel] = []
+    script = _Recording([_call("stall"), _submit() if submit else output("done")])
+
+    async def controller(control: SwarmControl) -> StopReason:
+        control.start("receiver")
+        await ready.wait()
+        control.start("sender")
+        await sent.wait()
+        assert not control.member("receiver").held
+        channels[0]._post(UserMessage(message=ChatMessageUser(content="REDIRECT")))
+        return await _drain(control)
+
+    ran = await _run(
+        [
+            member(
+                _react(
+                    script, tools=[swarm_tools(), stall(ready, channels)], submit=submit
+                ),
+                name="receiver",
+            ),
+            member(_send_batch(ready, sent, ["peer during interrupt"]), name="sender"),
+        ],
+        controller,
+        channels=[messages(inject=["receiver"])],
+    )
+    assert not _injected(script.inputs[0])
+    [injected] = _injected(script.inputs[1])
+    assert "peer during interrupt" in injected.text
+    assert any(isinstance(m, ChatMessageTool) for m in script.inputs[1][:-2])
+    assert script.inputs[1][-2].text == "REDIRECT"
+    assert script.inputs[1][-1].id == injected.id
+    [read] = _reads(ran)
+    assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+    delivery = read.data["delivery"]
+    assert isinstance(delivery, dict) and delivery["message_id"] == injected.id
+    assert _statuses(ran)["receiver"] == "submitted"
 
 
 @pytest.mark.anyio

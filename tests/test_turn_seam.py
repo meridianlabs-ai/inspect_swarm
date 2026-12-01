@@ -76,6 +76,7 @@ from inspect_swarm import (
     StopReason,
     SwarmControl,
     member,
+    messages,
     shared_memory,
     swarm,
     swarm_result,
@@ -2142,9 +2143,9 @@ async def test_a_callback_cannot_start_background_work_while_the_member_is_held(
         ("end", 0.1, "stopped"),
     ],
 )
-@pytest.mark.parametrize("with_callback", [True, False])
+@pytest.mark.parametrize("mode", ["callback", "none", "inject"])
 async def test_ending_a_member_still_opening_its_mcp_server_is_as_without_the_seam(
-    ending: str, opening: float, status: str, with_callback: bool
+    ending: str, opening: float, status: str, mode: str
 ) -> None:
     server = _Server(opening=opening)
     script = _Recording([_submit()])
@@ -2155,7 +2156,7 @@ async def test_ending_a_member_still_opening_its_mcp_server_is_as_without_the_se
         return None
 
     async def run_controller(control: SwarmControl) -> StopReason:
-        if with_callback:
+        if mode == "callback":
             control.member("a").on_boundary(callback, origin="test")
         control.start("a")
         await anyio.sleep(0.05)
@@ -2168,15 +2169,27 @@ async def test_ending_a_member_still_opening_its_mcp_server_is_as_without_the_se
 
     with anyio.fail_after(3):
         outcome = await _run(
-            [member(_react(script, tools=[server]), name="a")],
+            [
+                member(
+                    _react(
+                        script,
+                        tools=[server, swarm_tools()] if mode == "inject" else [server],
+                    ),
+                    name="a",
+                )
+            ],
             run_controller,
             budget=Budget(grace=0.5),
+            channels=[messages(inject=True)] if mode == "inject" else [],
         )
     # no RuntimeError for callbacks that never ran
     assert _statuses(outcome) == {"a": status}
     assert server.opened is (status == "stopped")
     assert script.started == 0
     assert ran == [] and _boundaries(outcome) == []
+    assert not any(
+        isinstance(e, CommunicationEvent) and e.kind == "read" for e in outcome.events
+    )
 
 
 @agent
@@ -2193,9 +2206,9 @@ def cancelled_after(inner: Agent, seconds: float, caught: list[bool]) -> Agent:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("with_callback", [True, False])
+@pytest.mark.parametrize("mode", ["callback", "none", "inject"])
 async def test_a_cancellation_from_outside_the_swarm_reaches_a_member_in_setup(
-    with_callback: bool,
+    mode: str,
 ) -> None:
     server = _Server(opening=30)
     callbacks: dict[str, list[tuple[str, BoundaryCallback]]] = {}
@@ -2203,12 +2216,21 @@ async def test_a_cancellation_from_outside_the_swarm_reaches_a_member_in_setup(
     async def callback(b: Boundary) -> Result:
         return None
 
-    if with_callback:
+    if mode == "callback":
         callbacks["a"] = [("test", callback)]
     caught: list[bool] = []
     swarm_ = _swarm(
-        [member(_react(_Recording([_submit()]), tools=[server]), name="a")],
+        [
+            member(
+                _react(
+                    _Recording([_submit()]),
+                    tools=[server, swarm_tools()] if mode == "inject" else [server],
+                ),
+                name="a",
+            )
+        ],
         _starting(callbacks),
+        channels=[messages(inject=True)] if mode == "inject" else [],
     )
     with anyio.fail_after(5):
         sample = await _eval(cancelled_after(swarm_, 0.2, caught))
@@ -2216,6 +2238,9 @@ async def test_a_cancellation_from_outside_the_swarm_reaches_a_member_in_setup(
     assert sample.error is None
     assert caught == [True]
     assert not server.opened
+    assert not any(
+        isinstance(e, CommunicationEvent) and e.kind == "read" for e in sample.events
+    )
 
 
 # ---------------------------------------------------------------------------

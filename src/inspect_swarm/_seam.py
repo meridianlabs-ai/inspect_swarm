@@ -409,6 +409,11 @@ class MemberGate:
                 rewritten = await self._hold(index, messages, state)
         if self.context.inject:
             self._end_if_requested()
+            # A deadline's timer may not have delivered cancellation yet when a
+            # member reaches this boundary without an intervening checkpoint.
+            for node in self.time_nodes:
+                if node.overdue():
+                    await node.expire()
             await anyio.lowlevel.checkpoint_if_cancelled()
             if not isinstance(messages, list):
                 raise TypeError(
