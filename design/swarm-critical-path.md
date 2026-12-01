@@ -91,7 +91,7 @@ Each is a `CommunicationEvent` with source `inspect_swarm`, written in the tool 
 | Kind | Written | What the metric reads |
 |---|---|---|
 | `delivered` | step 4 of `Bus.deliver()`, for every channel | `agent`, the sender; `record_ids`, the committed record |
-| `read` | a channel's tool reports a result through `Bus.read()` | `agent`; `data.depends_on` |
+| `read` | a channel's tool reports a result through `Bus.read()`, or the messages channel commits an automatic batch | `agent`; `data.depends_on` |
 | `waited` | a `swarm_wait` returns or is cancelled (`Waits.wait()`) | `agent`; `data.depends_on`; `data.ended`, `[{"member", "status"}]` |
 
 and the `SwarmEvent` of kind `member_result` naming a member, which `_end()` writes in the member's span when it ends, after its drain. The metric reads no `channel`, `channels`, `record_ids` of a result, `files`, `listing`, `result` or loop, and ignores `sent`.
@@ -100,7 +100,7 @@ and the `SwarmEvent` of kind `member_result` naming a member, which `_end()` wri
 
 A result's evidence carries two lists of record ids, each checked by the bus to be records the result's own channel committed earlier in this run:
 
-- **Provenance**, on `read` only, as its `record_ids`: the records the result concerns, complete, whatever the loop saw before. For the board, each shown file's last write at the version shown, listings and tombstones included; for a messages read, every message it returned.
+- **Provenance**, on `read` only, as its `record_ids`: the records the result concerns, complete, whatever the loop saw before. For the board, each shown file's last write at the version shown, listings and tombstones included; for a messages read, every message it returned or inserted.
 - **The dependency**, `depends_on` in the event's `data`, on `read` and `waited`: the commits whose content or news the result showed, by the channel's own rule, less those the loop already depended on. It can be empty.
 
 The two differ wherever the channel's rule does: a board view concerns the file's last write but depends on its whole history; a listing concerns every listed file's last write and depends on nothing; a `read_messages` after a wait that already counted the message concerns it and, in that loop, depends on nothing new. What counts as "showed" is the channel's decision, under two rules: news counts (a result that tells the loop a commit happened, without its content, as a wait does, depends on it), and a result built from several commits depends on them all.

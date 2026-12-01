@@ -350,7 +350,8 @@ class SwarmBus:
         # a result of the channel's tool concerned `records` and showed the calling
         # loop the content or news of `depends_on` (by default `records`): writes its
         # `read` evidence for the member and loop calling, as deliver() binds the sender.
-        # `files` is the shared memory's, the versions it showed, which `Bus` leaves out
+        # `files` (shared memory) and `injection` (automatic messages) are built-in
+        # channel details which the public `Bus` interface leaves out.
         context = self.member()
         if context is None:
             raise RuntimeError(
@@ -440,7 +441,8 @@ class SwarmBus:
 
     def nested(self, context: MemberContext) -> bool:
         # whether the caller runs in a loop other than the member's own, such as a
-        # subagent's. The own loop is the one swarm_tools() bound, by its channel and
+        # subagent's. Injection establishes the reader at the gate instead of tool
+        # binding. Otherwise the own loop is the one swarm_tools() bound, by its channel and
         # its agent span: run() gives a nested agent a span of its own, and an agent
         # that opens no channel, as a custom one may not, keeps its parent's. Until a
         # loop binds, the own loop is the one in the member's agent span. A bridged

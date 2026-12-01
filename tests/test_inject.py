@@ -47,8 +47,10 @@ from inspect_swarm import (
     swarm_tools,
 )
 from inspect_swarm._budget import current_member
+from inspect_swarm._ledger import EventLog
+from inspect_swarm._metrics import CommMetrics, _comm_metrics
 
-from .swarm_runtime import comm_events, generator, output, scripted_model
+from .swarm_runtime import comm_events, generator, output, sample, scripted_model
 from .test_binding import binding_test_loop
 from .test_messages import run as messages_run
 from .test_shared_memory_channel import _identifier
@@ -56,6 +58,7 @@ from .test_turn_seam import (
     _call,
     _drain,
     _eval,
+    _metrics,
     _overflow,
     _Ran,
     _react,
@@ -391,6 +394,7 @@ async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -
     assert [r.record_ids for r in reads] == [["m-1"], ["m-2"], ["m-3"]]
     assert [r.data["via"] for r in reads] == ["inject", "tool", "inject"]
     for event, message in zip(reads[::2], (first, later), strict=True):
+        assert CommunicationEvent.model_validate_json(event.model_dump_json()) == event
         assert event.data["tool_span_id"] is None and not event.nested
         assert event.agent_span_id == event.loop_span_id
         assert event.data["injected_bytes"] == len(message.text.encode("utf-8"))
@@ -407,6 +411,13 @@ async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -
     assert reads[0].data["delivery"] != reads[2].data["delivery"]
     inputs = [e.input for e in ran.events if isinstance(e, ModelEvent)]
     assert any(first.id in [m.id for m in _injected(i)] for i in inputs)
+    metrics = next(
+        m.comm["messages"] for m in _metrics(ran).members if m.name == "receiver"
+    )
+    assert metrics.reads == 1 and metrics.listings == 0 and metrics.injections == 2
+    assert metrics.injected_bytes == sum(
+        len(m.text.encode("utf-8")) for m in (first, later)
+    )
 
 
 async def _callback_case(outcome: str) -> None:
@@ -456,7 +467,6 @@ async def test_inject_selects_after_successful_callbacks_only() -> None:
 @pytest.mark.anyio
 async def test_inject_append_failure_preserves_the_real_message_limit() -> None:
     ready, sent = anyio.Event(), anyio.Event()
-    script = _Recording([_submit()])
 
     async def controller(control: SwarmControl) -> StopReason:
         control.start("receiver", preamble=False)
@@ -466,9 +476,9 @@ async def test_inject_append_failure_preserves_the_real_message_limit() -> None:
     ran = await _run(
         [
             member(
-                _await_batch(_react(script, tools=[swarm_tools()]), ready, sent),
+                _await_batch(_limited_boundary(post_operator=False), ready, sent),
                 name="receiver",
-                limits=[message_limit(2)],
+                limits=[message_limit(1)],
             ),
             member(_send_batch(ready, sent, ["too late to fit"]), name="sender"),
         ],
@@ -476,7 +486,7 @@ async def test_inject_append_failure_preserves_the_real_message_limit() -> None:
         channels=[messages(inject=["receiver"])],
     )
     assert _statuses(ran)["receiver"] == "member_limit:message"
-    assert not _reads(ran) and not script.inputs
+    assert not _reads(ran)
 
 
 @agent
@@ -880,6 +890,13 @@ async def test_inject_disabled_arms_and_unselected_bridged_members_keep_manual_d
         [bridge_read] = _reads(ran, "bridge")
         assert native_read.data["via"] == ("inject" if enabled else "tool")
         assert bridge_read.data["via"] == "bridge" and "hello" in bridge_results[0]
+        metrics = {m.name: m.comm["messages"] for m in _metrics(ran).members}
+        assert (metrics["receiver"].reads, metrics["receiver"].injections) == (
+            int(not enabled),
+            int(enabled),
+        )
+        assert metrics["bridge"].reads == 1 and metrics["bridge"].injections == 0
+        assert metrics["sender"].records == 1 and metrics["sender"].record_bytes == 5
 
 
 async def _cancellation_case(committed: bool) -> None:
@@ -992,12 +1009,13 @@ async def test_inject_nested_swarms_keep_their_own_inboxes() -> None:
 
 
 @agent
-def _operator_limit() -> Agent:
+def _limited_boundary(post_operator: bool) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         async with agent_channel() as channel:
-            channel._post(
-                UserMessage(message=ChatMessageUser(content="operator input"))
-            )
+            if post_operator:
+                channel._post(
+                    UserMessage(message=ChatMessageUser(content="operator input"))
+                )
             state.messages.extend(await channel.before_turn(state.messages, state))
             await swarm_tools().tools()
         return state
@@ -1017,7 +1035,7 @@ async def test_inject_operator_drain_limit_keeps_earlier_commitment() -> None:
     ran = await _run(
         [
             member(
-                _await_batch(_operator_limit(), ready, sent),
+                _await_batch(_limited_boundary(post_operator=True), ready, sent),
                 name="receiver",
                 limits=[message_limit(2)],
             ),
@@ -1029,3 +1047,69 @@ async def test_inject_operator_drain_limit_keeps_earlier_commitment() -> None:
     assert _statuses(ran)["receiver"] == "member_limit:message"
     [read] = _reads(ran)
     assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+
+
+@pytest.mark.anyio
+async def test_inject_read_links_critical_path_to_the_senders_work_at_commit() -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    model = scripted_model()
+    script = _Recording([_submit()])
+
+    @agent
+    def worked_sender() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await ready.wait()
+            state.output = await model.generate(state.messages)
+            await _send_batch(ready, sent, ["peer work"])(state)
+            # This later generation must not be linked to the receiver's answer.
+            state.output = await model.generate(state.messages)
+            return state
+
+        return execute
+
+    async def controller(control: SwarmControl) -> StopReason:
+        control.start("receiver")
+        control.start("sender")
+        await _drain(control)
+        control.choose_answer("receiver")
+        return "all_done"
+
+    ran = await _run(
+        [
+            member(
+                _await_batch(_react(script, tools=[swarm_tools()]), ready, sent),
+                name="receiver",
+            ),
+            member(worked_sender(), name="sender"),
+        ],
+        controller,
+        channels=[messages(inject=["receiver"])],
+    )
+    [read] = _reads(ran)
+    assert read.data["depends_on"] == ["m-1"]
+    metrics = _metrics(ran)
+    assert (metrics.steps_to_answer, metrics.critical_steps_to_answer) == (1, 2)
+
+
+@pytest.mark.anyio
+async def test_inject_metrics_read_older_events_without_via() -> None:
+    async with sample():
+        events = EventLog()
+        for listing in (False, True):
+            events(
+                CommunicationEvent(
+                    kind="read",
+                    source="inspect_swarm",
+                    agent="a",
+                    channel="messages",
+                    record_ids=["m-1"],
+                    data={"version": 1, "listing": listing},
+                )
+            )
+        metrics = _comm_metrics(events, ["a"], ["messages"])["a"]["messages"]
+    assert metrics.reads == metrics.listings == 1
+    assert metrics.injections == metrics.injected_bytes == 0
+    old = CommMetrics.model_validate_json(
+        '{"records": 2, "record_bytes": 4, "reads": 1, "listings": 1}'
+    )
+    assert old.injections == old.injected_bytes == 0

@@ -31,10 +31,14 @@ class CommMetrics(BaseModel):
     # attempts the bus rejected (`sent` events with `rejected`), by the control that
     # rejected them; a control that rejected none is left out
     rejections: dict[str, int] = {}
-    # results that showed the channel's content (`read` events), and those that showed
-    # a listing of it
+    # manual tool results that showed the channel's content (`read` events), and
+    # those that showed a listing of it
     reads: int = 0
     listings: int = 0
+    # automatic batches inserted into the conversation, counted at commitment;
+    # their UTF-8 bytes include the attribution and remainder lines
+    injections: int = 0
+    injected_bytes: int = 0
 
 
 # One member's metrics.
@@ -346,6 +350,9 @@ def _comm_metrics(
             case "delivered":
                 metrics.records += 1
                 metrics.record_bytes += accepted[(event.member, event.record)]
+            case "read" if event.injected:
+                metrics.injections += 1
+                metrics.injected_bytes += event.injected_bytes
             case "read" if event.listing:
                 metrics.listings += 1
             case "read":
