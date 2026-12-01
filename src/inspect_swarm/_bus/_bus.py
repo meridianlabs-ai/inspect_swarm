@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from inspect_ai._util.json import to_json_safe
 from inspect_ai.agent._channel import current_agent_channel
+from inspect_ai.model import ChatMessage
 from inspect_ai.model._call_tools import MAX_TOOL_CALL_ARGUMENTS_DEPTH
 from inspect_ai.tool import ToolError
 from inspect_ai.util._span import current_agent_span_id, current_span_id
@@ -343,6 +344,8 @@ class SwarmBus:
         depends_on: Sequence[str] | None = None,
         files: list[JsonValue] | None = None,
         listing: bool = False,
+        injection: dict[str, JsonValue] | None = None,
+        injected_bytes: int = 0,
     ) -> str:
         # a result of the channel's tool concerned `records` and showed the calling
         # loop the content or news of `depends_on` (by default `records`): writes its
@@ -354,7 +357,7 @@ class SwarmBus:
                 "Bus.read() was called outside a member of this swarm; channel tools report reads for the member that calls them."
             )
         self._state(channel)
-        loop = current_agent_span_id()
+        loop = context.loop_span if injection is not None else current_agent_span_id()
         self._check_committed(channel, records)
         depends = self.depends(
             channel, loop, records if depends_on is None else depends_on
@@ -366,14 +369,22 @@ class SwarmBus:
             channel,
             read,
             loop,
-            self.nested(context),
-            current_span_id(),
+            False if injection is not None else self.nested(context),
+            None if injection is not None else current_span_id(),
             list(records),
             depends,
             listing,
             files,
+            injection=injection,
+            injected_bytes=injected_bytes,
         )
         return read
+
+    def inject_messages(self, member: str, conversation: list[ChatMessage]) -> None:
+        # Only a member selected by the built-in messages channel reaches this stage.
+        state = self._states["messages"]
+        assert isinstance(state, MessagesState)
+        state.inject(member, conversation)
 
     def depends(
         self, channel: str, loop: str | None, depends_on: Sequence[str]

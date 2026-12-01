@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 import anyio
+import anyio.lowlevel
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.working import known_work
 from inspect_ai.agent import AgentChannel, AgentState
@@ -307,6 +308,10 @@ class MemberGate:
             or anyio.get_current_task().id != self.task
             or channel is not self.context.turn_loop
             or self._turn_closed
+            or (
+                self.context.inject
+                and current_agent_span_id() != self.context.loop_span
+            )
         ):
             # a nested loop's answer returns to its caller
             return False
@@ -375,30 +380,49 @@ class MemberGate:
             self.state = state
             self._end_if_requested()
             return False
+        elif self.context.inject and current_agent_span_id() != self.context.loop_span:
+            # A child may run in the same channel but has a span of its own.
+            return False
         self.state = state
         self.reached = True
         index = self._index
         self._index += 1
         if self.answered:
             # the boundary after an answer, where the member is held idle
-            return await self._idle(index, messages, state)
-        self._check_reader()
-        self._end_if_requested()
-        if bound:
-            self.loop_bound(channel, state is not None)
-        if self._callbacks and state is None:
-            self.withdraw(NO_STATE)
-        if self._callbacks and self.context.background_running:
-            self.withdraw(STARTS_BACKGROUND)
-        if not self._callbacks:
-            return False
-        if state is None:
-            raise RuntimeError(
-                f"Member {self.name!r} has boundary callbacks, but its agent loop does not pass its state to before_turn(), so a callback could not be given its output."
-            )
-        if self.context.background_running:
-            raise RuntimeError(f"Member {self.name!r} {_BACKGROUND_RUNNING}.")
-        return await self._hold(index, messages, state)
+            rewritten = await self._idle(index, messages, state)
+        else:
+            self._check_reader()
+            self._end_if_requested()
+            if bound:
+                self.loop_bound(channel, state is not None)
+            if self._callbacks and state is None:
+                self.withdraw(NO_STATE)
+            if self._callbacks and self.context.background_running:
+                self.withdraw(STARTS_BACKGROUND)
+            rewritten = False
+            if self._callbacks:
+                if state is None:
+                    raise RuntimeError(
+                        f"Member {self.name!r} has boundary callbacks, but its agent loop does not pass its state to before_turn(), so a callback could not be given its output."
+                    )
+                if self.context.background_running:
+                    raise RuntimeError(f"Member {self.name!r} {_BACKGROUND_RUNNING}.")
+                rewritten = await self._hold(index, messages, state)
+        if self.context.inject:
+            self._end_if_requested()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if not isinstance(messages, list):
+                raise TypeError(
+                    f"Member {self.name!r} has automatic message injection, but its agent loop did not pass its own message list to before_turn()."
+                )
+            # Peer input must not satisfy the channel's initial user-input wait.
+            if any(isinstance(message, ChatMessageUser) for message in messages):
+                from ._bus._bus import current_bus
+
+                bus = current_bus.get()
+                assert bus is not None
+                bus.inject_messages(self.name, messages)
+        return rewritten
 
     # A persistent member's board must be read by the loop the gate holds, when the
     # swarm has a channel that gives news: no other loop lives across its activations.
