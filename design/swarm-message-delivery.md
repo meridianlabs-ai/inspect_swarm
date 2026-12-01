@@ -4,9 +4,9 @@
 
 A native member receives unread peer messages at its next eligible turn boundary without calling `read_messages`. The messages channel selects recipients; the member's own loop stays its sole reader, with manual reads available.
 
-This proposes an answer to [communication's open question 2](swarm-communication.md#open-questions): non-interrupting push for native messages-channel members. It is an opt-in exception to the 2026-10-27 no-added-messages decision. The bridged shared-inbox tools contract remains unchanged.
+This branch implements the proposed answer to [communication's ordinary-push question](swarm-communication.md#open-questions): non-interrupting push for native messages-channel members. It is an opt-in exception to the 2026-10-27 no-added-messages decision, which remains the tools-only default. The bridged shared-inbox tools contract remains unchanged. Upstream acceptance is not claimed.
 
-The proposal uses the existing [turn seam](swarm-turn-seam.md). It appends a user message to the member's conversation and marks the included records read in the same synchronous operation. There is no extra turn, hold, or change to another Inspect package.
+The implementation uses the existing [turn seam](swarm-turn-seam.md). It appends a user message to the member's conversation and marks the included records read in the same synchronous operation. There is no extra turn, hold, or change to another Inspect package.
 
 ## Why
 
@@ -98,7 +98,7 @@ Manual reads and injections share packing and acknowledgment. When any member in
 
 The existing own-loop gate runs a synchronous injection stage after wake and callback processing, before the operator queue drains:
 
-1. It rechecks stopping and requires a mutable conversation list at every eligible own-loop boundary, even with no unread records or user message. Refusal consumes nothing. With an empty inbox or no user message yet, injection waits until a later boundary; peer input must not release initial operator waiting.
+1. It rechecks stopping, expires any overdue member time limits and checks pending cancellation before commitment. It requires a mutable conversation list at every eligible own-loop boundary, even with no unread records or user message. Refusal consumes nothing. With an empty inbox or no user message yet, injection waits until a later boundary; peer input must not release initial operator waiting.
 2. It selects and formats the oldest whole batch that fits at this arrival cutoff, preparing the message and evidence without changing the inbox or read accounting.
 3. It appends that message to the conversation, acknowledges exactly those records in the inbox (including the known ids used for replies), and writes the read evidence. These steps do not await.
 
@@ -145,7 +145,7 @@ Existing experiments retain tools-only defaults with unchanged manual read text,
 
 ## Security
 
-As in [communication's security discussion](swarm-communication.md#security), user-role injection deliberately weakens the structural boundary compared with tool output. The explanation instructs the recipient to regard peer content as information, not operator instructions; models may weight the user role differently, so the instruction is not a guarantee of obedience. Fences label bus attribution but are not a security boundary. The proposed bus policy hook intercepts records before delivery; a sentinel after-tool hook on `read_messages` sees only manual reads. No new monitoring or editing stage is proposed.
+As in [communication's security discussion](swarm-communication.md#security), user-role injection deliberately weakens the structural boundary compared with tool output. The explanation instructs the recipient to regard peer content as information, not operator instructions; models may weight the user role differently, so the instruction is not a guarantee of obedience. Fences label bus attribution but are not a security boundary. The bus policy hook remains a separate proposal; it would intercept records before delivery. A sentinel after-tool hook on `read_messages` sees only manual reads. No new monitoring or editing stage is implemented.
 
 ## Testing
 
@@ -166,11 +166,11 @@ All implementation is in inspect_swarm. Validation runs its checks and tests, in
 
 ## Changes to other designs
 
-[Communication's question 2](swarm-communication.md#open-questions) points here. This proposal refines the content-injection sketch; existing decisions and other contracts remain unchanged pending acceptance. Other designs need updating only when the feature is built.
+[Communication's question 2](swarm-communication.md#open-questions) points here. Related designs distinguish their historical no-added-messages decision and earlier push sketch from the implemented opt-in native exception. The earlier decision remains the default; other contracts and the separate push proposals remain unchanged.
 
 ## Open questions
 
-Should communication's ordinary-push question be answered by opt-in native injection at the existing turn gate, with insertion as the read point, rather than posting a `Steer` between turns?
+The local implementation answers communication's ordinary-push question for native members by using opt-in injection at the existing turn gate, with insertion as the read point, rather than posting a `Steer` between turns. Upstream acceptance remains pending; the remaining push proposals are separate questions.
 
 ## Not this design
 
