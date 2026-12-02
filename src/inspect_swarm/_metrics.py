@@ -31,8 +31,9 @@ class CommMetrics(BaseModel):
     # attempts the bus rejected (`sent` events with `rejected`), by the control that
     # rejected them; a control that rejected none is left out
     rejections: dict[str, int] = {}
-    # manual tool results that showed the channel's content (`read` events), and
-    # those that showed a listing of it
+    # results that showed the channel's content (`read` events), and those that showed
+    # a listing of it
+    # automatic injections are counted separately
     reads: int = 0
     listings: int = 0
     # automatic batches and their rendered UTF-8 bytes, counted at insertion

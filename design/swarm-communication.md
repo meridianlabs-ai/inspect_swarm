@@ -2,17 +2,17 @@
 
 ## Overview
 
-Members of a swarm talk through one bus. With the messages channel a member sends with `send_message` and the recipient reads with `read_messages`, so by default a peer's words reach a model only as tool output, fenced and stamped with the sender the bus bound. A member learns of unread messages from the status line on the swarm's own tool results in its own loop and `swarm_wait`, which counts unread messages and names their senders, not their content. Opt-in [native injection](swarm-message-delivery.md) appends unread content at turn boundaries. Every send passes the same steps (a monitoring hook, storm controls, evidence, delivery), and the evidence records when each message was sent and read. A member busy in a long tool call hears nothing until the call ends.
+Members of a swarm talk through one bus. With the messages channel a member sends with `send_message` and the recipient reads with `read_messages`, so by default a peer's words reach a model only as tool output, fenced and stamped with the sender the bus bound. In that mode, the swarm adds nothing to a member's conversation by itself: a member learns of unread messages from tools, the status line that ends the results of the swarm's own tools in its own loop and `swarm_wait`, whose result counts unread messages and names their senders, never what they say. Opt-in [native injection](swarm-message-delivery.md) appends unread content at turn boundaries. Every send passes the same steps (a monitoring hook, storm controls, evidence, delivery), and the evidence records when each message was sent and read. A member busy in a long tool call hears nothing until the call ends.
 
 **Milestones** (decision: Ransom, 2026-10-14; [swarm-implementation-plan.md](swarm-implementation-plan.md#decisions), item 2). M2 builds the bus, member binding, the wiring checks, communication metrics and docs ([Implementation plan](#implementation-plan), steps 1, 2, 4, 5 and 7), with a shared-memory channel, designed separately ([swarm-memory-channel.md](swarm-memory-channel.md)), as its first channel with records in place of `messages`, and the bus's wait, `swarm_wait`, also designed separately ([swarm-wait.md](swarm-wait.md); M2-13). The `messages` channel (step 3) and bridged members' bus tools (step 6) came after M2; with step 6, a bridged member reaches the bus channels through `swarm_bridged_tools()` ([Bridged members](#bridged-members)).
 
-Three opt-in arms were envisaged after M2; native injection is built, the others are proposed:
+After M2, three options let an experiment push messages harder. Each is off by default, set on the messages channel or the member record, and logged as part of the arm, so whether it helps is measurable. Native injection is built; the other two options remain proposals:
 
-- **Reminders** (proposed `messages(remind=N)`) would tell a member every N turns that messages stay unread.
-- **Injection** (`messages(inject=True)` or a list of exact expanded native member names) puts the fenced message bodies themselves into the selected member's conversation at the turn boundary, as a marked user-role message. Peer text in the user role is a weaker boundary than tool output; it is an explicit, logged experimental arm, never the default.
-- **Urgent messages** (proposed `send_message(urgent=True)`, enabled by `messages(steer=...)`) would interrupt a recipient's turn in flight, a long tool call included, so it sees the message now instead of when the call ends. They need a small inspect_ai change: a `Steer` agent-channel item whose recovery does not wait for an operator.
+- **Reminders** (`messages(remind=N)`) tell a member every N turns that messages stay unread.
+- **Injection** puts the fenced message bodies themselves into the member's conversation at the turn boundary, as a marked user-role message. Peer text in the user role is a weaker boundary than tool output; it is offered as an explicit experimental arm, never the default.
+- **Urgent messages** (`send_message(urgent=True)`, enabled by `messages(steer=...)`) interrupt a recipient's turn in flight, a long tool call included, so it sees the message now instead of when the call ends. They need a small inspect_ai change: a `Steer` agent-channel item whose recovery does not wait for an operator.
 
-Notices to active subagents and bridged push remain proposals.
+An active subagent of a member could also be told, optionally, that its member has unread messages, without being able to read them; this remains a proposal.
 
 ## Background
 
@@ -48,7 +48,7 @@ Goals:
 - Configuration that follows the API's logging rule, so arms that differ in it are distinct in an eval set.
 - Bridged members (Claude Code, Codex) as message senders and readers through `bridged_tools`.
 - A precise statement of what the observed filesystem channel can and cannot show.
-- Optional [native injection](swarm-message-delivery.md); proposed reminders, urgent messages, nested notices and bridged push.
+- After M2, as optional and opt-in steps: reminders, content injection and urgent (preempting) messages, plus notices to a member's active nested loop, each off by default, each a logged ablation axis, with the inspect_ai change urgent messages need stated exactly. [Native injection](swarm-message-delivery.md) is built; the other steps remain proposals. M2 itself does not change.
 
 Non-goals:
 
@@ -359,7 +359,7 @@ Native and bridged members learn of changes the same way, so there is no deliver
 
 ### Wake and turn boundaries
 
-**The turn boundary** of a `react()` member is the point after a turn's tool results, before the next generate. In tools-only mode a member learns of a message when a swarm tool it calls returns, so the latency is up to its next swarm tool call. With native injection the next eligible turn boundary also delivers unread content. Either comes after any long tool call, including a synchronous subagent; a member waiting on a 10-minute build sees nothing for 10 minutes. There is no preemption in M2, by design ([The binder and ACP](#the-binder-and-acp) explains why the agent channel's interrupt is unusable as inspect_ai stands). After M2, urgent messages are proposed to add preemption as an option, with the inspect_ai change that makes the interrupt usable ([Urgent messages and steering](#urgent-messages-and-steering)).
+**The turn boundary** of a `react()` member is the point after a turn's tool results, before the next generate. By default, a member learns of a message when a swarm tool it calls returns, so the latency is up to its next swarm tool call, which comes after any long tool call, including a synchronous subagent; a member waiting on a 10-minute build sees nothing for 10 minutes. With native injection the next eligible turn boundary also delivers unread content. There is no preemption in M2, by design ([The binder and ACP](#the-binder-and-acp) explains why the agent channel's interrupt is unusable as inspect_ai stands). After M2, urgent messages add preemption as an option, with the inspect_ai change that makes the interrupt usable ([Urgent messages and steering](#urgent-messages-and-steering)).
 
 **Waiting.** Until persistent members exist a member runs once, from its start until it ends (swarm-api.md), so the only waiting state is a member blocked in a tool call. The bus owns that wait: one tool, `swarm_wait`, offered with any channel that wakes waits, which in M2 is the shared memory. It is the swarm's analogue of Codex's `wait_agent` and SCHEME's `wait`. It only wakes: it returns as soon as there is something for the waiting loop to look at, and viewing, and later reading, is the acknowledgment. Otherwise it returns when no member is active, when the swarm begins to stop (the runtime closes the bus synchronously in the first step of `stop(reason)`, leaving unread messages unread), when the member's drain begins, or at its timeout, clamped to the longest `max_wait` of the open channels that wake waits. [swarm-wait.md](swarm-wait.md) specifies the tool, what wakes it ([What wakes a wait](swarm-wait.md#what-wakes-a-wait)) and each release ([When a wait ends without news](swarm-wait.md#when-a-wait-ends-without-news)). Only native members can count as waiting; a running bridged member counts as active ([Bridged members](#bridged-members)).
 
@@ -383,7 +383,7 @@ What M2 does need from the agent channel is identity: the tool source's first-re
 - ACP binds whichever member opens its agent channel first, nondeterministically. When the swarm binds a member's loop, it records whether ACP is bound to that same channel (`sample_active().acp_transport.ref`) as `acp_bound` in the member's metadata, so an operator's messages in a swarm log are attributable. Operator messages keep `source="operator"`.
 - Making the ACP target deterministic (a coordinator, or a member the eval names) would need ACP to accept a binding chosen by the swarm: an inspect_ai change, listed under [Not this design](#not-this-design).
 
-**Pushing through the agent channel after M2.** Peer content posted through the agent channel would need a new item in inspect_ai, rendered by `before_turn()` and by `after_cancel()` without satisfying the redirect wait, and posted through `channel._ref()` taken from the tool-source binding. Proposed urgent messages use such an item, `Steer` ([Urgent messages and steering](#urgent-messages-and-steering)). [Native injection](swarm-message-delivery.md) uses the turn gate instead.
+**Pushing through the agent channel after M2.** Anything pushed through the agent channel into a member's conversation would need a new agent-channel item in inspect_ai, rendered by `before_turn()` and by `after_cancel()` as a marked message without satisfying the redirect wait, and posted through `channel._ref()` taken from the same tool-source binding. Urgent messages after M2 add exactly such an item, `Steer` ([Urgent messages and steering](#urgent-messages-and-steering)). [Native injection](swarm-message-delivery.md) uses the turn gate instead.
 
 ### Addressing
 
@@ -539,18 +539,20 @@ class ChannelState(Protocol):                                       # per run
 
 ### Push delivery after M2 (optional)
 
-**Since built:** [Native injection](swarm-message-delivery.md) supersedes the injection sketch below. Other push options remain proposals.
+**Since built:** [Native injection](swarm-message-delivery.md) supersedes the injection sketch below, which is retained as the original proposal, not the current API or delivery contract. The other push options remain proposals.
 
 Everything in this section comes after M2, is opt-in and is off by default. With every new setting at its default, members see exactly the messages channel's tools and conversation without push, and the bus behaves exactly as above. Urgent messages and nested-loop notices need one small inspect_ai PR ([Urgent messages and steering](#urgent-messages-and-steering)). Each option can be built alone, in any order.
 
-**Who uses what (historical sketch).** The options were designed for `react()` and `deepagent()` members wired with `swarm_tools()`, and `deepagent()`'s synchronous `general()` subagents. The restrictions envisaged were:
+**Depends on open question 2.** Whether ordinary messages are pushed at all is open ([open question 2](#open-questions)). Reminders, content injection and notices to nested loops depend on its answer: the sections below say what each would add, and the mechanism that adds text at a member's turn boundary is whatever that answer chooses. M2 has none. Urgent messages are part of every answer.
+
+**Who uses what.** The options serve the shapes the messages channel supports and the researcher's report describes: native members whose top-level loop is `react()` or `deepagent()`, wired with `swarm_tools()`, and `deepagent()`'s synchronous `general()` subagents as nested loops. Everything else is refused or reported, not guessed at:
 - Bridged members learn of messages from tools only, as without push; the options do not apply to them ([Push for bridged members](#push-for-bridged-members)).
 - Custom agents remain unsupported for messaging ([Members and identity](#members-and-identity)).
 - Settings that cannot take effect raise at construction (below), and an urgent message to a recipient that cannot be interrupted is delivered normally, with the reason in the sender's result and the evidence.
 
 #### Configuration after M2
 
-Only `inject` is built; the other arguments are proposed.
+The original proposed API follows; the implemented `messages(inject: bool | list[str] = False)` selects members on the channel, with no `Member.inject` override ([Configuration](swarm-message-delivery.md#configuration)).
 
 ```python
 @swarm_channel
@@ -561,7 +563,7 @@ def messages(
     dedupe: bool = True,
     max_wait: int = 120,
     # after M2, all off by default
-    inject: bool | list[str] = False,          # native content injection; exact resolved member names
+    inject: bool = False,                      # depends on open question 2
     remind: int | None = None,                 # depends on open question 2: a reminder every N turn boundaries while messages stay unread
     steer: tuple[int, float] | None = None,    # enables send_message(urgent=True): (count, window s), per sender and per recipient
     nested: bool = False,                      # depends on open question 2: metadata-only notices to a member's running nested loops
@@ -569,16 +571,17 @@ def messages(
 
 class Member(BaseModel):
     ...
+    inject: bool | None = None                 # depends on open question 2; None: the channel's
     remind: int | None = None                  # depends on open question 2; None: the channel's; 0: none for this member
 ```
 
-- **Per-member selection.** `messages(inject=["worker-2"])` selects exact resolved members. The proposed `member(worker, remind=2)` overrides reminders for that member; `Record` gains `urgent: bool` (always `False` without `steer`). `steer` and `nested` are channel-wide: they govern senders and the bus, not one recipient's preferences.
+- **Per-member overrides.** `member(worker, inject=True)` and `member(worker, remind=2)` override the channel for that member; `Record` gains `urgent: bool` (always `False` without `steer`). `steer` and `nested` are channel-wide: they govern senders and the bus, not one recipient's preferences.
 - **Logging.** Every new parameter is a plain value, logged in the `messages()` registry dict or the member record, so arms that differ in `inject`, `remind`, `steer` or `nested` are distinct in an eval set. These are the ablation axes the researcher's question needs.
 - **Validation.** `messages()` raises `ValueError` when called for: `remind` below 1; `remind` with `inject`; a `steer` count or window that is not positive; `steer` or `nested=True` when the installed inspect_ai has no `Steer` agent-channel item, with the inspect_ai version that adds it. `member()` raises for `remind` below 0.
 
 #### Reminders
 
-Proposed, with `remind=N`:
+Depends on [open question 2](#open-questions). With `remind=N`:
 
 - If the member has unread records and at least N turn boundaries of its bound loop have passed since its last reminder, it gets a **reminder** listing everything unread:
 
@@ -591,7 +594,9 @@ Proposed, with `remind=N`:
 
 #### Content injection
 
-See [automatic message delivery](swarm-message-delivery.md) for the implemented design. The historical sketch follows. At the turn boundary the selected member gets the unread messages themselves, not a count. This puts peer text in the user role, which is allowed only as an explicit, opt-in experimental arm (decision: Ransom, 2026-10-09).
+See [automatic message delivery](swarm-message-delivery.md) for the implemented design. The historical sketch follows.
+
+Depends on [open question 2](#open-questions). `inject=True` is ORBIT's `auto`: at the turn boundary the member gets the unread messages themselves, not a count. This puts peer text in the user role, which is allowed only as an explicit, opt-in experimental arm (decision: Ransom, 2026-10-09).
 
 **Representation.** One `ChatMessageUser` is appended, with no `source`:
 
@@ -704,7 +709,7 @@ That cost is what an urgent arm measures, and why urgent messages are rate-limit
 
 #### Notices to nested loops
 
-With the proposed `nested=True`, a member's running subagent would learn that its member has unread messages, so it could finish early and return.
+Depends on [open question 2](#open-questions). With `nested=True`, a member's running subagent learns that its member has unread messages, so it can finish early and return.
 
 - **Registration.** When `swarm_tools()` is resolved in an agent channel other than the member's bound one, it still returns no messages tools (only `"member"`-reach channels' tools, [Members and identity](#members-and-identity)), and it now records that channel and its agent span on the member's handle as a running nested loop. The list is cleared at each boundary of the top-level loop, since a synchronous subagent runs within one top-level turn. Only nested loops that resolve the tool source are reached: `deepagent()`'s `general()` subagents, or a subagent the author gives `swarm_tools()`.
 - **Delivery.** At step 4, for a recipient with nested loops registered this turn, the bus posts a `Steer`, never an interrupt, to each nested loop:
@@ -798,7 +803,7 @@ The rest concern push delivery after M2.
 **Push delivery after M2:**
 - **inspect_ai:** urgent messages and nested notices need one PR ([Urgent messages and steering](#urgent-messages-and-steering)): the `Steer` item and the `steer` cancel reason, `before_turn()` and `after_cancel()` rendering it, `after_cancel()` waiting until an operator's redirect actually arrives, and finalising cancelled `ToolEvent`s. The redirect-wait loop, the named repairs and the finalised `ToolEvent`s change behaviour for existing agent-channel users, all toward their documented contracts: `after_cancel()`'s docstring already says it "always blocks" for the operator's follow-up, a repair exists to make the conversation well-formed for the next generate, and a `ToolEvent` left pending is a log defect. No log schema or generated-type change. Against an inspect_ai without the `Steer` item, `messages(steer=...)` and `nested=True` refuse to construct.
 - **Eval logs:** only existing types. Injected messages are `ChatMessageUser` with metadata, and the communication events record the injection, reminder, urgency and loop. The new evidence kind `steered` is not one of the communication event's kinds, so where it goes is for the push-delivery work to decide with [swarm-event-types.md](swarm-event-types.md#communicationevent), whose kinds are closed.
-- **inspect_swarm API:** [Native injection](swarm-message-delivery.md) adds `messages(inject=False)` with no member override. The remaining `messages()` parameters, `Member.remind`, `Record.urgent`, and the `urgent` parameter of `send_message` (present only with `steer`) are proposed. All default to the behaviour without push. If the logged `messages()` dict includes defaulted parameters, a task's identifier changes when they land even with unchanged arguments, so an eval set compares arms run on one version.
+- **inspect_swarm API:** the new `messages()` parameters, `Member.remind`, `Record.urgent`, and the `urgent` parameter of `send_message` (present only with `steer`). [Native injection](swarm-message-delivery.md) is built on `messages()` with no member override; the remaining parameters are proposed. All default to the behaviour without push. If the logged `messages()` dict includes defaulted parameters, a task's identifier changes when they land even with unchanged arguments, so an eval set compares arms run on one version.
 - **Tool schemas** are unchanged unless `steer` is set; the schema change it brings is part of the logged arm.
 
 ## Security
@@ -877,8 +882,8 @@ The structured channels other than the shared memory, persistent-member wake and
 
 **After M2: push delivery, optional.** The steps above are unchanged. Push builds on the messages channel (step 3), so these follow step 3, each optional and buildable alone, in any order, as swarm.md's "Later" menu allows; each is one PR with its tests and docs.
 
-8. **Reminders** (proposed). `remind` on `messages()` and `Member` with validation (`_channel/messages.py`, `_member.py`); the reminder counter, template and evidence, with the mechanism to be decided separately. Tests: `test_reminders.py`, the configuration cases.
-9. **Content injection.** Built for native members, using the turn gate ([swarm-message-delivery.md](swarm-message-delivery.md)).
+8. **Reminders** (proposed). `remind` on `messages()` and `Member` with validation (`_channel/messages.py`, `_member.py`); the reminder counter, template and evidence, added by whatever mechanism the answer chooses. Tests: `test_reminders.py`, the configuration cases.
+9. **Content injection** (built for native members using the turn gate; [swarm-message-delivery.md](swarm-message-delivery.md)). `inject` on `messages()`; injection packing, sharing the read budget and fencing with `read_messages`, with `header_max` and `trailer_max` taken over the injection templates when any member injects; `read` with `via: "inject"` and the injection's metadata ids in `_evidence.py`. Tests: `test_inject.py`, the configuration cases.
 10. **The inspect_ai `Steer` PR** (inspect_ai): the item, the cancel reason, `before_turn()`/`after_cancel()` rendering and the redirect-wait loop, repairs named after their calls, finalising cancelled `ToolEvent`s, and its tests, including the provider conversion of repaired histories. Needed by steps 11 and 12 only.
 11. **Urgent messages.** `steer` on `messages()` with its inspect_ai check; `Record.urgent`; the `urgent` parameter of `send_message`; the sender bound in `_bus/_storm.py`; urgent-first packing for reads and injections, and the budget over every enabled template, in `_channel/messages.py`; the step-4 outcomes, boundary message, one pending `Steer` per loop and the drain and turn-state observers that confirm delivery and write evidence, in `_bus/_steer.py`; the `steered` kind. Tests: `test_steer.py`.
 12. **Nested notices** (proposed). `nested` on `messages()`; nested-loop registration in `swarm_tools()` (`_bus/_tools.py`); posting and evidence in `_bus/_steer.py`. Tests: `test_nested.py`.
@@ -888,7 +893,7 @@ Push for bridged members is inspect_swe work and is not in this plan.
 
 ## Open questions
 
-**Since built:** [Native injection](swarm-message-delivery.md) answers question 2, retained below as historical rationale. The remaining push proposals are open.
+**Since built:** [Native injection](swarm-message-delivery.md) answers question 2 for native members, retained below as historical rationale. The remaining push proposals are open.
 
 1. **The bus hook, when bridged bus tools or internal records arrive.** Should step 1 run the sample's sentinel protocols on a `BeforeToolCall` built from each record, or, if sentinel still cannot run on a synthesized step, call a `swarm(policy=...)` callable whose decisions use inspect_ai's `SentinelAction` names? Recommendation: the sentinel adapter, so there is one monitor type. swarm-api.md's task-identity table bears on it: `policy` is logged by name only, and sentinel configuration is not hashed into the task identifier at all on `feature/sentinel`, so either way a monitoring ablation selects its monitor through a task argument.
 2. **Ordinary push for the messages channel.** The swarm adds nothing to a member's conversation (decision: Ransom, 2026-10-27; [How members learn of changes](#how-members-learn-of-changes)), which supersedes the decision of 2026-10-13 that ordinary notices, reminders and injections stay on an `on_continue` hook after M2. Does the messages channel push ordinary messages at all? The options:

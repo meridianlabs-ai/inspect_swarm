@@ -7,7 +7,7 @@ llms-description: "The `messages` channel: direct messages between members with 
 
 `messages()` lets members address each other. A member sends with `send_message` and reads what was sent to it with `read_messages`. `list_members` shows who is in the swarm and whether each member is still running. Every message goes through the swarm as a record from the member that sent it, so the log keeps who sent what to whom and when it was read.
 
-By default a member hears about new messages only through its tools. With `inject` enabled, a native member also receives unread messages automatically in its conversation.
+By default, the swarm adds no messages to a member's conversation. In that mode, a member hears about new messages only through its tools. With `inject` enabled, a native member also receives unread messages automatically in its conversation.
 
 ## Wiring
 
@@ -121,7 +121,7 @@ An empty message is refused. Once the swarm begins to stop, sends are refused an
 
 ## The record of messages
 
-The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`, in the span of the tool call that made them, or in the receiving loop's agent span for an injection. Its `kind` is one of:
+The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`, each in the span of the tool call that made it, or in the receiving loop's agent span for an injection. Its `kind` is one of:
 
 - `sent`: a send that reached the swarm, with its addresses, recipients, text and `reply_to` in `send.record`, why it was refused in `send.rejected` if it was, and `wake` in `data["record"]`. An inbox that is full, or a duplicate, is refused by the control `admit`.
 - `delivered`: a message delivered, with its recipients and commit sequence number in `delivery`.
@@ -130,7 +130,7 @@ The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`, in
 
 `depends_on` names each message once per loop, so a read of messages that an earlier wait reported depends on none of them.
 
-Match `data.delivery.message_id` or the delivery id in `ChatMessageUser.metadata["inspect_swarm"]` to messages in `ModelEvent.input`. The metadata also names the record ids. A match identifies logged inclusion; a read alone proves insertion, and a failed match does not prove absence. Provider-wire exposure is not guaranteed.
+Match `data.delivery.message_id` or the delivery id in `ChatMessageUser.metadata["inspect_swarm"]` to messages in `ModelEvent.input`. The metadata also names the record ids. A match identifies logged inclusion; an injection's `read` alone proves insertion, and a failed match does not prove absence. Provider-wire exposure is not guaranteed.
 
 The [metrics](analysis.qmd#communication) count these events for each member.
 

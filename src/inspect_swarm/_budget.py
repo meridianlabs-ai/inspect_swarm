@@ -332,14 +332,18 @@ class MemberContext:
     inject: bool = False
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
     span_id: str | None = None
-    # the own loop, bound by swarm_tools(), and whether ACP was bound to it then
+    # the agent channel of the member's own loop, bound by swarm_tools() where it is
+    # first resolved, and whether ACP was bound to that channel then
+    # with injection, only the loop identified by the turn gate may bind these
     loop: AgentChannel | None = None
     acp_bound: bool | None = None
-    # the own loop's agent span, whose views clear a persistent member's news;
-    # injection binds it at the gate, before tool resolution
+    # the agent span of that loop, recorded at the same binding: the loop whose views
+    # clear a persistent member's news while it is idle
+    # with injection, the gate first records the span before tool resolution
     loop_span: str | None = None
-    # the first loop to reach the gate in the member's own task; also the reader
-    # with injection, otherwise it may differ from loop
+    # the agent channel of the loop the turn gate holds: the first loop to reach the
+    # gate in the member's own task, which can differ from `loop`
+    # with injection, this also identifies the reader before `loop` binds
     turn_loop: AgentChannel | None = None
     # whether the member's boundary callbacks are running, for the bus's all-waiting
     # check and the background owner

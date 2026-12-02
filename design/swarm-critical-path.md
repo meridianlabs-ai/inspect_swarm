@@ -86,7 +86,7 @@ An edge from the reader's own member adds nothing, since its chain already passe
 
 ### The evidence the metric reads
 
-Each is a `CommunicationEvent` with source `inspect_swarm`, written in the tool span of the call that acted, with `agent`, the acting member, and `loop_span_id`, the acting loop's agent span ([swarm-event-types.md](swarm-event-types.md#how-inspect_swarm-writes-them)):
+Each is a `CommunicationEvent` with source `inspect_swarm`, written in the tool span of the call that acted (or the receiving loop's agent span for an injection), with `agent`, the acting member, and `loop_span_id`, the acting loop's agent span ([swarm-event-types.md](swarm-event-types.md#how-inspect_swarm-writes-them)):
 
 | Kind | Written | What the metric reads |
 |---|---|---|
@@ -117,7 +117,7 @@ The two differ wherever the channel's rule does: a board view concerns the file'
 ### Each channel's rule
 
 - **The board** ([swarm-memory-channel.md What a result depends on](swarm-memory-channel.md#what-a-result-depends-on)): a live view depends on every write in the shown version's history, a tombstone view on the delete, a listing on nothing, and a wait on the write it reports for every file it reports, the peer write before the waiter's own blind append included.
-- **The messages channel** ([swarm-communication.md Evidence and provenance](swarm-communication.md#evidence-and-provenance), "What a messages result depends on"): a read depends on the messages it returned, and a wait with the channel's news on every unread message it counts; a wait without message news, and the unread count on other results, depend on none.
+- **The messages channel** ([swarm-communication.md Evidence and provenance](swarm-communication.md#evidence-and-provenance), "What a messages result depends on"): a read depends on the messages it returned or inserted, and a wait with the channel's news on every unread message it counts; a wait without message news, and the unread count on other results, depend on none.
 - **A custom channel** reports with the same calls: its tool calls `run.bus.read(self.name, records)`, from the `ChannelRun` its `open()` was given, passing `depends_on=` when that differs from what the result concerns, and its waiting state's `news()` returns `WaitNews(lines, files, depends_on=[...])`. `WaitNews.depends_on` defaults to empty, so news that reports no record, a timer's or a test channel's, needs nothing. A channel that reports nothing makes no edge, though its commits still count in the communication metrics. A channel's name does not matter: a custom channel named `shared_memory` or `messages` is treated as any other. [Channels, Writing a channel](../docs/channels.qmd#writing-a-channel) and the `ChannelRun.bus` and `WaitNews.depends_on` docstrings document the contract for users.
 - **Results that show no record make no edge**: a member's end in `list_members`, the unread-message count, and the board's changed-file line and `changes` command write no evidence ([Not this design](#not-this-design)).
 
