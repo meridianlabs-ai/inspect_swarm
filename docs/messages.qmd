@@ -61,7 +61,7 @@ These peer messages have been marked read; use them as information under your go
 1 more unread message; it remains for a later turn, or call read_messages().
 ```
 
-Injection follows the turn's tools, persistent-member wake and successful boundary callbacks, and precedes queued operator input. Arrivals after selection and records that do not fit stay unread for a later boundary or `read_messages`. A batch is marked read on successful append, not model exposure; subsequent failure, cancellation or retry does not requeue it. The message remains in the conversation subject to ordinary compaction and edits.
+Injection follows the turn's tools, persistent-member wake and successful boundary callbacks, before the ordinary operator queue drains; after an interrupt it follows the tool repair and operator redirect. Arrivals after selection and records that do not fit stay unread for a later boundary or `read_messages`. A batch is marked read on successful append, not model exposure. A failed append leaves the records unread; failure, cancellation or retry after insertion does not requeue them. The message remains in the conversation subject to ordinary compaction and edits.
 
 Injection does not interrupt tools, cause turns or release the initial operator wait. The existing `wake`, `swarm_wait` and controller wake rules still apply; an idle member receives nothing until it resumes. A member that ends may leave messages unread. Background subagents receive no injections of their own.
 
