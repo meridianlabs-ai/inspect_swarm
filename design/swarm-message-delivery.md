@@ -4,7 +4,7 @@
 
 A native member receives unread peer messages at its next eligible turn boundary without calling `read_messages`. The messages channel selects recipients; the member's own loop stays its sole reader, with manual reads available.
 
-This branch implements the proposed answer to [communication's ordinary-push question](swarm-communication.md#open-questions): non-interrupting push for native messages-channel members. It is an opt-in exception to the 2026-10-27 no-added-messages decision, which remains the tools-only default. The bridged shared-inbox tools contract remains unchanged. Upstream acceptance is not claimed.
+The messages channel provides non-interrupting push for native members, answering [communication's ordinary-push question](swarm-communication.md#open-questions). It is an opt-in exception to the 2026-10-27 no-added-messages decision, which remains the tools-only default. The bridged shared-inbox tools contract remains unchanged.
 
 The implementation uses the existing [turn seam](swarm-turn-seam.md). It appends a user message to the member's conversation and marks the included records read in the same synchronous operation. There is no extra turn, hold, or change to another Inspect package.
 
@@ -170,7 +170,7 @@ All implementation is in inspect_swarm. Validation runs its checks and tests, in
 
 ## Open questions
 
-The local implementation answers communication's ordinary-push question for native members by using opt-in injection at the existing turn gate, with insertion as the read point, rather than posting a `Steer` between turns. Upstream acceptance remains pending; the remaining push proposals are separate questions.
+Automatic delivery answers communication's ordinary-push question for native members by using opt-in injection at the existing turn gate, with insertion as the read point, rather than posting a `Steer` between turns. The remaining push proposals are separate questions.
 
 ## Not this design
 

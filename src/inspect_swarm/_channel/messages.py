@@ -154,7 +154,7 @@ def messages(
         rate: The most messages one member may send in a sliding window of seconds, as `(count, seconds)`; `None` for no limit. A message to several members counts once.
         dedupe: Whether to refuse a message whose text a recipient still has unread from the same sender.
         max_wait: The channel's longest `swarm_wait` in seconds, at least 1. With other channels that wake waits, the longest of theirs applies.
-        inject: Automatically deliver unread messages at native members' own turn boundaries. `False` or `[]` selects none, `True` selects all, and a list selects exact member names after roster expansion. Selected members must use `swarm_tools()` in their own loop.
+        inject: Automatically deliver unread messages at native members' own turn boundaries. `False` or `[]` selects none, `True` selects all, and a list selects exact member names after roster expansion. `swarm()` validates the expanded roster and raises `ValueError` for unknown names or any selected bridged member, including `True` in a mixed roster. Unselected bridged members keep their manual tools. Selected members must use `swarm_tools()` in their own loop.
 
     Returns:
         The channel.
