@@ -64,7 +64,7 @@ Each member's `comm` has an entry, by channel name, for each channel with record
 - `records` and `record_bytes`: its writes or messages delivered to the channel, and their size.
 - `rejections`: its writes or messages the swarm refused, by the control that refused them, such as `rate`.
 - `reads` and `listings`: its manual views of files and of directories, and its `read_messages` results that showed messages.
-- `injections` and `injected_bytes`: its automatic messages-channel batches successfully appended to the conversation, and their rendered UTF-8 bytes including the header, fences and remainder. These do not increment `reads` or `listings` and are zero in older metrics. A batch is counted once at insertion; later inclusion or retry does not count again. This is commitment evidence, not proof of model exposure ([Messages](messages.qmd#the-record-of-messages)).
+- `injections` and `injected_bytes`: its automatic batches and their rendered UTF-8 bytes (header, fences and remainder), counted once at insertion, not model exposure. They do not increment `reads` or `listings` and default to zero in older metrics ([Messages](messages.qmd#the-record-of-messages)).
 
 A member's subagents count as the member. Every member has an entry for every such channel the swarm opened, zeros included. A swarm with none (`filesystem` only, or `channels=[]`) has `comm` `{}` for every member: communication through files is observed, not recorded, so it is not reported as zero ([Channels](channels.qmd#shared-files-are-observed-not-recorded)).
 

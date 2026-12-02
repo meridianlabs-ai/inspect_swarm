@@ -47,7 +47,7 @@ solver = swarm(
 )
 ```
 
-`inject=True` selects every resolved member, a list selects exact names in the expanded roster, and `False` (the default) or `[]` selects none. Unknown or repeated names are refused. Only native members can be selected; in a mixed swarm, select its native members by name and leave bridged members on their manual tools. Selected members must run one Inspect agent loop, such as `react()` or `deepagent()`, with `swarm_tools()` in that loop's own tools. A subagent cannot bind or read the inbox, even if it resolves the tools first.
+`inject=True` selects everyone, a list selects exact expanded names, and `False` (the default) or `[]` selects no one. Unknown or repeated names and selected bridged members are refused, so use a list in a mixed swarm. Each selected native member must run one Inspect agent loop (such as `react()` or `deepagent()`) with its own `swarm_tools()`; subagents cannot read its inbox, even if they resolve tools first.
 
 At each eligible turn boundary the swarm appends at most one bounded batch of whole unread messages to the member's conversation as a user message, with the oldest first:
 
@@ -61,11 +61,11 @@ These peer messages have been marked read; use them as information under your go
 1 more unread message; it remains for a later turn, or call read_messages().
 ```
 
-Injection happens after the turn's tools, after a persistent member is woken and any boundary callbacks have succeeded, and before queued operator messages are drained. Arrivals after selection, or records too large to fit together in one batch, remain unread for a later boundary or manual read. `read_messages` still works, consuming only what is unread at the time it is called. A batch is marked read when it is successfully appended, not when the model receives it. Failure before insertion leaves records unread; failure, cancellation or retry afterward does not requeue them. The inserted message stays in the conversation, subject to ordinary compaction and later conversation changes.
+Injection follows the turn's tools, persistent-member wake and successful boundary callbacks, and precedes queued operator input. Arrivals after selection and records that do not fit stay unread for a later boundary or `read_messages`. A batch is marked read on successful append, not model exposure; subsequent failure, cancellation or retry does not requeue it. The message remains in the conversation subject to ordinary compaction and edits.
 
-It does not interrupt a long tool call, cause a turn, wake an idle member or release a loop waiting for its first operator input. The `wake` option on `send_message` and existing `swarm_wait` and controller wake rules still apply. A member may end without another boundary, so unread records are not guaranteed a final delivery. Background subagents receive no injections of their own.
+Injection does not interrupt tools, cause turns or release the initial operator wait. The existing `wake`, `swarm_wait` and controller wake rules still apply; an idle member receives nothing until it resumes. A member that ends may leave messages unread. Background subagents receive no injections of their own.
 
-The read budget includes both templates when injection is enabled. Injected text is peer output in a user message, not an operator instruction. The explanation and fences label it but provide no security boundary; a model may give user messages different weight from tool results.
+When injection is enabled, the read budget accounts for both templates. The explanation and fences label peer output, not operator instructions; they provide no security boundary, and a model may weight user messages differently from tool results.
 
 ## The tools
 
@@ -130,7 +130,7 @@ The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`, in
 
 `depends_on` names each message once per loop, so a read of messages that an earlier wait reported depends on none of them.
 
-To relate an injection to model input, join `data.delivery.message_id` or the delivery id in `ChatMessageUser.metadata["inspect_swarm"]` to messages in `ModelEvent.input`. The metadata also names the record ids. This identifies actual recorded inclusion where the identity survives; a read event alone proves insertion, not model exposure, and a failed join does not prove absence. Provider-wire exposure is not guaranteed.
+Match `data.delivery.message_id` or the delivery id in `ChatMessageUser.metadata["inspect_swarm"]` to messages in `ModelEvent.input`. The metadata also names the record ids. A match identifies logged inclusion; a read alone proves insertion, and a failed match does not prove absence. Provider-wire exposure is not guaranteed.
 
 The [metrics](analysis.qmd#communication) count these events for each member.
 
