@@ -241,8 +241,8 @@ def comm_read(
     injection: dict[str, JsonValue] | None = None,
     injected_bytes: int = 0,
 ) -> None:
-    # a loop's tool showed peer content, or an injection committed it; from the
-    # channel's state, never from the content: `records` are the records the result concerns, `depends_on` those whose
+    # from the channel's state, never from the content: `records` are the records
+    # the read or injection concerns, `depends_on` those whose
     # content or news it showed that no earlier result of the loop had, and the shared
     # memory's `files` the versions it showed
     shown: dict[str, JsonValue] = {} if files is None else {"files": files}

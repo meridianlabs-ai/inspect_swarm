@@ -473,31 +473,6 @@ async def test_inject_selects_after_successful_callbacks_only() -> None:
         await _callback_case(outcome)
 
 
-@pytest.mark.anyio
-async def test_inject_append_failure_preserves_the_real_message_limit() -> None:
-    ready, sent = anyio.Event(), anyio.Event()
-
-    async def controller(control: SwarmControl) -> StopReason:
-        control.start("receiver", preamble=False)
-        control.start("sender")
-        return await _drain(control)
-
-    ran = await _run(
-        [
-            member(
-                _await_batch(_limited_boundary(post_operator=False), ready, sent),
-                name="receiver",
-                limits=[message_limit(1)],
-            ),
-            member(_send_batch(ready, sent, ["too late to fit"]), name="sender"),
-        ],
-        controller,
-        channels=[messages(inject=["receiver"])],
-    )
-    assert _statuses(ran)["receiver"] == "member_limit:message"
-    assert not _reads(ran)
-
-
 async def _time_limit_boundary_case(overdue: bool) -> None:
     ready, sent = anyio.Event(), anyio.Event()
     conversations: list[list[ChatMessage]] = []
@@ -1184,7 +1159,14 @@ def _limited_boundary(post_operator: bool) -> Agent:
 
 
 @pytest.mark.anyio
-async def test_inject_operator_drain_limit_keeps_earlier_commitment() -> None:
+@pytest.mark.parametrize(
+    "post_operator, limit",
+    [(False, 1), (True, 2)],
+    ids=["append", "operator_drain"],
+)
+async def test_inject_message_limit_preserves_commitment(
+    post_operator: bool, limit: int
+) -> None:
     ready, sent = anyio.Event(), anyio.Event()
 
     async def controller(control: SwarmControl) -> StopReason:
@@ -1195,9 +1177,9 @@ async def test_inject_operator_drain_limit_keeps_earlier_commitment() -> None:
     ran = await _run(
         [
             member(
-                _await_batch(_limited_boundary(post_operator=True), ready, sent),
+                _await_batch(_limited_boundary(post_operator), ready, sent),
                 name="receiver",
-                limits=[message_limit(2)],
+                limits=[message_limit(limit)],
             ),
             member(_send_batch(ready, sent, ["peer message"]), name="sender"),
         ],
@@ -1205,8 +1187,11 @@ async def test_inject_operator_drain_limit_keeps_earlier_commitment() -> None:
         channels=[messages(inject=["receiver"])],
     )
     assert _statuses(ran)["receiver"] == "member_limit:message"
-    [read] = _reads(ran)
-    assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+    if post_operator:
+        [read] = _reads(ran)
+        assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+    else:
+        assert not _reads(ran)
 
 
 @pytest.mark.anyio

@@ -210,7 +210,6 @@ class MemberGate:
     def turn_closed(self) -> bool:
         return self._turn_closed
 
-    # Whether the member required the turn gate, but its own loop never reached it.
     def unsupervised(self) -> bool:
         return (
             self.registered or self.persistent or self.context.inject
@@ -380,7 +379,6 @@ class MemberGate:
             self._end_if_requested()
             return False
         elif self.context.inject and current_agent_span_id() != self.context.loop_span:
-            # A child may run in the same channel but has a span of its own.
             return False
         self.state = state
         self.reached = True
@@ -409,8 +407,7 @@ class MemberGate:
                 rewritten = await self._hold(index, messages, state)
         if self.context.inject:
             self._end_if_requested()
-            # A deadline's timer may not have delivered cancellation yet when a
-            # member reaches this boundary without an intervening checkpoint.
+            # the deadline may have elapsed before its timer task ran
             for node in self.time_nodes:
                 if node.overdue():
                     await node.expire()
@@ -419,7 +416,7 @@ class MemberGate:
                 raise TypeError(
                     f"Member {self.name!r} has automatic message injection, but its agent loop did not pass its own message list to before_turn()."
                 )
-            # Peer input must not satisfy the channel's initial user-input wait.
+            # peer input must not release the initial operator wait
             if any(isinstance(message, ChatMessageUser) for message in messages):
                 from ._bus._bus import current_bus
 

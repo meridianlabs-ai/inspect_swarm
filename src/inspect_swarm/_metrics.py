@@ -35,8 +35,7 @@ class CommMetrics(BaseModel):
     # those that showed a listing of it
     reads: int = 0
     listings: int = 0
-    # automatic batches inserted into the conversation, counted at commitment;
-    # their UTF-8 bytes include the attribution and remainder lines
+    # automatic batches and their rendered UTF-8 bytes, counted at insertion
     injections: int = 0
     injected_bytes: int = 0
 

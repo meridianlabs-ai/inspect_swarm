@@ -154,7 +154,7 @@ def messages(
         rate: The most messages one member may send in a sliding window of seconds, as `(count, seconds)`; `None` for no limit. A message to several members counts once.
         dedupe: Whether to refuse a message whose text a recipient still has unread from the same sender.
         max_wait: The channel's longest `swarm_wait` in seconds, at least 1. With other channels that wake waits, the longest of theirs applies.
-        inject: Automatically deliver unread messages at native members' own turn boundaries. `False` or `[]` selects none, `True` selects all, and a list selects exact member names after roster expansion. `swarm()` validates the expanded roster and raises `ValueError` for unknown names or any selected bridged member, including `True` in a mixed roster. Unselected bridged members keep their manual tools. Selected members must use `swarm_tools()` in their own loop.
+        inject: Append unread messages at selected native members' own turn boundaries, marking them read on insertion. `False` or `[]` selects none, `True` all, and a list exact expanded member names. `swarm()` raises `ValueError` for unknown names or selected bridged members (including `True` in a mixed swarm). Unselected members keep manual reads. Selected members must use `swarm_tools()` in their own loop.
 
     Returns:
         The channel.
@@ -413,8 +413,8 @@ class MessagesState:
         assert message.id is not None
         evidence: dict[str, JsonValue] = {"id": delivery, "message_id": message.id}
         size = utf8_bytes(text)
-        # The conversation may enforce a message limit. Commit only after the append
-        # succeeds, with no await between selection, insertion and acknowledgment.
+        # append can raise a message limit; acknowledge only on success, without
+        # yielding between selection and acknowledgment
         messages.append(message)
         self._acknowledge(name, records)
         self._bus.read(CHANNEL, records, injection=evidence, injected_bytes=size)
