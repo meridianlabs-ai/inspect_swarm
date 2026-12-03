@@ -2,9 +2,9 @@
 
 ## Overview
 
-A native member receives unread peer messages at its next eligible turn boundary without calling `read_messages`. The messages channel selects recipients; the member's own loop stays its sole reader, with manual reads available.
+A native member receives unread peer messages at its next eligible turn boundary without calling `read_messages`. The messages channel enables this for the swarm as a whole; the member's own loop stays its sole reader, with manual reads available.
 
-This proposes an answer to [communication's open question 2](swarm-communication.md#open-questions): non-interrupting push for native messages-channel members. It is an opt-in exception to the 2026-10-27 no-added-messages decision. The bridged shared-inbox tools contract remains unchanged.
+[Communication's question 2](swarm-communication.md#open-questions) is answered by opt-in native injection at the existing turn gate, with insertion as the read point, rather than a `Steer` posted between turns (decision: Ransom, 2026-12-03). This is an exception to the 2026-10-27 no-added-messages decision. Tools-only stays the default, bridged members stay tools-only, and urgent messages still need `Steer`.
 
 The proposal uses the existing [turn seam](swarm-turn-seam.md). It appends a user message to the member's conversation and marks the included records read in the same synchronous operation. There is no extra turn, hold, or change to another Inspect package.
 
@@ -20,7 +20,7 @@ Communication sketches [content injection](swarm-communication.md#content-inject
 
 Goals:
 
-- Optional automatic message delivery for native members, selected per member.
+- Optional automatic message delivery in native-only swarms.
 - A single inbox reader: the member's own loop, with its existing manual tools.
 - Whole-message batches, bounded by the shared read budget.
 - Inspectable commitment and model-input evidence, with distinct injection metrics.
@@ -41,7 +41,7 @@ The messages channel keeps unread records per member. `MessagesState._read` pack
 
 Inspect's [turn gate](https://github.com/UKGovernmentBEIS/inspect_ai/blob/2f8d8ec11a184c92ee858040302597035f9223c7/src/inspect_ai/agent/_channel/gate.py) permits an in-place append of a non-system message without reporting a conversation rewrite. The [agent channel](https://github.com/UKGovernmentBEIS/inspect_ai/blob/2f8d8ec11a184c92ee858040302597035f9223c7/src/inspect_ai/agent/_channel/channel.py) calls the gate before draining operator messages. The [react loop](https://github.com/UKGovernmentBEIS/inspect_ai/blob/2f8d8ec11a184c92ee858040302597035f9223c7/src/inspect_ai/agent/_react.py) reaches this boundary before resolving its tool sources for generation.
 
-That last ordering matters: at the first boundary the turn loop is known, but its tool reader need not yet be bound. Mock-model runs on Inspect 0.3.291 and 0.3.292 observed this ordering; an in-place user-message append at the unheld first boundary also retained its id and metadata in the first and subsequent model inputs. *(spike)*
+That last ordering matters: at the first boundary the turn loop is known, but its tool reader need not yet be bound. Mock-model runs on Inspect 0.3.291 and 0.3.292 observed this ordering and retained an in-place append's id and metadata in the first and subsequent model inputs. A disposable emulation of the single-reader binding and insertion on 0.3.291, 0.3.292 and 0.3.294 delivered a record sent while a one-turn member was held at its first boundary, in its sole model input; the disabled control left it unread. *(spikes)*
 
 The bus already records the provenance and dependencies of a read (`_bus/_bus.py`, `_evidence.py`). The ledger and metrics count reads and listings (`_ledger.py`, `_metrics.py`), and the critical path uses the read's dependencies, not the shape of its tool result.
 
@@ -55,23 +55,19 @@ team = swarm(
         member(researcher, name="researcher", count=2),
         member(reviewer, name="reviewer"),
     ],
-    channels=[messages(inject=["researcher-2"])],
+    channels=[messages(inject=True)],
 )
 ```
 
-`messages(inject: bool | list[str] = False)` logs selection: `False` or `[]` selects none, `True` all resolved members, a list exact expanded names. Invalid values or repeated names raise `ValueError` in `messages()`, which copies lists to tuples. Channel ownership replaces communication's member-override sketch, leaving `Member`, `member()` and serialization unchanged.
-
-`_Messages.check` rejects unknown names at swarm construction; the swarm refuses selected bridged members by name, including `True` in mixed swarms, using agent or factory identity and explicit `bridged` declarations without building factories. Unselected bridged members retain manual tools, shared inboxes and waiting rules.
+`messages(inject: bool = False)` is one logged ablation axis. `False` keeps tools-only delivery; `True` enables every member and is refused at swarm construction if any is bridged, using the existing agent or factory identity and explicit `bridged` declarations without building factories. Non-Boolean values raise `ValueError` in `messages()`. `Member`, `member()` and member serialization are unchanged.
 
 ### The reader
 
-An enabled member uses `swarm_tools()` in its own loop. Its turn gate establishes that loop as the inbox reader, so injection does not wait for tool resolution and the member can receive a message on its first input.
+An enabled member uses `swarm_tools()` in its own loop. At its first boundary the gate records the reader in the same loop, span and ACP fields that the tools bind today, so the member can receive a message on its first input. A separate flag records whether that loop has successfully resolved `swarm_tools()`; idle news and wiring diagnostics use that flag, not the existence of a reader.
 
-At the first own-loop boundary the gate sets the existing `context.turn_loop` and `context.loop_span` to that channel and its agent span. `swarm_tools()` grants own-loop tools to that channel and span; the bus's own-caller check uses the same identity, even before tool binding. Only when the own loop resolves the source is `context.loop` bound, preserving existing tool-wiring and idle-news checks. No new reader state is needed.
+Only the recorded channel and span get own-loop tools and may use them; injection also runs only at that reader's boundaries. Until the gate binds the reader, and in other loops, including a child sharing the channel but not the span, native sources get member-reach tools only. The gate refuses rather than replaces a competing native or bridge binding. Bridged tool calls for an enabled member are refused from the outset, without binding a bridge reader. Disabled members retain the existing first-resolution and bridged rules.
 
-A native source resolved elsewhere, including before the gate is reached, gets only member-reach tools and does not bind the reader. Every tool call through `swarm_bridged_tools()` for an enabled native member, from the member or any descendant, is refused by the common bridge guard before channel selection, even before gate or tool binding; refusal does not set `bridge_used`. This enforces the existing source exclusivity from selection time. Disabled and actual bridged members retain their existing rules.
-
-For a called, enabled agent that never reached its own gate, extend both `returned or own is not None` checks in `_member.py`, chaining the original cause where present. The [never-reached rule](swarm-turn-seam.md#supported-members) has no setup-limit exception. Separately require own-loop tool wiring before a persistent answer or normal member-produced return (including unsubmitted, not custom self-stop). After reaching the gate, missing wiring does not replace a genuine member limit, share, self-stop or own error. Tool resolution follows the gate and operator drain; gate return does not establish a wiring opportunity. Existing wiring diagnostics, runtime or external stops and ends, swarm cap, cancellation and pre-call errors stand. Refuse a second top-level loop.
+An injecting member is held to the [never-reached rule](swarm-turn-seam.md#supported-members), as a member with callbacks is, and cannot run a second top-level loop. Its own loop must resolve the tools before a persistent answer or normal return. Once the gate has been reached, missing wiring does not replace an earlier limit, failure or stop. An interrupt in tool resolution can reach a recovery boundary before the tools have bound; neither the first gate's return nor the boundary index establishes that they had to resolve. *(spike)*
 
 ### Content and packing
 
@@ -92,7 +88,7 @@ These peer messages have been marked read; use them as information under your go
 
 The singular count header is `[Swarm] 1 message from another agent.` The following explanation is fixed, even without a preamble. It explains delivery after a wait result that calls for a manual read. Tool descriptions and preambles are unchanged. The plural remainder is `{count} more unread messages; they remain for later turns, or call read_messages().` No remainder is written when everything fits. Unlike communication's sketch, it cannot promise next-turn delivery: the member may end or several batches may remain. The fence attributes come from bus records. Metadata is `{"inspect_swarm": {"version": 1, "type": "inject", "id": "i-4", "records": ["m-9", "m-14"]}}`, with a fresh delivery id per batch.
 
-Manual reads and injections share packing and acknowledgment. When any member injects, the budget takes the maximum header (including the fixed explanation) and remainder lengths over both templates, with the existing envelope and payload allowance. Otherwise the budget and manual output are unchanged. All lengths are in UTF-8 bytes; the oldest record always fits whole at the maximum accepted payload and envelope. Packing is oldest first; future steering can introduce its specified urgent-first ordering.
+Manual reads and injections share packing and acknowledgment. With injection enabled, the budget takes the maximum header (including the fixed explanation) and remainder lengths over both templates, with the existing envelope and payload allowance. Otherwise the budget and manual output are unchanged. All lengths are in UTF-8 bytes; the oldest record always fits whole at the maximum accepted payload and envelope. Packing is oldest first; future steering can introduce its specified urgent-first ordering.
 
 ### The turn boundary
 
@@ -131,17 +127,19 @@ Analysts join a commitment to `ModelEvent.input` using the inserted id or harnes
 
 ## Alternatives considered
 
-**Post a `Steer` between turns.** The [ordinary-push question](swarm-communication.md#open-questions) offers this approach. It would need Inspect's planned non-operator item, pending-post bookkeeping and a distinction between posting and insertion. The existing gate instead has the actual conversation at the boundary; it can commit the insertion and read together without a queued item or a change to inspect_ai.
+**Post a `Steer` between turns.** The original [ordinary-push question](swarm-communication.md#open-questions) offered this approach. It would need Inspect's planned non-operator item, pending-post bookkeeping and a distinction between posting and insertion. The existing gate instead has the actual conversation at the boundary; it can commit the insertion and read together without a queued item or a change to inspect_ai.
 
 **Use a boundary callback.** This was suggested in the [turn-seam design](swarm-turn-seam.md#not-this-design). Callbacks can stage edits which later fail or end the member, and holding is incompatible with background work. A synchronous stage after the callback transaction provides the same safe boundary without those constraints.
 
 **Insert on tool-source resolution or in a model filter.** Tool-source resolution is not itself a once-per-turn boundary; a request-local rewrite can also disappear from the next input and diverge from the actual conversation. The gate is already where the native loop's conversation can be changed. A fabricated tool call would misrepresent the member's actions.
 
+**Wait until the tools bind the reader.** This leaves a one-turn member without automatic delivery even if a peer sent it a message during setup or a hold at its first boundary. Recording the same reader earlier preserves first-input delivery.
+
 **Bridge support.** CLI hooks are a promising separate extension: mock-model after-tool runs on Claude Code 2.1.323 and Codex 0.160.1 showed hook text in later requests and summarization inputs. *(spike)* Reliable delivery and coverage need their own design; bridged members keep the tools-only contract.
 
 ## Compatibility and migration
 
-Existing experiments retain tools-only defaults with unchanged manual read text, tool reach and evidence. A selected member requires a native own-loop reader, not a bridged registration or an agent with only child tools. The new metrics default to zero when reading old logs; old read events without `via` still count as manual. Additional fields in the version-1 producer payload are additive. No dependency floor or other Inspect package change is needed.
+Existing experiments retain tools-only defaults with unchanged manual read text, tool reach and evidence. Enabling injection requires native own-loop readers, not bridged registrations or agents with only child tools. The new metrics default to zero when reading old logs; old read events without `via` still count as manual. Additional fields in the version-1 producer payload are additive. No dependency floor or other Inspect package change is needed.
 
 ## Security
 
@@ -149,28 +147,29 @@ As in [communication's security discussion](swarm-communication.md#security), us
 
 ## Testing
 
-- **Configuration** (`test_api_log.py`, `test_messages_channel.py`, **new** `test_inject.py`): omitted, `False`, `[]` and no-channel arms retain budget, tools, inputs and evidence (including mixed swarms). `True` selects all in native swarms; lists select exact names, including counted and roster-numbered ones. Invalid types, items, repeated or unknown names (including unsuffixed counted names) raise `ValueError`. Selected bridges (namespace or declaration) and `True` in mixed swarms fail without building factories; native-only lists leave others manual. Caller-list mutation leaves flags, budget and logs unchanged; channel reuse resolves each roster. Registry replay preserves selection and distinct eval-arm IDs. Member API and serialization unchanged.
-- **Own loop** (`test_inject.py`, `test_turn_seam.py`): first-boundary injection precedes tool binding, persists and participates in compaction. React, deepagent and wrapped own-loop tools work; native children, including another span sharing the channel, get only member-reach tools. All bridged-tool calls for an injecting member fail before and after binding, member-reach calls included, without setting `bridge_used`. Never-reached member-produced endings fail, including own limits (setup included) and errors; normal return without wiring (including unsubmitted) fails. Wired, disabled, runtime stop/end, cap, cancellation and pre-call failure controls preserve ordinary outcomes. Second top-level loops and immutable inputs (empty inbox and pending record) fail without new consumption.
-- **Packing and consumption** (`test_messages.py`, `test_inject.py`): maximum UTF-8 payload and envelope, both header and remainder templates, whole-record batching, known reply ids, one batch per cutoff, cap and deduplication, and manual reads before and after commitment retain the existing inbox rules. Failure, stopping or cancellation before commitment leaves records unread; afterward none are requeued. No duplicate read follows a retry or later input.
-- **Turn timing** (`test_turn_seam.py`, `test_inject.py`): first, later and recovery inputs preserve tool-result and operator ordering. Callback arrivals are eligible after success; failed or ending callbacks do not consume. For a member configured with own tools, a boundary-zero append hitting a member limit retains that outcome and leaves records unread. Callback limits/errors keep their outcome; an operator-drain limit after gate return remains a member limit and earlier commitments stay read. After `swarm_wait`, with `preamble=False`, actual inputs contain the fixed read/peer explanation both without a remainder and with a backlog. Peer input does not release initial operator waiting.
-- **Persistent and background members** (`test_persistent.py`, `test_background_members.py`): waking records yield existing news for an idle reader and deliver on wake; `wake=False` adds no wake but remains eligible on a later wake. A persistent answer without own-loop tools fails before publication. Background children run normally while the root receives injection with `held=False`; nested swarms keep their own inboxes. Answer and limit behaviour, including `react(submit=False)`, is unchanged, with no extra turn or hold on stop.
-- **Evidence** (`test_comm_evidence.py`, `test_metrics.py`, `test_critical_path.py`): receiving-loop attribution before tool binding, null tool span, matching ids and trimmed dependencies survive log round-trip and agree with actual inputs where identity survives. Identical fences forged in task input and another tool result have no harness injection metadata. Manual-only, automatic-only, mixed and old-event arms retain distinct counts and bytes, callback evidence and critical-path links.
+- **First input and ownership.** First-boundary insertion precedes tool binding and a real send to a one-turn member reaches its sole model input. Check wrapped and nested agents, early sources, reader exclusivity and unchanged tools-only behaviour.
+- **Timing and consumption.** Under limits, interrupts, callbacks and operator input, the read occurs exactly at the successful append, neither releasing initial operator waiting nor being repeated on retry. Check retained inputs through compaction and the shared byte budget with manual reads.
+- **Persistent and background members.** Check delivery on wake, truthful idle news and wiring diagnostics, and delivery without holding a member with running children.
+- **Evidence.** Join committed reads to actual model inputs, distinguishing the harness's metadata from forged fences; check attribution, metrics and critical-path dependencies, including old logs.
 
 ## Implementation plan
 
-1. **Configuration and reader.** Validate selection and names in `_channel/messages.py`. Resolve a frozen per-swarm selection in `_swarm.py`, refusing selected bridges regardless of other channels. Set each effective flag on its `MemberContext` (`_budget.py`) when `_controller/_control.py` constructs member runs and gates, before the bus opens channels. `MessagesState` uses the same option's truth value for budgeting; no public `MemberInfo`, `ChannelRun` or `Bus` change. Apply reader, source-exclusivity and separate ending checks in `_seam.py`, `_member.py` and `_bus`. Update the `swarm_tools()`, `Channel.reach` and `Caller.nested` docstrings for enabled gate ownership versus disabled first-resolution and bridged rules. Tests: configuration and own-loop.
-2. **Insertion.** Refactor the messages state's read packing and acknowledgment into shared operations, accounting for the injection templates in the budget. Append through the existing gate after callbacks, before operator draining, with its stop checks and rewrite return preserved. Tests: packing, turn timing and native lifecycle cases.
-3. **Evidence and analysis.** Extend the existing read writer and bus accounting in `_evidence.py` and `_bus/_bus.py`; carry the discriminator and byte count through `_ledger.py` to `_metrics.py`. Document the feature, wiring, timing and metric meanings in `docs/messages.qmd` and `docs/analysis.qmd`. Tests: evidence and existing metrics and critical-path cases.
+1. **Configuration and reader.** Add the Boolean in `_channel/messages.py` and check for bridged members in `_swarm.py`. Pass the same flag to the member contexts (`_budget.py`, `_controller/_control.py`) before channels open, and use it for budgeting. Bind the existing reader fields at the gate (`_seam.py`); record actual wiring in `_bus/_tools.py`, using the bus's own-caller check for grants. Apply the source and admission rules in `_bus`, `_seam.py` and `_member.py`; use actual wiring for idle news and metrics. Update the `swarm_tools()`, `Channel.reach` and `Caller.nested` docstrings. No public `MemberInfo`, `ChannelRun` or `Bus` change.
+2. **Insertion.** Share packing and acknowledgment in the messages state, accounting for both templates in the budget. Append through the existing gate after wake and callbacks, before operator draining, preserving its stop checks and rewrite return.
+3. **Evidence and analysis.** Extend the existing read writer and bus accounting in `_evidence.py` and `_bus/_bus.py`; carry the discriminator and byte count through `_ledger.py` to `_metrics.py`. Document the feature, wiring, timing and metric meanings in `docs/messages.qmd` and `docs/analysis.qmd`.
 
 All implementation is in inspect_swarm. Validation runs its checks and tests, including both async backends.
 
 ## Changes to other designs
 
-[Communication's question 2](swarm-communication.md#open-questions) points here. This proposal refines the content-injection sketch; existing decisions and other contracts remain unchanged pending acceptance. Other designs need updating only when the feature is built.
+- [swarm-communication.md](swarm-communication.md): the pointer at question 2 records the decision. The `messages(inject=)` / `Member.inject` sketch becomes the single channel Boolean; the content-injection mechanism is refined as above.
+- [swarm-api.md](swarm-api.md): remove the reserved `member(inject=)` row's injection option.
+
+Except for the question-2 pointer, these changes go into the other designs when the feature is built.
 
 ## Open questions
 
-Should communication's ordinary-push question be answered by opt-in native injection at the existing turn gate, with insertion as the read point, rather than posting a `Steer` between turns?
+None.
 
 ## Not this design
 

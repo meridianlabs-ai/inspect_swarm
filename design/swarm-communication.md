@@ -883,7 +883,7 @@ Push for bridged members is inspect_swe work and is not in this plan.
 
 ## Open questions
 
-Question 2 has a [proposed answer for native members](swarm-message-delivery.md), awaiting maintainer acceptance; its original wording below is preserved.
+Question 2 is [decided for native members](swarm-message-delivery.md) (decision: Ransom, 2026-12-03): opt-in injection at the existing turn gate, with insertion as the read point, not a `Steer` posted between turns. Urgent steering stays separate; the question's original wording below is preserved.
 
 1. **The bus hook, when bridged bus tools or internal records arrive.** Should step 1 run the sample's sentinel protocols on a `BeforeToolCall` built from each record, or, if sentinel still cannot run on a synthesized step, call a `swarm(policy=...)` callable whose decisions use inspect_ai's `SentinelAction` names? Recommendation: the sentinel adapter, so there is one monitor type. swarm-api.md's task-identity table bears on it: `policy` is logged by name only, and sentinel configuration is not hashed into the task identifier at all on `feature/sentinel`, so either way a monitoring ablation selects its monitor through a task argument.
 2. **Ordinary push for the messages channel.** The swarm adds nothing to a member's conversation (decision: Ransom, 2026-10-27; [How members learn of changes](#how-members-learn-of-changes)), which supersedes the decision of 2026-10-13 that ordinary notices, reminders and injections stay on an `on_continue` hook after M2. Does the messages channel push ordinary messages at all? The options:
