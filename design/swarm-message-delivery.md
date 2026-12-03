@@ -164,6 +164,7 @@ All implementation is in inspect_swarm. Validation runs its checks and tests, in
 
 - [swarm-communication.md](swarm-communication.md): the pointer at question 2 records the decision. The `messages(inject=)` / `Member.inject` sketch becomes the single channel Boolean; the content-injection mechanism is refined as above.
 - [swarm-api.md](swarm-api.md): remove the reserved `member(inject=)` row's injection option.
+- [swarm.md](swarm.md) (ordinary push and push-delivery prerequisite), [swarm-overview.md](swarm-overview.md) (push after M2), and [swarm-implementation-plan.md](swarm-implementation-plan.md) (push roadmap and Decision 14): mark question 2 decided (Ransom, 2026-12-03), recording the opt-in native exception to the tools-only default while preserving the historical 2026-10-27 decision.
 
 Except for the question-2 pointer, these changes go into the other designs when the feature is built.
 
