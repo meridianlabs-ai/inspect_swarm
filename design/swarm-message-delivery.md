@@ -65,9 +65,9 @@ team = swarm(
 
 An enabled member uses `swarm_tools()` in its own loop. At its first boundary the gate records the reader in the same loop, span and ACP fields that the tools bind today, so the member can receive a message on its first input. A separate flag records whether that loop has successfully resolved `swarm_tools()`; idle news and wiring diagnostics use that flag, not the existence of a reader.
 
-Only the recorded channel and span get own-loop tools and may use them; injection also runs only at that reader's boundaries. Until the gate binds the reader, and in other loops, including a child sharing the channel but not the span, native sources get member-reach tools only. The gate refuses rather than replaces a competing native or bridge binding. Bridged tool calls for an enabled member are refused from the outset, without binding a bridge reader. Disabled members retain the existing first-resolution and bridged rules.
+Only the recorded channel and span get own-loop tools and may use them; injection also runs only at that reader's boundaries. Until the gate binds the reader, and in other loops, including a child sharing the channel but not the span, native sources get member-reach tools only. Bridged tool calls for an enabled member are refused from the outset, without binding a bridge reader. Disabled members retain the existing first-resolution and bridged rules.
 
-An injecting member is held to the [never-reached rule](swarm-turn-seam.md#supported-members), as a member with callbacks is, and cannot run a second top-level loop. Its own loop must resolve the tools before a persistent answer or normal return. Once the gate has been reached, missing wiring does not replace an earlier limit, failure or stop. An interrupt in tool resolution can reach a recovery boundary before the tools have bound; neither the first gate's return nor the boundary index establishes that they had to resolve. *(spike)*
+An injecting member is held to the [never-reached rule](swarm-turn-seam.md#supported-members), as a member with callbacks is, and cannot run a second top-level loop. A persistent answer or normal return without successful own-loop tool resolution is a supervision failure (`errored`). Once the gate has been reached, a genuine earlier ending keeps its existing outcome.
 
 ### Content and packing
 
@@ -133,7 +133,7 @@ Analysts join a commitment to `ModelEvent.input` using the inserted id or harnes
 
 **Insert on tool-source resolution or in a model filter.** Tool-source resolution is not itself a once-per-turn boundary; a request-local rewrite can also disappear from the next input and diverge from the actual conversation. The gate is already where the native loop's conversation can be changed. A fabricated tool call would misrepresent the member's actions.
 
-**Wait until the tools bind the reader.** This leaves a one-turn member without automatic delivery even if a peer sent it a message during setup or a hold at its first boundary. Recording the same reader earlier preserves first-input delivery.
+**Wait until the tools bind the reader.** This leaves a one-turn member without automatic delivery even if a peer sent it a message during setup or a hold at its first boundary. Recording the same reader earlier preserves first-input delivery. Even then, a redirect during tool resolution can reach a recovery boundary before wiring and proceed normally; requiring wiring at a fixed boundary index would reject that run. *(spike)*
 
 **Bridge support.** CLI hooks are a promising separate extension: mock-model after-tool runs on Claude Code 2.1.323 and Codex 0.160.1 showed hook text in later requests and summarization inputs. *(spike)* Reliable delivery and coverage need their own design; bridged members keep the tools-only contract.
 
