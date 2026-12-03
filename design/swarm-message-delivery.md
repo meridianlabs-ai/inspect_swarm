@@ -65,9 +65,9 @@ team = swarm(
 
 An enabled member uses `swarm_tools()` in its own loop. At its first boundary the gate records the reader in the same loop, span and ACP fields that the tools bind today, so the member can receive a message on its first input. A separate flag records whether that loop has successfully resolved `swarm_tools()`; idle news and wiring diagnostics use that flag, not the existence of a reader.
 
-Only the recorded channel and span get own-loop tools and may use them; injection also runs only at that reader's boundaries. Until the gate binds the reader, and in other loops, including a child sharing the channel but not the span, native sources get member-reach tools only. Bridged tool calls for an enabled member are refused from the outset, without binding a bridge reader. Disabled members retain the existing first-resolution and bridged rules.
+Only the recorded channel and span get own-loop tools and may use them; injection also runs only at that reader's boundaries. Until the gate binds the reader, and in other loops, including a child sharing the channel but not the span, native sources get member-reach tools only. Bridged tool calls for an enabled member are refused from the outset, without binding a bridge reader. Otherwise an early native or bridged source, or an already held tool, could consume messages before the gate establishes the reader, and channel-only grants would expose inbox tools to a child sharing the channel in a distinct span. Disabled members retain the existing first-resolution and bridged rules.
 
-An injecting member is held to the [never-reached rule](swarm-turn-seam.md#supported-members), as a member with callbacks is, and cannot run a second top-level loop. A persistent answer or normal return without successful own-loop tool resolution is a supervision failure (`errored`). Once the gate has been reached, a genuine earlier ending keeps its existing outcome.
+An injecting member is held to the [never-reached rule](swarm-turn-seam.md#supported-members), as a member with callbacks is, and cannot run a second top-level loop. A persistent answer or normal return without successful own-loop tool resolution fails the sample under the same supervision-failure classification as the never-reached rule (member `errored`). Once the gate has been reached, a genuine earlier ending keeps its existing outcome.
 
 ### Content and packing
 
@@ -94,7 +94,7 @@ Manual reads and injections share packing and acknowledgment. With injection ena
 
 The existing own-loop gate runs a synchronous injection stage after wake and callback processing, before the operator queue drains:
 
-1. It rechecks stopping and requires a mutable conversation list at every eligible own-loop boundary, even with no unread records or user message. Refusal consumes nothing. With an empty inbox or no user message yet, injection waits until a later boundary; peer input must not release initial operator waiting.
+1. At every eligible own-loop boundary, it rechecks stopping; if continuing, a conversation that is not a mutable list fails the sample with a `TypeError`, consuming nothing even with no unread records or user message. With an empty inbox or no user message yet, injection waits until a later boundary; peer input must not release initial operator waiting.
 2. It selects and formats the oldest whole batch that fits at this arrival cutoff, preparing the message and evidence without changing the inbox or read accounting.
 3. It appends that message to the conversation, acknowledges exactly those records in the inbox (including the known ids used for replies), and writes the read evidence. These steps do not await.
 
@@ -139,7 +139,7 @@ Analysts join a commitment to `ModelEvent.input` using the inserted id or harnes
 
 ## Compatibility and migration
 
-Existing experiments retain tools-only defaults with unchanged manual read text, tool reach and evidence. Enabling injection requires native own-loop readers, not bridged registrations or agents with only child tools. The new metrics default to zero when reading old logs; old read events without `via` still count as manual. Additional fields in the version-1 producer payload are additive. No dependency floor or other Inspect package change is needed.
+Existing experiments retain tools-only defaults with unchanged manual read text, tool reach and evidence. With injection enabled, each member's own loop must resolve `swarm_tools()`; bridged registrations and agents with only child tools are unsupported. The new metrics default to zero when reading old logs; old read events without `via` still count as manual. Additional fields in the version-1 producer payload are additive. No dependency floor or other Inspect package change is needed.
 
 ## Security
 
