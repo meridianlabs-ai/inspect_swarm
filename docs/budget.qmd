@@ -5,7 +5,7 @@ llms-description: "The swarm's cost, token and time caps with `Budget`: defaults
 
 ## Overview
 
-A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts and stops its members at 95% of each. The other 5% (`reserve`) covers calls already in flight when the swarm stops. A single call that reaches both a cap and the sample's limit ends the sample on the sample's limit.
+A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts and stops its members at 95% of each. The other 5% (`reserve`) covers calls already in flight when the swarm stops. A single model call that exceeds the sample's cost or token limit ends the sample even if it also trips a swarm cap.
 
 After a stop, members have up to `grace` seconds (default 120) to finish calls already in flight. If the sample has a time limit, this period is capped at half its remaining time. Members still running are then cancelled.
 

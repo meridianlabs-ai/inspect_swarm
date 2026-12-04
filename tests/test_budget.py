@@ -1586,19 +1586,30 @@ def test_without_derived_caps_a_stop_between_calls_leaves_the_sample_cost_limit_
     assert ledger.calls == Calls(calls=1)
 
 
-def test_with_derived_caps_a_call_reaching_the_cap_and_the_sample_limit_ends_the_sample(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "cost, ends_sample, status",
+    [
+        pytest.param(2.0, True, "errored", id="exceeds"),
+        pytest.param(1.5, False, "swarm_cap", id="equals"),
+    ],
+)
+def test_with_derived_caps_a_call_exceeding_the_sample_limit_ends_the_sample(
+    tmp_path: Path, cost: float, ends_sample: bool, status: str
 ) -> None:
-    # one $2 call reaches the $1.425 derived cap and the $1.50 sample limit: Inspect
-    # checks both after the call, so the sample's error ends the sample, and the cap
-    # still stops the swarm
+    # one call trips the $1.425 derived cap under a $1.50 sample limit: Inspect checks
+    # both after the call, with `>`, so a $2 call ends the sample on its limit while a
+    # $1.50 call trips the cap alone; either way the cap stops the swarm
     gc.collect()
-    sample = _swarm_then_mark(tmp_path, Budget(), cost=2.0, cost_limit=1.5)
-    assert sample.limit is not None and sample.limit.type == "cost"
-    assert "budget_test:after_swarm" not in sample.store
+    sample = _swarm_then_mark(tmp_path, Budget(), cost=cost, cost_limit=1.5)
+    if ends_sample:
+        assert sample.limit is not None and sample.limit.type == "cost"
+        assert "budget_test:after_swarm" not in sample.store
+    else:
+        assert sample.limit is None
+        assert sample.store["budget_test:after_swarm"] is True
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.stop_reason == "swarm_cap"
-    assert [m.status for m in ledger.members] == ["errored"]
+    assert [m.status for m in ledger.members] == [status]
 
 
 @agent
