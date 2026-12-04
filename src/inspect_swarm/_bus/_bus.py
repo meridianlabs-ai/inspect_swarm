@@ -351,14 +351,13 @@ class SwarmBus:
         # loop the content or news of `depends_on` (by default `records`): writes its
         # `read` evidence for the member and loop calling, as deliver() binds the sender.
         # `files` is the shared memory's, the versions it showed, which `Bus` leaves out
-        # injection reports the receiving loop instead; `Bus` also leaves out its details
         context = self.member()
         if context is None:
             raise RuntimeError(
                 "Bus.read() was called outside a member of this swarm; channel tools report reads for the member that calls them."
             )
         self._state(channel)
-        loop = context.loop_span if injection is not None else current_agent_span_id()
+        loop = current_agent_span_id()
         self._check_committed(channel, records)
         depends = self.depends(
             channel, loop, records if depends_on is None else depends_on
@@ -370,8 +369,8 @@ class SwarmBus:
             channel,
             read,
             loop,
-            False if injection is not None else self.nested(context),
-            None if injection is not None else current_span_id(),
+            self.nested(context),
+            current_span_id(),
             list(records),
             depends,
             listing,
@@ -448,10 +447,9 @@ class SwarmBus:
         # conversations calls
         # with injection the turn gate binds the reader instead of swarm_tools(),
         # and before the gate binds every caller is nested
-        loop = context.loop
-        if loop is not None:
+        if context.loop is not None:
             return (
-                current_agent_channel() is not loop
+                current_agent_channel() is not context.loop
                 or current_agent_span_id() != context.loop_span
             )
         if context.inject:

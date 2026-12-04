@@ -245,11 +245,11 @@ def comm_read(
     # content: `records` are the records the result concerns, `depends_on` those whose
     # content or news it showed that no earlier result of the loop had, and the shared
     # memory's `files` the versions it showed
-    # an injection reports the same provenance and dependencies for an inserted
-    # message instead of a tool result, with its delivery ids and rendered bytes
+    # for injection, the records are those inserted into the conversation
     shown: dict[str, JsonValue] = {} if files is None else {"files": files}
     if injection is not None:
         shown.update(delivery=injection, injected_bytes=injected_bytes)
+        tool_span_id = None
     _comm(
         "read",
         agent=member,

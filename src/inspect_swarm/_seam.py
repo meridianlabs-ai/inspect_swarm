@@ -210,9 +210,8 @@ class MemberGate:
     def turn_closed(self) -> bool:
         return self._turn_closed
 
-    # Whether callbacks were registered, or the member is persistent, but the member's
-    # own loop never reached the gate, so they never ran.
-    # Automatic message injection likewise requires the own loop to reach the gate.
+    # Whether callbacks were registered, or the member is persistent or uses injection,
+    # but the member's own loop never reached the gate.
     def unsupervised(self) -> bool:
         return (
             self.registered or self.persistent or self.context.inject
