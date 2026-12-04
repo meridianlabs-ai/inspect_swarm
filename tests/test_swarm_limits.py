@@ -1773,8 +1773,8 @@ CALL_COST = 2.0
             "sample_limit:cost",
             id="lever",
         ),
-        # controls: a call below the sample's limit, and derived caps (a $1.425 cap
-        # raises and the sample's limit is not checked, for either kind of member)
+        # controls: a call below the sample's limit, and derived caps (the call that
+        # reaches the $1.425 cap reaches the sample's limit too, which raises as well)
         pytest.param(
             Budget(derive=False),
             [cost_limit(1.0)],
@@ -1790,9 +1790,9 @@ CALL_COST = 2.0
             [cost_limit(1.0)],
             1.5,
             False,
-            False,
-            "swarm_cap",
-            None,
+            True,
+            "errored",
+            "sample_limit:cost",
             id="derived",
         ),
     ],
@@ -1855,8 +1855,8 @@ async def test_without_derived_caps_a_sample_cost_limit_raises_ahead_of_a_swarm_
 @pytest.mark.anyio
 async def test_queued_bridged_requests_make_no_call_after_a_kept_turn_limit() -> None:
     # three requests pass the bridge's entry check and wait for the model's one
-    # connection; the first generation reaches the member's turn limit, and the bridge
-    # keeps that error before the others reach the provider
+    # connection; the first generation reaches the member's turn limit, and the others
+    # are refused before they reach the provider
     script = Script()
     model = get_model(
         f"mockllm/m-{uuid4().hex}",
@@ -1877,7 +1877,7 @@ async def test_queued_bridged_requests_make_no_call_after_a_kept_turn_limit() ->
                 cli(model, requests=3),
                 name="cli",
                 bridged=True,
-                limits=[turn_limit(0)],
+                limits=[turn_limit(1)],
             ),
             controller=_controller(run, "limits_test_bridged_queued_turn"),
             channels=[],

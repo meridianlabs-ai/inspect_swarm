@@ -67,13 +67,14 @@ from inspect_ai.util._checkpoint.checkpointer_impl import (
 )
 from inspect_ai.util._concurrency import init_concurrency
 from inspect_ai.util._limit import (
+    UnmeteredCallError,
     check_cost_limit,
     check_message_limit,
     check_token_limit,
+    check_turn_limit,
     record_model_cost,
     record_model_usage,
     record_turn,
-    sample_limits,
     suspend_token_limit,
 )
 from pydantic import ValidationError
@@ -264,13 +265,13 @@ def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_pinned_turn_limit_pays_for_one_more_generation() -> None:
+async def test_pinned_turn_limit_allows_n_generations() -> None:
     outputs = _Outputs()
     _, error = await run(
         _generate_forever(_model(outputs=outputs)), "go", limits=[turn_limit(3)]
     )
     assert error is not None and error.type == "turn"
-    assert outputs.calls == 4
+    assert outputs.calls == 3
 
 
 @pytest.mark.anyio
@@ -288,19 +289,20 @@ async def test_pinned_a_call_that_trips_a_token_limit_is_charged_to_the_cost_nod
 
 
 @pytest.mark.anyio
-async def test_pinned_child_token_exhaustion_reaches_cost_limit_one_call_late() -> None:
-    # the child token limit still raises first for the call that crosses the cost
-    # limit, so the cost limit raises at the next call's pre-dispatch check
+async def test_pinned_child_token_exhaustion_reaches_cost_limit_on_the_crossing_call() -> (
+    None
+):
+    # the call that crosses the cost limit also trips the child's token limit: one
+    # error holds both, with the cost limit, entered first, as its primary limit
     outputs = _Outputs()
     model = _model(cost_per_call=10.0, outputs=outputs)
     with cost_limit(15) as cost_node:
-        for _ in range(2):
-            _, error = await run(_generate_once(model), "go", limits=[token_limit(10)])
-            assert error is not None and error.type == "token"
+        _, error = await run(_generate_once(model), "go", limits=[token_limit(10)])
+        assert error is not None and error.type == "token"
         with pytest.raises(LimitExceededError) as raised:
             await run(_generate_once(model), "go", limits=[token_limit(10)])
     assert raised.value.source is cost_node
-    assert raised.value.type == "cost"
+    assert [e.type for e in raised.value.limits] == ["cost", "token"]
     assert outputs.calls == 2
     assert cost_node.usage == pytest.approx(20.0)
 
@@ -813,6 +815,7 @@ def _suspended_pre_dispatch() -> None:
 def _two_turns() -> None:
     record_turn()
     record_turn()
+    check_turn_limit()
 
 
 NODE_CASES = [
@@ -952,17 +955,23 @@ async def test_cost_pairs_count_each_call_once() -> None:
     meter = CostPair(owner=None, role="meter")
     cap = CostPair(100.0, owner=None, role="cap")
     lever = Lever(owner="a")
-    with _entered([*meter.nodes, *cap.nodes, *lever.nodes]):
-        await priced.generate("x")
+    with _entered([*meter.nodes, *lever.nodes]):
         await unpriced.generate("x")
-        # an approval call: suspended from token metering, counted by the cost tree
-        with suspend_token_limit():
+        with _entered(cap.nodes):
             await priced.generate("x")
-    for pair in (meter, cap, lever):
+            # an approval call: suspended from token metering, counted by the cost tree
+            with suspend_token_limit():
+                await priced.generate("x")
+            # Inspect refuses an unpriced model under a cost node with a limit
+            with pytest.raises(UnmeteredCallError):
+                await unpriced.generate("x")
+    for pair, unpriced_calls in ((meter, 1), (cap, 0), (lever, 1)):
         assert pair.cost == pytest.approx(20.0)
         assert pair.suspended_cost == pytest.approx(10.0)
-        assert pair.token_node.unpriced_calls == 1
-        assert pair.token_node.model_usage.total_tokens == 2 * TOKENS_PER_CALL
+        assert pair.token_node.unpriced_calls == unpriced_calls
+        assert pair.token_node.model_usage.total_tokens == (
+            (1 + unpriced_calls) * TOKENS_PER_CALL
+        )
 
 
 @agent(name="inspect_swe/claude_code")
@@ -1577,59 +1586,30 @@ def test_without_derived_caps_a_stop_between_calls_leaves_the_sample_cost_limit_
     assert ledger.calls == Calls(calls=1)
 
 
-def test_with_derived_caps_a_call_reaching_the_cap_and_the_sample_limit_stops_the_swarm(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "cost, ends_sample, status",
+    [
+        pytest.param(2.0, True, "errored", id="exceeds"),
+        pytest.param(1.5, False, "swarm_cap", id="equals"),
+    ],
+)
+def test_with_derived_caps_a_call_exceeding_the_sample_limit_ends_the_sample(
+    tmp_path: Path, cost: float, ends_sample: bool, status: str
 ) -> None:
-    # the default budget is unchanged: the cap, at $1.425, stops the swarm normally;
-    # Inspect charges the call to the sample's cost limit but does not check it,
-    # because the cap raises first
+    # one call trips the $1.425 derived cap under a $1.50 sample limit: Inspect checks
+    # both after the call, with `>`, so a $2 call ends the sample on its limit while a
+    # $1.50 call trips the cap alone; either way the cap stops the swarm
     gc.collect()
-    sample = _swarm_then_mark(tmp_path, Budget(), cost=2.0, cost_limit=1.5)
-    assert sample.limit is None
-    assert sample.store["budget_test:after_swarm"] is True
+    sample = _swarm_then_mark(tmp_path, Budget(), cost=cost, cost_limit=1.5)
+    if ends_sample:
+        assert sample.limit is not None and sample.limit.type == "cost"
+        assert "budget_test:after_swarm" not in sample.store
+    else:
+        assert sample.limit is None
+        assert sample.store["budget_test:after_swarm"] is True
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.stop_reason == "swarm_cap"
-    assert [m.status for m in ledger.members] == ["swarm_cap"]
-
-
-@solver
-def _generate_after_swarm(model: Model) -> Solver:
-    # records the sample cost limit's usage, then makes the solver's next call
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        state.store.set("budget_test:sample_cost_usage", sample_limits().cost.usage)
-        state.output = await model.generate(state.messages)
-        state.store.set("budget_test:after_swarm", True)
-        return state
-
-    return solve
-
-
-def test_with_derived_caps_the_call_reaching_the_cap_refuses_the_next_sample_call(
-    tmp_path: Path,
-) -> None:
-    # the $2 call that reaches the $1.425 cap is charged to the $1.50 sample cost
-    # limit without being checked against it, so the solver's next call is refused
-    # by the sample's limit before it reaches the provider
-    gc.collect()
-    script = Script()
-    model = scripted_model(script, cost=2.0)
-    agent_swarm = swarm(member(generator(model, calls=None)), channels=[])
-    [log] = eval(
-        Task(
-            dataset=[Sample(input="task")],
-            solver=[_swarm_solver(agent_swarm), _generate_after_swarm(model)],
-            cost_limit=1.5,
-        ),
-        model=model,
-        log_dir=str(tmp_path),
-        display="none",
-    )
-    assert log.status == "success" and log.samples is not None
-    sample = log.samples[0]
-    assert sample.store["budget_test:sample_cost_usage"] == pytest.approx(2.0)
-    assert sample.limit is not None and sample.limit.type == "cost"
-    assert "budget_test:after_swarm" not in sample.store
-    assert script.started == 1
+    assert [m.status for m in ledger.members] == [status]
 
 
 @agent
@@ -1648,7 +1628,7 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
 ) -> None:
     # one $2 call reaches the $1 cap and the $1.50 sample limit: the sample's error
     # comes first, and is consumed, but the cap still stops the swarm and so its
-    # waiting peer
+    # waiting peer; the sample's limit is checked once, so it records one event
     gc.collect()
     model = scripted_model(cost=2.0)
     agent_swarm = swarm(
@@ -1657,6 +1637,8 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
         budget=Budget(cost=1.0, derive=False, grace=0),
     )
     sample = _eval_then_mark(tmp_path, agent_swarm, model, cost_limit=1.5)
+    limit_events = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert [e.type for e in limit_events] == ["cost"]
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.stop_reason == "swarm_cap"
     statuses = {m.name: m.status for m in ledger.members}
@@ -1713,11 +1695,12 @@ def _nested(inner: Agent) -> Agent:
 @pytest.mark.parametrize(
     "outer_derive", [True, False], ids=["outer-derive", "outer-no"]
 )
-def test_the_swarm_that_owns_a_node_decides_whether_it_charges_the_sample(
+def test_a_call_in_a_nested_swarm_reaching_the_sample_limit_ends_the_sample(
     tmp_path: Path, outer_derive: bool, inner_derive: bool
 ) -> None:
     # a $2 call inside a nested swarm, under the outer member's $1 cost limit and a
-    # $1.50 sample cost limit: the outer budget alone decides the outcome
+    # $1.50 sample cost limit: whichever swarm owns the nodes it reaches, the sample's
+    # limit ends the sample, and each reached cap still stops its own swarm
     gc.collect()
     model = scripted_model(cost=2.0)
     inner = swarm(generator(model), channels=[], budget=Budget(derive=inner_derive))
@@ -1727,16 +1710,22 @@ def test_the_swarm_that_owns_a_node_decides_whether_it_charges_the_sample(
         budget=Budget(derive=outer_derive),
     )
     sample = _eval_then_mark(tmp_path, outer, model, cost_limit=1.5)
-    ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
-    if outer_derive:
-        # the outer cap, derived at $1.425, stops the outer swarm normally
-        assert sample.limit is None
-        assert sample.store["budget_test:after_swarm"] is True
-        assert ledger.stop_reason == "swarm_cap"
-    else:
-        # the outer member's limit charges the sample, whose error escapes
-        assert sample.limit is not None and sample.limit.type == "cost"
-        assert "budget_test:after_swarm" not in sample.store
+    ledgers = [
+        SwarmLedger.model_validate(e.data)
+        for e in sample.events
+        if isinstance(e, SwarmEvent) and e.kind == "ledger"
+    ]
+    assert sample.limit is not None and sample.limit.type == "cost"
+    assert "budget_test:after_swarm" not in sample.store
+    limit_events = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert [e.type for e in limit_events] == ["cost"]
+    # the inner swarm ends first; a swarm with derived caps reached its $1.425 cap
+    assert [
+        (ledger.stop_reason, [m.status for m in ledger.members]) for ledger in ledgers
+    ] == [
+        ("swarm_cap" if inner_derive else "all_done", ["errored"]),
+        ("swarm_cap" if outer_derive else "all_done", ["errored"]),
+    ]
 
 
 def test_an_explicit_cap_without_derived_caps_stops_the_swarm(
