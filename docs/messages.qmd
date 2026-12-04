@@ -43,11 +43,11 @@ To receive new messages without calling `read_messages`, opt in on the messages 
 ```python
 solver = swarm(
     members=member(worker, count=4),
-    channels=[filesystem(), messages(inject=["worker-2", "worker-4"])],
+    channels=[filesystem(), messages(inject=True)],
 )
 ```
 
-`inject=True` selects everyone, a list selects exact expanded names, and `False` (the default) or `[]` selects no one. Unknown or repeated names and selected bridged members are refused, so use a list in a mixed swarm. Each selected native member must run one Inspect agent loop (such as `react()` or `deepagent()`) with its own `swarm_tools()`; subagents cannot read its inbox, even if they resolve tools first.
+`inject=True` enables delivery for every member of a native-only swarm; a swarm with any bridged member is refused. `False` (the default) keeps tools-only delivery. Each member with injection enabled must run one Inspect agent loop (such as `react()` or `deepagent()`) with its own `swarm_tools()`; subagents cannot read its inbox, even if they resolve tools first. The gate establishes the reader before tool resolution, so a message can reach even the member's first model input. Returning normally or giving a persistent answer without wiring its own tools fails the sample.
 
 At each eligible turn boundary the swarm appends at most one bounded batch of whole unread messages to the member's conversation as a user message, with the oldest first:
 
