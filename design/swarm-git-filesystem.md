@@ -180,7 +180,7 @@ When the hub's head is still the member's base, the snapshot commit becomes the 
 - for overlapping edits, the snapshot's side wins;
 - for every other conflict (a file changed on one side and deleted on the other, a file against a directory), the snapshot's version of the path wins: its content, or its absence.
 
-That is "the version synced last wins", applied at the level of lines where git can merge and of whole paths where it cannot (decision: Ransom, 2026-12-04). The sync's evidence lists every path where the snapshot replaced a change a peer pushed since the member's base, with those peers' names. The `-X theirs` merge does not report the overlaps it resolves, so the list comes from a second, plain `merge-tree` pass over the same three commits, whose conflicted paths are exactly those.
+That is "the version synced last wins", applied at the level of lines where git can merge and of whole paths where it cannot (decision: Ransom, 2026-12-04). The sync's evidence lists every path where the snapshot replaced a change a peer pushed since the member's base, with those peers' names. The `-X theirs` merge does not report the overlaps it resolves, so the list starts from a second, plain `merge-tree` pass over the same three commits; it names the actual shared paths the snapshot displaced, including every file under a peer's directory that a snapshot file replaced, never git's synthetic conflict names (such as `f~snapshot`).
 
 ### What members are told
 
