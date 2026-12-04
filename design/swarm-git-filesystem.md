@@ -1,0 +1,330 @@
+# Inspect Swarm: a git-backed filesystem for members
+
+## Overview
+
+With `channels=["git_filesystem"]`, every member of a swarm works in a directory of its own, its *checkout*, holding a copy of the team's shared files, and the swarm keeps the copies in step through a git repository that only the harness controls. The repository is seeded from a directory the task prepared. At each of a member's turn boundaries the swarm *syncs* its checkout: it records what changed there since the last sync as one commit, merges that into the repository, and writes the merged result back into the checkout, so the member starts every turn with its peers' latest changes. When every member has ended, the final tree is written back to the task's directory for the scorer.
+
+Merges never stop for a human: edits to different parts of a file combine, and where two members changed the same lines, or one changed a file the other deleted, the version synced last wins. A `sync_files` tool syncs mid-turn, which is how background work is shared sooner. Checkouts hold no `.git` of the shared repository, so members work on plain files (a repository a member creates inside is shared as files, its history kept private, though a peer's file arriving at the same path replaces it) and are told either how syncing behaves or only that peers' changes can appear between turns.
+
+Because each change comes out of one member's checkout, the log says who changed which file, at which sync, and what changed, whatever made the change. Every sync is a swarm event naming the member, the files and the repository commits, and the repository's whole history is saved with the sample in the `.eval` log. The mechanism is the same whether members share one sandbox, run as separate Linux users in it, or have sandboxes of their own: the repository lives in the swarm's host process, and changes move as git bundles.
+
+## Why
+
+Two needs meet here.
+
+- **Who wrote which file, when, and what.** In an internal user's runs the most important file changes were made by a command, a redirect or a script, so their content is in no tool argument, and in a shared sandbox nothing says which member's command it was. Today shared files are "observed, not recorded" ([Channels](../docs/channels.qmd#shared-files-are-observed-not-recorded)).
+- **Shared files that do not change under a member mid-turn.** In a shared directory a peer's half-finished edit, or a broken build, lands in a member's working tree while it runs its tests. Users isolation leaves sharing to a `rw` share with the same problem, and per-member sandboxes share nothing unless the task mounts a volume.
+
+A passive audit of shared directories cannot name the writer in a shared sandbox ([Alternatives considered](#alternatives-considered)). Giving each member its own directory and moving changes between them at known points answers both needs: a change is attributed by the directory it came out of, and a member sees peers' work only at its own turn boundaries.
+
+## Goals and non-goals
+
+Goals:
+
+- A `@swarm_channel` factory, `git_filesystem()`, with plain-value configuration, that gives each member a private checkout of one shared tree and syncs it at the member's start, at each boundary of its own loop, on request, and at its end.
+- Conflicts resolved automatically and deterministically, with the version synced last winning, and every overwrite recorded.
+- Members that work on plain files; what they are told about syncing is a setting.
+- One mechanism for the shared sandbox, users isolation and per-member sandboxes.
+- Evidence that meets the attribution need, with the repository's whole history kept with the sample.
+- An honest statement of what is not shared, not recorded, or can be lost.
+
+Non-goals:
+
+- **Git as a tool for members.** Members do not commit, branch or read the shared repository's history; full git support would be a separate `git` channel that does not look like a filesystem ([Not this design](#not-this-design); decision: Ransom, 2026-12-04).
+- **Bridged members.** A bridged CLI runs its own turns, which the swarm does not see ([Members the channel refuses](#members-the-channel-refuses)).
+- **Recording what happens between syncs**, reads, and changes outside the checkout.
+- **Containment**, which the topology decides ([swarm-sandbox-isolation.md](swarm-sandbox-isolation.md#security)).
+- **Changing the `filesystem` channel**, which stays the default.
+- **Designing inspect_ai's per-sample log parts.** This design assumes inspect_ai can write a binary part attached to a sample in an `.eval` log and read it back (decision: Ransom, 2026-12-04).
+
+## Current behaviour
+
+### Channels and the runtime
+
+- `Channel` holds configuration, checks the roster, opens per-run state and gives each member preamble text (`src/inspect_swarm/_channel/_channel.py`); `reach="member"` gives its tools to nested loops a member gives `swarm_tools()`.
+- `filesystem()` is an instructions-only channel (`src/inspect_swarm/_channel/filesystem.py`): it tells members to share files in `/shared` and work in `/scratch/<member>`, and records nothing; `_swarm.py` already treats it specially.
+- No channel has a hook at a member's start, at its turn boundaries or at its end. The runtime has such points for its own features: users isolation sets up before the controller starts (`setup_isolation()` in `src/inspect_swarm/_isolation.py`, called from `_swarm.py`) and reaps a member's processes inside the member's end, before its result is recorded (`src/inspect_swarm/_member.py`); the member's turn gate (`MemberGate.before_turn()` in `src/inspect_swarm/_seam.py`) runs at every boundary of the member's own loop and returns without an `await` when no callback is registered.
+- A member's working directory is the sandbox's own unless users isolation sets it: `member_identity()` (`src/inspect_swarm/_isolation.py`) enters inspect_ai's `sandbox_identity(user, cwd=home, sandbox=...)`, a context-variable scope inherited by tasks started inside it, which gives the built-in tools and relative `exec()`, `read_file()` and `write_file()` calls its `cwd`. `sandbox_identity()` requires a user; inspect_ai has no scope that sets only the working directory.
+- A verifier checks each submission and persistent answer while the swarm runs (`_take_verdict()` in `src/inspect_swarm/_controller/_control.py`), so an `artifact` task's verifier reads the environment mid-run. No example or satellite task gives an artifact result a verifier.
+- The `local` sandbox resolves an absolute path on the host, shared by every sample, and a relative one under its per-sample temporary directory (`LocalSandboxEnvironment`).
+- Bridged members reach only the `messages` and `shared_memory` channels; `swarm()` refuses a bridged member beside any other channel with records (`_check_bus_channels()` in `_swarm.py`).
+- Users isolation refuses a home or share whose path, or any directory above it, is a symlink, not owned by root, or writable by group or others (`_CHECKS` in `_isolation.py`). It is not combined with per-member sandboxes.
+
+### Turn boundaries
+
+A boundary comes before each generation of the member's own loop, with no model or tool call of that loop in flight ([swarm-turn-seam.md](swarm-turn-seam.md)); nested loops run inside a turn. A persistent member is held idle at a boundary after each answer ([swarm-persistent-members.md](swarm-persistent-members.md#the-idle-hold)). Background work runs beside the loop and is drained when the agent returns ([swarm-background-members.md](swarm-background-members.md)). A bridged CLI has no boundary, and a final turn has none after it.
+
+### Sandbox topologies and who uses each
+
+- **One shared sandbox**, the default ([Sandboxes, Shared](../docs/sandboxes.qmd#shared)). `examples/shared_sandbox.py` runs `bash()` members there with the `filesystem` channel, as the default user, root in the examples' images.
+- **Users isolation** in the shared sandbox ([swarm-sandbox-isolation.md](swarm-sandbox-isolation.md)): each member is `swarm-<member>`, with a private home (`/scratch/{member}` by default) and the shares the eval author lists. Tested in `tests/test_isolation*.py`; no example uses it.
+- **A sandbox per member** ([Sandboxes, Per member](../docs/sandboxes.qmd#per-member)). `examples/proof_swarm.py` gives each member a container whose working directory is a `/workspace` volume; its first member's service is the sample's default (`x-default` in `examples/proof_swarm.yaml`), so the sample has no default sandbox apart from a member's.
+- **A shared volume** between per-member sandboxes (`filesystem(shared_volume=True)`) and **bridged members** are used in tests only.
+- Outside this repository, no task in the satellite checkouts (inspect_evals, inspect_swe, inspect_flow, inspect_scout) builds a swarm.
+
+### Git and Inspect's sandbox limits *(spike)*
+
+Checked with git 2.43 on the host, in throwaway scripts:
+
+- `git add -A` through a separate git directory records a nested repository as a gitlink with none of its files. Collecting the file list directly, pruning every `.git`, filtering it with `git check-ignore --stdin` and staging it with `git update-index --add --stdin` stores its files as ordinary files and honours `.gitignore`.
+- `git merge-tree --write-tree -X theirs` (`-X` arrived in git 2.43) merges in a bare repository: overlapping edits take the second commit's side, non-overlapping ones combine, and two concurrent appends keep only the later one. A modify/delete conflict is left unresolved, with the modified version in the tree.
+- Fetching a bundle runs no object checks: a tree with a `.git` entry was accepted, and a later checkout of it failed with `invalid path`.
+- Checking a tree out into a directory that is a symlink writes into the symlink's target.
+- Checking out a tree whose file replaces a directory holding a nested `.git` or ignored files deletes them (`read-tree --reset -u` and `reset --hard` alike).
+- Inspect's sandbox limits cap a file read from a sandbox at 100 MiB and a command's output at 10 MiB by default (`inspect_ai.util._sandbox.limits`).
+
+### Tests and CI
+
+Tests marked `slow` need Docker and run only with `--runslow` (`tests/conftest.py`); no workflow in `.github/workflows` passes it.
+
+## Design
+
+### At a glance
+
+```python
+from inspect_ai.agent import react
+from inspect_ai.tool import bash
+
+from inspect_swarm import git_filesystem, leaderless, member, swarm, swarm_tools
+
+solver = swarm(
+    members=member(react, args={"tools": [bash(), swarm_tools()]}, count=4),
+    controller=leaderless(stop="end"),
+    channels=[git_filesystem(path="/workspace")],
+)
+```
+
+The task's sandbox image has `git`, and the task puts its starting files in `/workspace`. `swarm_tools()` gives members `sync_files`. Each member works in `/scratch/<member>/work`, which starts with those files, and the task's prompt names them by relative paths. When the swarm ends, `/workspace` holds the merged result, and the `.eval` log holds the repository's history. The scorer reads `/workspace`, so every member runs to its end (`stop="end"`), as for any task scored on a shared artifact: under the default stop, a member cancelled mid-edit still makes its `end` sync, which can win over the submitter's files.
+
+### Configuration
+
+```python
+# src/inspect_swarm/_channel/git_filesystem.py
+@swarm_channel
+def git_filesystem(
+    path: str = "/workspace",
+    describe: Literal["sync", "directory"] = "sync",
+    exclude: Sequence[str] = (),
+    max_file_size: int = 10 * 1024**2,
+) -> Channel:
+    ...
+```
+
+- **`path`**: a normalised directory in the sample's default sandbox; a relative one resolves against the sandbox's working directory, as Inspect's sandbox calls resolve it, so task setup and the scorer find it by the same path. In the `local` sandbox `path` must be relative and resolve, symbolic links included, inside the per-sample directory. Its content seeds the repository when the swarm starts (an absent directory seeds an empty one), and the repository's final tree is written back to it when the swarm ends.
+- **`describe`**: what members are told ([What members are told](#what-members-are-told)).
+- **`exclude`**: patterns in `.gitignore` syntax for files that are not synced, applied with the `.gitignore` files in the tree as git applies ignore rules: only to files not already shared ([The repository and the checkouts](#the-repository-and-the-checkouts)).
+- **`max_file_size`**: a member's file larger than this is not pushed; each sync's evidence lists the ones it skipped. The cap applies to what a member pushes, not to what a merge produces: a merged file can exceed it and is shared like any other, and a member's later edit to it while it is over the cap is skipped, leaving the shared version unchanged.
+
+Each member's checkout is at a fixed place per topology ([Sandbox topologies](#sandbox-topologies)): `path` itself in a member's own sandbox, and `<home>/work` in a shared sandbox, where `<home>` is users isolation's `home` for the member or, without isolation, `/scratch/<member>`. In the `local` sandbox they are `scratch/<member>/work` under the per-sample directory. The preamble and the `fs_seed` event give each checkout's actual path.
+
+The arguments are plain values, so arms that differ in any are distinct in an eval set. The channel has `reach="member"` and delivers no bus records.
+
+What `git_filesystem()` and `swarm()` refuse at construction, with `ValueError` naming the argument:
+
+- a `path` that is not normalised;
+- the channel beside the `filesystem` channel, since both describe members' working files;
+- the channel beside an `artifact_result()` with a verifier, since the verifier would check `path` during the run, which holds the team's tree only at the end ([Not this design](#not-this-design));
+- a bridged member ([Members the channel refuses](#members-the-channel-refuses));
+- a member that chooses its own name, since its checkout's path would show the name the swarm gave it, and a member named `.` or `..`, whose checkout would not be a directory of its own.
+
+What the swarm refuses when it starts, with `RuntimeError` naming the sandbox or path: no `git` on the host, or one older than 2.43, the first whose `merge-tree` takes `-X` (decision: Ransom, 2026-12-04); no `git` in the sample's default sandbox or in a sandbox a member uses; in the `local` sandbox, a `path` that is absolute or resolves, through `..` or a symbolic link, outside the sample's directory; in a shared sandbox, a resolved `path` that is, contains or lies inside the checkouts' tree (`/scratch` without isolation, the homes' tree under it) or a `rw` share; a `path` that exists and is not a directory; a seed whose bundle is larger than the sandbox's file-read limit (seeds and pushes are read from a sandbox; updates are written to one, under the provider's own write limits); and, under users isolation, an isolated sandbox other than the one holding `path`, and a `path` members could redirect or write ([The end of the swarm](#the-end-of-the-swarm)). Every overlap and protection check compares paths within one resolved sandbox: equal path strings in different sandboxes never overlap.
+
+### The repository and the checkouts
+
+The repository, the *hub*, is a bare git repository in a temporary directory of the swarm's host process, one per swarm run, owned by the harness and removed when the run ends, after its history is saved ([The end of the swarm](#the-end-of-the-swarm)). Its configuration, attributes and hooks are the harness's; members reach it only through syncs, in every sandboxed topology. The `local` sandbox is the exception: its commands run on the host as the user that owns the hub ([Sandbox topologies](#sandbox-topologies)). Changes reach it and leave it as bundles that sandbox commands produce and apply.
+
+Each member has a checkout in the sandbox it works in, and beside it, outside the checkout, a git directory the sync commands use. The checkout holds plain files, with no `.git`. The host records, for each member, its *base*: the hub commit whose tree the checkout holds apart from the member's own changes since. The git directory is a cache the harness rebuilds from the hub and that record whenever it is missing or unusable.
+
+**What is synced.** The hub tracks files, symbolic links and the executable bit, as git does. It does not track empty directories, ownership, other permission bits or timestamps. A snapshot collects the checkout's files itself, pruning every `.git` directory or file at any depth, and skips what `exclude`, the tree's `.gitignore` files and `max_file_size` leave out, and any path a checkout could not hold. As in git, ignore rules apply only to files the member's base does not track: a shared file that comes to match one stays shared, its edits and deletion synced. Only a file that is gone is a deletion: a shared file still present but grown past the cap keeps its shared entry and is listed as skipped. A repository a member creates inside its checkout is shared as files, its `.git` never, so its history stays private (decision: Ransom, 2026-12-04); `.git` cannot be carried, since git refuses to check out a `.git` path and a file-by-file merge would corrupt a repository. Private content (a nested `.git`, ignored or oversized files) is left alone except where an incoming shared path needs its place: then the shared path wins, the private content is deleted, and the evidence lists it (decision: Ransom, 2026-12-04).
+
+**Seeding.** When the swarm runs, before the controller starts and after users isolation's setup, the swarm snapshots `path` in the sample's default sandbox by the same rule as the hub's first commit. As with isolation's setup, the swarm's time cap is derived after seeding, so seeding is not counted against it.
+
+**A member's start.** Before its agent runs, the member's checkout is created if absent and made exactly the hub's current tree (not the seed's, since peers may have synced already): files the head has are written, and every other file a snapshot would collect is removed, whether the seed tracked it or the member's image or volume put it there, so the member's first push holds only its own changes. Private content (`.git`, ignored and oversized files) stays, under the rule above. After the start, every update goes from the member's base to the head and removes only files the base tracked; a file no tree tracked stays unless an incoming path needs its place. Since the hub tracks no ignored files, a new checkout in a shared sandbox starts without `path`'s ignored content (a virtualenv, build caches), which the member rebuilds; in a member's own sandbox the checkout is `path`, so it keeps the image's private content. This is the member's first sync, trigger `start`.
+
+**The checkout is the member's working directory.** The member wrapper runs the member, for its whole run and in every topology, inside a working-directory scope on its checkout: its built-in tools start there, its relative sandbox calls resolve there, and nested loops, background subagents and tasks started inside inherit it. Under users isolation that is the existing identity scope with `cwd` set to the checkout instead of the home, user and `HOME` unchanged. Elsewhere the member runs as the sandbox's default user, which needs one inspect_ai addition: a scope that sets the working directory for one sandbox without naming a user (`sandbox_identity()` accepting no user, or a sibling), followed by the same tools and calls. Sync commands name their user and use absolute paths, so the scope does not move them. The scope moves only the working directory: an absolute path to `path` (in a prompt, a script, an editable install, a virtualenv) still reaches `path`, which in a shared sandbox is the seed, where nothing syncs it. Tasks in a shared sandbox must name their files relative to the working directory and build environments inside the checkout; the user docs say so.
+
+### When syncs happen
+
+A sync is a push followed by an update: the member's changes go into the hub, then the hub's head comes back into the checkout.
+
+| Trigger | When | Push | Update |
+|---|---|---|---|
+| `start` | the member starts, before its agent | no | yes |
+| `boundary` | every boundary of the member's own loop, the boundary after a persistent member's answer included, before any hold or boundary callback | yes | yes |
+| `release` | a boundary at which the member was held (a persistent member's idle hold, an operator's pause, any boundary callback), when the hold ends, if the hub has moved | if the checkout changed | yes |
+| `tool` | the member, or a nested loop it gave `swarm_tools()`, calls `sync_files` | yes | yes |
+| `end` | the member's agent and background work have ended and, under users isolation, its processes have been reaped | yes | no |
+
+So a member's own loop never generates with peer changes older than its last boundary, and its changes are in the hub before any hold, so peers waiting on a persistent member's answer see its files. A turn with no boundary after it is covered by the `end` sync.
+
+**Guarantees, for every trigger:**
+
+- **One sync per member at a time.** Neither a sync nor the next model call of the member's own loop starts until every sandbox command of an earlier sync has stopped, including one that ran on after its host-side call was cancelled; the hub integrates one push at a time.
+- **Accepted pushes are atomic and durable.** The hub's head moves only to a commit whose tree passed the hub's checks; a push not accepted leaves the hub unchanged. Once accepted, the member's base becomes its snapshot commit, so the change survives a failed update and is never pushed again.
+- **Every update brings the checkout to the head.** An update overwrites every path that differs between the member's base and the hub's head, and the head becomes the base, so the member's own loop always starts a turn with its peers' latest changes (decision: Ransom, 2026-12-04).
+- **Writes during a sync.** Every write made before a push's snapshot is pushed. A write background work makes during the sync to a file the update changes can be lost: overwritten, or, through an open descriptor, written to the replaced file. Other writes during the sync are pushed at the next one (decision: Ransom, 2026-12-04).
+- **The member's own loop never generates without its peers' latest changes.** A sync either finishes, its push accepted (or nothing to push) and its update complete, or the own loop does not reach another model call. Only the own loop's next model call and the `sync_files` call that started a sync wait for it, retries included; nothing else does. Both steps are idempotent, so a step that fails (a command error, a timeout, a refused tree, a transfer over the sandbox's limits) is retried at once, a small fixed number of times; if it still cannot finish, the member ends `errored`, which ends the sample. A failed push runs no update, so unpublished work is never overwritten. Whenever an update is left unfinished, whether it exhausted its retries or was cancelled because the member is ending, the `end` sync that still runs in the member's teardown pushes nothing, since its snapshot would mix the member's work with the harness's partial writes, and `fs_incomplete` is set.
+- **Files arrive byte for byte.** The harness's configuration overrides any `.gitattributes`, so no conversion changes a file between checkouts.
+- **Members' identities.** Under users isolation every git command in a checkout runs as the member's user.
+- **No sync runs member-controlled code, under users isolation.** Git reads only the harness's configuration, none from the member's home, tree or git directory, so no hook or helper a member planted (`core.fsmonitor`, a filter) runs: each sync command uses a git directory it creates with the harness's configuration and the member's cached objects only as data. So the `end` sync, after reaping, starts no member process. Without isolation members are the default user syncs run as and can replace `git` itself, so the guarantee does not hold there.
+- **Time.** A sync's time counts as the member's, like a tool call's. The `end` sync and the final write are bounded by a timeout and never replace the member's own ending.
+
+Each mechanism is small: a hook in the member's gate that runs at every boundary of its own loop, calls in the member wrapper beside reaping, a per-member lock and a hub lock, the host's record of each member's base, a bounded retry, and a per-command git directory.
+
+### Integrating a push
+
+The hub reads only the tree from the member's bundle. It checks every path (no `.git` component, no `.` or `..`, no gitlink, nothing git would refuse to check out), since fetching a bundle runs no object checks and one bad path would break every peer's update, and then makes the snapshot commit itself on the base it recorded for the member, authored by the member and naming the sync, so a change to the member's git directory cannot change what a push is based on. The hub also enforces the push size rule itself, since a member can craft the bundle its sandbox sends: after fetching, it lists the size of every file the snapshot adds or changes against the base, from git's object headers without reading content (`git cat-file --batch-check`), and refuses the push if one is over `max_file_size`. Files over the cap that the hub's own merges produced and the member left unchanged stay valid. Bounding the resources the fetch itself uses (memory, disk, time on a crafted pack) is the implementation's. A refused tree or an unreadable bundle fails the attempt; the retry rebuilds the member's git directory first.
+
+When the hub's head is still the member's base, the snapshot commit becomes the head. Otherwise the hub merges it into the head over the base, as a merge commit, and the merge never fails and never leaves conflict markers:
+
+- edits to different parts of a text file combine, as git merges them;
+- for overlapping edits, the snapshot's side wins;
+- for every other conflict (a file changed on one side and deleted on the other, a file against a directory), the snapshot's version of the path wins: its content, or its absence.
+
+That is "the version synced last wins", applied at the level of lines where git can merge and of whole paths where it cannot (decision: Ransom, 2026-12-04). The evidence lists every shared path where the snapshot replaced a peer's change since the member's base, with the peers' names. `-X theirs` does not report what it resolves, so the list starts from a second, plain `merge-tree` pass and names the actual displaced paths, every file under a replaced directory included, never git's synthetic names (such as `f~snapshot`).
+
+### What members are told
+
+The channel's paragraph in each member's preamble names the member's checkout. The user docs own its exact text; it is a fixed template whose only variables are the checkout's path and `max_file_size`. Telling members more or less is a treatment, so `describe` is an argument and part of the arm (decision: Ransom, 2026-12-04).
+
+- **`describe="sync"`** (the default) says that the checkout is the member's own copy of the team's files; that before each of its turns its changes are shared and the others' latest changes are brought in; that where it and another member changed the same lines since its last sync, the version synced last is kept; that changes made during a turn, by it or by processes it left running, are shared at its next turn or at once with `sync_files`; that a write its running processes make while a sync is bringing in changes to the same file can be lost; that a peer's file or directory arriving where it keeps an unshared `.git`, ignored or oversized file replaces that file; and that empty directories, ignored files, `.git` directories and files over the size limit are not shared. The member gets the `sync_files` tool.
+- **`describe="directory"`** says only that the checkout is the member's working directory and that the other members work on the same files, so files can change between its turns. No tool, no mention of syncing or git.
+
+Neither mentions the shared repository's history, and the checkout holds no `.git` of it. In a member's own sandbox, where the checkout is `path`, a task repository's `.git` that the image put there stays, never synced, so that member alone can read and change its history.
+
+**`sync_files`** takes no arguments. It runs a `tool` sync and returns one line of counts (files sent and received, from which members, changes replaced either way), never paths or content; a sync it cannot finish ends the member, as at a boundary.
+
+### Background work
+
+A member's background work (deepagent's background subagents, processes it left running) shares its checkout and is synced as the member's at its next sync of any trigger: the member's next boundary, or sooner when any of its loops calls `sync_files`. Background subagents given `swarm_tools()` get `sync_files` (the channel's reach is `member`). The boundary guarantees are the own loop's: nested loops and background work are not held at a boundary and run on through any sync, so their writes during it have only the weaker guarantee above, and a sync started by any loop's `sync_files` can change files under other running work, a foreground tool call included. Syncs do not hold the member, so a boundary callback's refusal of background work does not apply to them.
+
+Under users isolation, processes a member leaves running are reaped before its `end` sync; without isolation, what they write after it reaches no one.
+
+### Sandbox topologies
+
+The mechanism is the same everywhere: bundles move between the host and each sandbox through the provider's exec and file calls, and Inspect's sandbox limits bound each transfer.
+
+- **Shared sandbox.** Each checkout is `/scratch/<member>/work`. Members are the default user, so a member can still write into a peer's checkout: the channel keeps members apart by convention, as the `filesystem` channel does.
+- **Users isolation.** Each checkout is `<home>/work`, the member's working directory in place of its home, with its git directory in the home, created and synced as the member, so with `peers="none"` only the member (and root) can change it. `path` is written only by the harness, as root ([The end of the swarm](#the-end-of-the-swarm)).
+- **A sandbox per member.** Each checkout is `path` in the member's own sandbox, so a member works where the image put the task's files, and separate sandboxes' checkouts share a path without sharing storage. Seeding reads `path` in the sample's default sandbox, which may be a member's own; the final write lands there too, replacing that member's ended checkout with the merged tree. Sharing needs no volume.
+- **`local`.** Works without isolation, with `path` and the checkouts relative, under the sandbox's per-sample directory, so concurrent samples never share them; the non-Docker tests use it. Members' commands run on the host as the user that owns the hub, so a member can write the hub directly, bypassing its checks and forging authorship in its history and the saved bundle. `local` runs therefore need trusted members; attribution there is as good as the members' good behaviour.
+
+### Members the channel refuses
+
+- **Bridged members** (declared, or in the `inspect_swe/` namespace), at construction: their CLI has no boundary the swarm sees, and `swarm_bridged_tools()` cannot serve `sync_files` (decision: Ransom, 2026-12-04). A custom agent with no boundaries is accepted because it can call `sync_files` at points it chooses; a bridged CLI could be synced only at its model requests, which are not quiet points (its subagents may be mid-edit).
+- **Members that choose their names**, at construction ([Configuration](#configuration)).
+
+Every other member shape is supported; a custom agent that opens no agent channel syncs only at its start, its end and through `sync_files`.
+
+### The end of the swarm
+
+Once every member has ended and its `end` sync has run, and before the final step, the hub's final tree is written to `path` in the sample's default sandbox by the rule every update uses: from the tree `path` is known to hold to the final head, files the head has written, files that tree tracked and the head lacks removed, and everything else in `path` (ignored files, `.git` directories, content the seed omitted) left unless it blocks a path of the tree. A task repository's history in `path` therefore survives, and `git diff` there shows the swarm's work against it. The tree `path` is known to hold is the seed when the sample's default sandbox is a dedicated one; when it is a member's own, `path` is that member's checkout, and the tree is the member's base after its `end` sync (its snapshot commit when it pushed), so a shared file a peer deleted after that member last synced is removed too. Each member's checkout is otherwise left as its `end` sync left it, its last view, for per-member artifacts; the one in the default sandbox is replaced by the merged tree.
+
+**The final write cannot be redirected.** It runs as the sandbox's default user, root under users isolation, so under isolation `path` must be out of every member's reach for the whole run. The start applies isolation's own rules: `path` and every directory above it must be real, root-owned directories not writable by group or others (created so where missing), as for a home or share; and every entry at or below `path`, `.git` and ignored files included, and the target of every symbolic link there, across whatever filesystems they lie on, must be owned by root, writable by no one else, and carry no ACL setup did not set. Ownership matters as well as mode: an entry's owner can `chmod` it, and an owner uid that no scan reserved could become a member's. The check runs before any member runs, members are never root, and the write creates only root-owned entries others cannot write, so nothing at, above or below `path` can change before it; a `path` under `/tmp` is refused. The write never follows a symbolic link it did not write. Without isolation members are already the default user.
+
+**The hub's history is saved with the sample.** After the final write, whichever way the swarm ends, the hub's full history is saved as one git bundle in a per-sample part of the `.eval` log, through an inspect_ai API for binary sample parts that this design assumes (decision: Ransom, 2026-12-04). A `.json` log gets no bundle. A failure to save is recorded in `fs_final` and does not fail the sample.
+
+### Failures
+
+- **A push or an update that fails** after its retries ends the member `errored` (above), with an error naming the step and its cause; each attempt is recorded. A retry rebuilds the member's git directory from the hub first when it is missing or unusable.
+- **A file that cannot be synced** (over `max_file_size`, or a name a checkout could not hold) is skipped and listed; it stays in the member's checkout, and the shared version, if any, is unchanged.
+- **A transfer over the sandbox's limits** (a push whose bundle is larger than a file read from the sandbox allows, or an update the provider refuses to write) cannot succeed on retry, so it ends the member at once. The limit is on the bundle as a whole, not per file: thousands of small files changed in one sync (an unignored dependency, cache or build directory) reach it as readily as a few large ones. The docs name the limit and say to ignore such directories with `exclude` or `.gitignore`.
+- **The record.** `SwarmResultRecord.fs_incomplete` is `True` when the hub's final tree may lack a member's changes: a member's `end` sync failed, timed out or was cancelled before the hub accepted its push, or pushed nothing after an unfinished update, or the final write failed. It is `None` without the channel. `SwarmMetrics.fs_complete` is the matching harness-validity check.
+
+### Evidence
+
+`SwarmEvent`s of kind `sync`, written in the member's span with `member` set and `data["version"] = 1` ([swarm-event-types.md](swarm-event-types.md)), one per sync, and one each of kinds `fs_seed` and `fs_final`, with no member. A `sync` event carries:
+
+- the trigger, the outcome of the push (`accepted`, `unchanged`, `error` with the error's type, `refused`, `timeout`) and of the update (`ok` with its retries, `failed`, `none`), the time and the seconds taken;
+- the push's id (`g-<n>`, numbered across the run), or none when nothing changed;
+- `commit`, the hub commit holding the member's snapshot; `merged`, the hub head once the push was integrated (the snapshot itself, or the merge commit), recorded whenever the hub accepted the push, whatever happens to the update; and `head`, the hub commit the update brought the checkout to (its new base), when it finished. An analysis can check out the member's own tree, the team's tree after the push, or the member's view after the update from the saved bundle;
+- each changed path, with its change (`added`, `modified`, `deleted`), size and blob hash, but no content: the saved bundle is the one record of content, read at the commit the event names;
+- the paths skipped for size, and `deleted_private`: the nested `.git`, ignored or oversized entries the update deleted because an incoming path needed their place; a `start` sync also lists the unshared files it removed;
+- `replaced`: paths where this push replaced peers' changes, with the peers;
+- `received`: the pushes the update brought into the checkout, by id and member, and the number of paths it changed.
+
+`fs_seed` carries the seed commit, the paths skipped and each checkout's path; `fs_final` carries the final head, the final write's outcome and the private entries it deleted, and the bundle's outcome (`saved` with its size, `unsupported` for a `.json` log, or `error`). In the bundle, every snapshot commit is authored by its member and names its push id, so the history stands on its own as well as through the events.
+
+Paths are JSON strings in event data, never rendered as Markdown. The user docs own the field list.
+
+The metrics add per member `syncs`, `sync_retries` (failed attempts a retry recovered), `files_pushed`, `replaced` (paths where its push won over a peer's) and `overwritten` (its own changes a later push replaced), each defaulting to 0 so earlier metrics load.
+
+### How this meets the attribution need
+
+- **Who**: the member whose checkout the change came out of, resting on convention in a shared sandbox, on file permissions under users isolation, and on the sandbox with per-member sandboxes.
+- **What**: each change, whatever made it: a tool call, a redirect, a script, a background process. The event names the paths and blob hashes; the content is in the saved bundle, at the commit the event names.
+- **When**: the sync that carried it, so within the interval since the member's previous sync, usually one turn.
+- **Dropped**, against a watcher polling every second: intermediate versions and short-lived files within a sync interval, writes a sync overwrote, changes outside the checkouts, ignored and oversized files, nested repositories' histories, and timing finer than a turn. Swarms without this channel get no file record, and `.json` logs, with no bundle, get no content, only the events' paths and hashes. Neither tracks reads.
+
+## Alternatives considered
+
+**A passive filesystem audit** (a watcher streaming changes every second). In a shared sandbox it cannot name the writer, and it needs long-lived processes a member can kill. Replaced by this design (decision: Ransom, 2026-12-04).
+
+**A hub in a sandbox.** No `git` needed on the host. Rejected: the default sandbox is often a member's own (`examples/proof_swarm.yaml`), where a root member could rewrite the hub, and changes would still cross sandboxes through the host.
+
+**A checkout with `.git` and a shared remote.** Gives members git for free. Rejected: every git command a member runs races the harness's syncs, and members would track work through history, which Ransom asked to avoid.
+
+**An all-or-nothing update**, writing nothing when the member changed a file it would write. Rejected: a member would start turns without its peers' latest changes (decision: Ransom, 2026-12-04).
+
+**Skipping, per path, files the member changed since its snapshot.** Rejected: the member's next push silently reverts the peer edit it never received.
+
+**Pushes as bus records.** Rejected: a push is the harness's act, not a member's message, so storm controls and refusals make no sense for it.
+
+**Whole-file last-sync-wins.** Rejected: members editing different functions of one file would lose work at every overlap of their sync intervals.
+
+**A `checkout=` argument.** Rejected: no task needs another place, and it needs placeholder, overlap and ownership checks of its own.
+
+**A lifecycle API on `Channel`**, so third-party channels could do the same. Rejected for now: one channel needs it, and the hooks' ordering with reaping, holds and stops is the runtime's.
+
+## Compatibility and migration
+
+- **inspect_swarm.** A new channel and its export; nothing changes for swarms without it. New `SwarmResultRecord` and metrics fields default to `None` and 0, so earlier records and metrics load.
+- **Eval logs.** New `SwarmEvent` kinds `sync`, `fs_seed` and `fs_final`, needing no schema or viewer change; `.eval` logs gain a per-sample part holding the hub's bundle.
+- **inspect_ai.** The channel needs two additions: an API for a binary part attached to a sample, which this design assumes, and a working-directory scope that names no user. The `inspect-ai` floor rises to the release that provides both, and the channel waits for it. Users isolation without this channel is unchanged: its members still start in their homes.
+- **Tasks and images.** Every sandbox the channel uses needs `git`; the host needs `git` 2.43 or newer. `path` is rewritten at the end of the swarm, tracked content only, and under users isolation must satisfy the protected-path rule. Tasks in a shared sandbox name files by relative paths ([The repository and the checkouts](#the-repository-and-the-checkouts)).
+- **Providers.** Docker and `local`. On inspect_k8s_sandbox, file calls take no user, so under users isolation the member-side transfers must go through exec; the implementation settles which calls it uses, and the start refuses a provider it cannot drive.
+
+## Security
+
+**Untrusted input that reaches the new code**, all of it written by members, whose tools run model output:
+
+- **File names and content in a checkout.** They reach the host only inside a bundle, from which the hub reads one tree with the harness's configuration (no hooks, no attributes from the tree, no filters or merge drivers but git's built-in ones) and refuses a path a checkout cannot hold, a gitlink, or a file the push adds or changes over `max_file_size`, before any peer receives it. Bounding the resources a crafted bundle's fetch uses is the implementation's. Merging runs in the bare hub; nothing is checked out on the host.
+- **A member's git directory.** The member can change it (it is the member's in every topology, or every member's when all are root). The harness takes only the tree from the bundle a sync command produces as the member, bases the commit on the base it recorded, and rebuilds the directory when it is unusable. Under users isolation, hooks and configuration a member plants there are never read ([When syncs happen](#when-syncs-happen)). A nested repository's `.git` is never synced, so its hooks and configuration never reach a peer.
+- **`.gitattributes` and `.gitignore` in the tree.** Attributes are overridden so that no conversion applies; ignore files only decide what is not synced, which the member could decide by deleting files.
+- **The final write** runs as root under users isolation, into a tree no member can write or redirect ([The end of the swarm](#the-end-of-the-swarm)).
+- **The saved bundle** holds only hub commits, whose trees passed the hub's checks, and no hooks or configuration; checking one out is as safe as checking out the members' files.
+- **Evidence.** Paths are recorded as JSON strings, and no content; `sync_files` returns counts and member names, never paths or content, so a peer's file names reach a model only by reading the checkout.
+
+**What it does not guarantee.** In the `local` sandbox the hub, its checks and its history are within members' reach, so none of the guarantees above hold against a member that reaches past its checkout. In a shared sandbox without isolation a member can write into a peer's checkout, and that change is attributed to the checkout's owner. A file a peer will run (a test, a build script) runs in the peer's identity once synced, as with any shared tree ([swarm-sandbox-isolation.md, Security](swarm-sandbox-isolation.md#security)).
+
+## Test environment
+
+The sync engine, the runtime hooks and the saved bundle are tested without Docker, with the `local` sandbox and `git` on the host, which the CI runners have. The tests that need Docker (users isolation's identities, permissions and protected `path`, per-member sandboxes, a seed from an image) are marked `slow` and skipped in CI, as the existing Docker tests are; no new job and no secret. No test needs a model provider.
+
+## Implementation plan
+
+1. **The hub and the sync engine.** Host git check, seeding, member start, snapshot (the file list, pruning `.git`, ignore rules and size cap), the hub's checks, integration with the conflict rule and the replaced-paths list, update with its bounded retry, deleting blocking private content, the host's base record, the per-command git directory with the harness's configuration, rebuild, the final write with its protected-path check, and the per-member and hub locks, driving the `local` sandbox. Files: `src/inspect_swarm/_gitfs.py`, `tests/test_git_filesystem.py`.
+2. **The channel and the runtime hooks.** `git_filesystem()`, its construction checks and refusals in `swarm()`, the preamble text for both `describe` values, `sync_files`, seeding after isolation's setup with the time cap derived after it, the member wrapper's working-directory scope on the checkout (the identity scope's `cwd` under isolation, inspect_ai's user-less scope otherwise), its `start` and `end` syncs (the `end` sync after reaping), the gate's `boundary` and `release` syncs, an update's failure as a member error, and the final write. Files: `src/inspect_swarm/_channel/git_filesystem.py`, `src/inspect_swarm/_swarm.py`, `src/inspect_swarm/_member.py`, `src/inspect_swarm/_isolation.py`, `src/inspect_swarm/_seam.py`, `src/inspect_swarm/__init__.py`, `tests/test_git_filesystem.py`.
+3. **Evidence, metrics and the record.** The `sync`, `fs_seed` and `fs_final` events, the metrics fields, `fs_incomplete` and `fs_complete`. Files: `src/inspect_swarm/_evidence.py`, `src/inspect_swarm/_metrics.py`, `src/inspect_swarm/_record.py`, tests.
+4. **The bundle in the log.** Saving the hub's history in a per-sample part of `.eval` logs, and `fs_final`'s bundle outcome, once inspect_ai's binary-part API and user-less working-directory scope are released; raise the `inspect-ai` floor to that release. The channel ships with this step. Files: `src/inspect_swarm/_gitfs.py`, `pyproject.toml`, `uv.lock`, tests.
+5. **Topologies under Docker.** Users isolation and per-member sandboxes, with slow tests and a compose file under `tests/git_filesystem/`. Files: `tests/test_git_filesystem_docker.py`.
+6. **Docs and an example.** A `git_filesystem` section in `docs/channels.qmd` (configuration, what members are told, what is not shared, which writes a sync can lose, and the per-sync bundle limit with its small-file case), the evidence, metrics and bundle in `docs/analysis.qmd`, the topology notes in `docs/sandboxes.qmd` and `docs/isolation.qmd`, the new kinds in [swarm-event-types.md](swarm-event-types.md), and `examples/git_filesystem.py` as `examples/shared_sandbox.py` with the channel, `swarm_tools()`, an image with `git`, and a prompt naming its script by a relative path in place of `/shared/wordcount.py`.
+
+## Open questions
+
+None open. Ransom's decisions of 2026-12-04 are recorded where they apply: what members are told, the conflict rule, bridged members, replacing the audit design, the host git requirement, the overwriting update, nested repositories, the saved bundle as the one record of content, retrying a failed update in place, refusing artifact verifiers, and incoming paths winning over private content.
+
+## Not this design
+
+- **Full git support for members**, as a separate `git` channel that does not look like a filesystem.
+- **A checked update**, if the window in which a sync can lose a background write needs closing: when git refuses an update because the member changed a file it would write, push and update once more, then overwrite, recording any path overwritten that way.
+- **A `union=` argument** naming append-only files whose concurrent appends both survive, if the `replaced` and `overwritten` evidence shows appends being lost. Union is unsafe on any file that is not append-only: on overlapping edits it keeps both sides, and the overwrite evidence records nothing.
+- **Syncing bridged members at their CLI's model requests**, through a new inspect_ai hook in the bridge.
+- **Critical-path links through the filesystem.** A `received` push is a dependency of the member's later work; the swarm's critical path could link it as it links board reads.
+- **`swarm_wait` on peers' pushes**, so a member can wait for a file to change.
+- **A cap on the saved bundle.**
+- **In-loop verification of an artifact** ("stop when the tests pass"): writing the team's tree to `path`, or a verifier reading a hub commit, before each in-loop verdict.
+- **Inline content or diffs in `sync` events**, for reading changes in the viewer without a git step.
+- **Giving each checkout the seed's `.git` history** in a shared sandbox, so `git diff` against the task's base works inside a checkout.
+- **A lifecycle API for third-party channels** ([Alternatives considered](#alternatives-considered)).
+- **Combining with the `filesystem` channel or a shared volume**, if a task needs both a synced tree and a live shared directory.
