@@ -163,6 +163,13 @@ def test_inject_refuses_any_effective_bridge(bridge_kind: str, mixed: bool) -> N
     with pytest.raises(ValueError, match="cannot receive automatic message injection"):
         swarm(roster, channels=[messages(inject=True), binding_test_loop()])
     swarm(roster, channels=messages(inject=False))
+
+
+def test_inject_accepts_an_explicit_native_declaration() -> None:
+    @agent(name="inspect_swe/messages_test_injection_explicit_native")
+    def cli() -> Agent:
+        raise AssertionError("construction must not build the members")
+
     swarm(member(cli, name="cli", bridged=False), channels=messages(inject=True))
 
 

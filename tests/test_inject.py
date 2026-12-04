@@ -791,7 +791,9 @@ async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -
     )
 
 
-async def _callback_case(outcome: str) -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["continue", "end", "error"])
+async def test_inject_selects_after_successful_callbacks_only(outcome: str) -> None:
     ready, sent = anyio.Event(), anyio.Event()
     script = _Recording([_submit()])
     note = ChatMessageUser(content="callback note")
@@ -836,12 +838,6 @@ async def _callback_case(outcome: str) -> None:
         assert _statuses(ran)["receiver"] == (
             "errored" if outcome == "error" else "stopped"
         )
-
-
-@pytest.mark.anyio
-async def test_inject_selects_after_successful_callbacks_only() -> None:
-    for outcome in ("continue", "end", "error"):
-        await _callback_case(outcome)
 
 
 @pytest.mark.anyio
@@ -930,7 +926,11 @@ async def test_time_limit_in_callback_preparation_leaves_pending_record(
     assert buses[0].unread("receiver", "messages") == 1
 
 
-async def _time_limit_boundary_case(overdue: bool) -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("overdue", [False, True])
+async def test_inject_checks_elapsed_time_limit_before_nonholding_boundary_commitment(
+    overdue: bool,
+) -> None:
     ready, sent = anyio.Event(), anyio.Event()
     conversations: list[list[ChatMessage]] = []
 
@@ -973,14 +973,6 @@ async def _time_limit_boundary_case(overdue: bool) -> None:
     assert len(_injected(conversations[0])) == int(not overdue)
     assert len(_reads(ran)) == int(not overdue)
     assert next(m.holds for m in _metrics(ran).members if m.name == "receiver") == 0
-
-
-@pytest.mark.anyio
-async def test_inject_checks_elapsed_time_limit_before_nonholding_boundary_commitment() -> (
-    None
-):
-    await _time_limit_boundary_case(False)
-    await _time_limit_boundary_case(True)
 
 
 @agent
@@ -1637,7 +1629,9 @@ async def test_inject_disabled_arms_keep_native_and_bridge_manual_delivery() -> 
         assert metrics["sender"].records == 1 and metrics["sender"].record_bytes == 5
 
 
-async def _cancellation_case(committed: bool) -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("committed", [True, False])
+async def test_inject_cancellation_before_and_after_commitment(committed: bool) -> None:
     ready, sent, blocked = anyio.Event(), anyio.Event(), anyio.Event()
     script = _Recording([_submit()], gate=blocked)
 
@@ -1672,12 +1666,6 @@ async def _cancellation_case(committed: bool) -> None:
     )
     assert len(_reads(ran)) == int(committed)
     assert len(script.inputs) == int(committed)
-
-
-@pytest.mark.anyio
-async def test_inject_cancellation_before_and_after_commitment() -> None:
-    for committed in (True, False):
-        await _cancellation_case(committed)
 
 
 @pytest.mark.anyio

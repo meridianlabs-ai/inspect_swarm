@@ -2149,6 +2149,7 @@ async def test_ending_a_member_still_opening_its_mcp_server_is_as_without_the_se
 ) -> None:
     server = _Server(opening=opening)
     script = _Recording([_submit()])
+    tools = [server, swarm_tools()] if mode == "inject" else [server]
     ran: list[int] = []
 
     async def callback(b: Boundary) -> Result:
@@ -2169,20 +2170,12 @@ async def test_ending_a_member_still_opening_its_mcp_server_is_as_without_the_se
 
     with anyio.fail_after(3):
         outcome = await _run(
-            [
-                member(
-                    _react(
-                        script,
-                        tools=[server, swarm_tools()] if mode == "inject" else [server],
-                    ),
-                    name="a",
-                )
-            ],
+            [member(_react(script, tools=tools), name="a")],
             run_controller,
             budget=Budget(grace=0.5),
             channels=[messages(inject=True)] if mode == "inject" else [],
         )
-    # no RuntimeError for callbacks that never ran
+    # no supervision failure for a member stopped during setup
     assert _statuses(outcome) == {"a": status}
     assert server.opened is (status == "stopped")
     assert script.started == 0
@@ -2211,6 +2204,7 @@ async def test_a_cancellation_from_outside_the_swarm_reaches_a_member_in_setup(
     mode: str,
 ) -> None:
     server = _Server(opening=30)
+    tools = [server, swarm_tools()] if mode == "inject" else [server]
     callbacks: dict[str, list[tuple[str, BoundaryCallback]]] = {}
 
     async def callback(b: Boundary) -> Result:
@@ -2220,15 +2214,7 @@ async def test_a_cancellation_from_outside_the_swarm_reaches_a_member_in_setup(
         callbacks["a"] = [("test", callback)]
     caught: list[bool] = []
     swarm_ = _swarm(
-        [
-            member(
-                _react(
-                    _Recording([_submit()]),
-                    tools=[server, swarm_tools()] if mode == "inject" else [server],
-                ),
-                name="a",
-            )
-        ],
+        [member(_react(_Recording([_submit()]), tools=tools), name="a")],
         _starting(callbacks),
         channels=[messages(inject=True)] if mode == "inject" else [],
     )
