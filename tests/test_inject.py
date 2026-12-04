@@ -510,7 +510,10 @@ async def test_inject_real_send_during_first_gate_reaches_only_model_input(
     assert len(receiver.inputs) == 1
     assert delivery.record_ids == ["m-1"]
     assert buses[0].unread("receiver", "messages") == int(not inject)
-    assert _metrics(ran).tools_unwired == []
+    metrics = _metrics(ran)
+    assert metrics.tools_unwired == []
+    by_name = {m.name: m.comm["messages"] for m in metrics.members}
+    assert by_name["sender"] == CommMetrics(records=1, record_bytes=16)
     assert _changes(ran) == []
     if inject:
         [message] = _injected(event.input)
@@ -528,8 +531,16 @@ async def test_inject_real_send_during_first_gate_reaches_only_model_input(
         assert read.loop_span_id == spans[0]
         assert (read.agent_span_id != read.loop_span_id) == wrapped
         assert not read.nested and read.data["tool_span_id"] is None
+        byte_count = len(message.text.encode("utf-8"))
+        assert (
+            read.data["injected_bytes"] == byte_count and read.data["listing"] is False
+        )
+        assert by_name["receiver"] == CommMetrics(
+            injections=1, injected_bytes=byte_count
+        )
     else:
         assert not _injected(event.input) and not _reads(ran)
+        assert by_name["receiver"] == CommMetrics()
 
 
 @pytest.mark.anyio
@@ -1172,6 +1183,7 @@ async def test_inject_on_persistent_wake_keeps_news_and_quiet_record_rules() -> 
         async with aclosing(control.events()) as events:
             async for event in events:
                 if isinstance(event, MemberIdle) and event.member == "receiver":
+                    assert not event.news
                     if event.answer == 0:
                         control.start("quiet")
                         ready.set()
@@ -1201,6 +1213,11 @@ async def test_inject_on_persistent_wake_keeps_news_and_quiet_record_rules() -> 
     assert "quiet" in injection.text and "loud" in injection.text
     assert script.inputs[1][-2].text == "next assignment"
     assert len(_reads(ran)) == 1
+    assert _statuses(ran)["receiver"] == "submitted"
+    assert (
+        len(next(m.answer_times for m in ran.record.members if m.name == "receiver"))
+        == 2
+    )
 
 
 @pytest.mark.anyio

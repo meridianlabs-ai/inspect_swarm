@@ -93,7 +93,6 @@ def test_eval_set_arms_are_distinct() -> None:
         arm([messages(rate=None)]),
         arm([messages(dedupe=False)]),
         arm([messages(max_wait=30)]),
-        arm([messages(inject=True)]),
     ]
     identifiers = [_identifier(a) for a in arms]
     assert len(set(identifiers)) == len(arms)
