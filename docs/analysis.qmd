@@ -42,10 +42,8 @@ For each member, in roster order:
 
 Each member's calls, its subagents' and background work's included, form one chain in the order they began. Chains link between members in two ways:
 
-- A channel's result follows the records it showed, as the channel reports them. It links to each record's sender at the point the record was committed, so the sender's work after a send or write is not linked. `shared_memory`: a view of a file follows every write in its history, a view of a deleted file follows the delete, and a `swarm_wait` result follows the write of each file it reports. Directory listings and the `changes` status line make no link. `messages`: `read_messages` follows the messages it returned, and a `swarm_wait` result that reports messages follows every unread message it counts. A message sent with `wake=False` links when it is read, or when a wait that reports messages counts it. A custom channel links what it reports ([Channels](channels.qmd#writing-a-channel)).
+- A channel's result follows the records it showed, as the channel reports them. It links to each record's sender at the point the record was committed, so the sender's work after a send or write is not linked. `shared_memory`: a view of a file follows every write in its history, a view of a deleted file follows the delete, and a `swarm_wait` result follows the write of each file it reports. Directory listings and the `changes` status line make no link. `messages`: `read_messages` follows the messages it returned, an injection follows the messages it inserts (even with no subsequent model call), and a `swarm_wait` result that reports messages follows every unread message it counts. A message sent with `wake=False` links when it is read, or when a wait that reports messages counts it. A custom channel links what it reports ([Channels](channels.qmd#writing-a-channel)).
 - A `swarm_wait` result that names a member's end follows all of that member's calls.
-
-An automatic message batch links the same dependencies as a manual `read_messages` result, at the point of insertion. This records a possible dependency even if the member ends before another model call sees that batch.
 
 The chain ends when the answering member ends, after its background work has finished, since that work can still change the member's output. For a persistent member's answer, it ends at that answer.
 
