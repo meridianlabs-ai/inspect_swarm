@@ -354,8 +354,6 @@ class MemberGate:
         bound = loop is None
         if bound:
             self.context.turn_loop = channel
-            if self.context.inject:
-                self.context.loop_span = current_agent_span_id()
         elif loop is not channel:
             if not self._turn_closed:
                 # a nested loop inside one of the own loop's turns
@@ -394,6 +392,12 @@ class MemberGate:
             self._check_reader()
             self._end_if_requested()
             if bound:
+                if self.context.inject:
+                    from ._bus._tools import acp_bound
+
+                    self.context.loop = channel
+                    self.context.loop_span = current_agent_span_id()
+                    self.context.acp_bound = acp_bound(channel)
                 self.loop_bound(channel, state is not None)
             if self._callbacks and state is None:
                 self.withdraw(NO_STATE)
@@ -449,7 +453,7 @@ class MemberGate:
             raise error
 
     def check_injection_wiring(self) -> None:
-        if self.context.inject and self.context.loop is None:
+        if self.context.inject and not self.context.tools_wired:
             raise RuntimeError(
                 f"Member {self.name!r} has automatic message injection and must use swarm_tools() in its own loop."
             )

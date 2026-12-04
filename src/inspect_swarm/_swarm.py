@@ -104,7 +104,8 @@ def swarm(
     resolved_controller = resolve("swarm_controller", controller)
     if resolved_controller.check is not None:
         resolved_controller.check(roster)
-    _check_bus_channels(resolved_channels, records, names, roster)
+    inject = any(c.inject for c in resolved_channels if is_builtin_messages(c))
+    _check_bus_channels(resolved_channels, records, names, roster, inject=inject)
     _check_chosen_names(resolved_channels, roster)
     choosers = any(info.choose_name for info in roster)
     resolved_budget = _budget(budget)
@@ -113,7 +114,6 @@ def swarm(
         for record, record_names in zip(records, names, strict=True)
         for name in record_names
     ]
-    injecting = _injecting_members(resolved_channels, runs)
     own_sandboxes = _check_member_sandboxes(runs, resolved_channels)
     resolved_result = _result(result)
     chain = final_chain(resolved_controller.final, resolved_result)
@@ -187,7 +187,7 @@ def swarm(
             budget=resolved_budget,
             shares=shares,
             channels=resolved_channels,
-            injecting=injecting,
+            inject=inject,
             chain=chain,
             result=resolved_result,
             isolation=isolation,
@@ -421,6 +421,8 @@ def _check_bus_channels(
     records: Sequence[Member],
     names: Sequence[list[str]],
     roster: Sequence[MemberInfo],
+    *,
+    inject: bool,
 ) -> None:
     # channels with records must not collide, and bridged members reach only the
     # built-in ones: swarm_bridged_tools() declares its tools before any channel opens
@@ -447,35 +449,18 @@ def _check_bus_channels(
         for c in channels
         if c.name is not None and not (is_builtin_messages(c) or is_builtin_board(c))
     ]
-    if not custom:
+    if not custom and not inject:
         return
     for record, record_names in zip(records, names, strict=True):
         agent = record.agent if record.agent is not None else record.factory
         if is_bridged(cast(Agent, agent), record.bridged):
+            if inject:
+                raise ValueError(
+                    f"swarm(): member {record_names[0]!r} is bridged and cannot receive automatic message injection. Use messages(inject=True) only with native members."
+                )
             raise ValueError(
                 f"swarm(): member {record_names[0]!r} is bridged, and swarm_bridged_tools() serves only the messages and shared_memory channels, not {registry_info(custom[0]).name}. Leave the channel out, or the member."
             )
-
-
-def _injecting_members(
-    channels: Sequence[Channel], runs: Sequence[tuple[Member, str]]
-) -> frozenset[str]:
-    selection = next((c.inject for c in channels if is_builtin_messages(c)), False)
-    if selection is False:
-        return frozenset()
-    selected = (
-        frozenset(name for _, name in runs)
-        if selection is True
-        else frozenset(selection)
-    )
-    for record, name in runs:
-        if name in selected:
-            agent = record.agent if record.agent is not None else record.factory
-            if is_bridged(cast(Agent, agent), record.bridged):
-                raise ValueError(
-                    f"swarm(): member {name!r} is bridged and cannot receive automatic message injection. Select only native members in messages(inject=...)."
-                )
-    return selected
 
 
 # A member that chooses its own name is never told the swarm's names, which channels

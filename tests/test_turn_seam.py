@@ -2525,6 +2525,58 @@ async def test_a_nested_loop_is_never_held_and_a_child_with_swarm_tools_stays_th
     assert _metrics(outcome).tools_unwired == []
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["as_tool", "research"])
+async def test_inject_own_reader_keeps_tools_of_real_nested_agents(kind: str) -> None:
+    child_script = _Recording([_call("swarm_wait", timeout=1), _submit("child")])
+    child_model = scripted_model(child_script)
+    if kind == "as_tool":
+        child = react(
+            name="helper",
+            description="A helper.",
+            model=child_model,
+            tools=[swarm_tools()],
+        )
+        parent = _react(
+            _Recording([_call("helper", input="help"), _submit()]),
+            tools=[swarm_tools(), as_tool(child)],
+        )
+    else:
+        parent = deepagent(
+            model=scripted_model(
+                _Recording([_call("agent", prompt="help"), _submit()])
+            ),
+            tools=[swarm_tools()],
+            subagents=[research(extra_tools=[swarm_tools()], model=child_model)],
+            memory=False,
+            todo_write=False,
+        )
+
+    outcome = await _run(
+        [member(parent, name="a")],
+        _starting({}),
+        channels=[messages(inject=True), shared_memory()],
+    )
+    child_calls = [
+        e
+        for e in outcome.events
+        if isinstance(e, ModelEvent) and e.model.endswith(child_model.name)
+    ]
+    assert len(child_calls) == 2
+    for event in child_calls:
+        offered = {t.name for t in event.tools}
+        assert {"shared_memory", "swarm_wait"} <= offered
+        assert "read_messages" not in offered and "send_message" not in offered
+    [waited] = [
+        e
+        for e in outcome.events
+        if isinstance(e, CommunicationEvent) and e.kind == "waited"
+    ]
+    assert waited.nested and wait(waited).outcome == "timeout"
+    assert _statuses(outcome) == {"a": "submitted"}
+    assert _metrics(outcome).tools_unwired == []
+
+
 @agent
 def two_loops(first: Agent, second: Agent, warmup: str) -> Agent:
     """Run `first`, awaited or in background work, then `second`."""

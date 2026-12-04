@@ -22,12 +22,17 @@ class _SwarmTools(ToolSource):
             raise RuntimeError(
                 f"swarm_tools() was resolved in {context.name}, which has used swarm_bridged_tools(). A member uses one or the other: a bridged member's CLI is its own loop, and a second one would read its inbox too."
             )
-        if context.inject and bus.nested(context):
-            return loop_tools(bus, False)
+        if context.inject:
+            own = not bus.nested(context)
+            tools = loop_tools(bus, own)
+            if own:
+                context.tools_wired = True
+            return tools
         if context.loop is None:
             context.loop = loop
             context.loop_span = current_agent_span_id()
-            context.acp_bound = _acp_bound(loop)
+            context.acp_bound = acp_bound(loop)
+            context.tools_wired = True
         return loop_tools(bus, context.loop is loop)
 
 
@@ -50,7 +55,7 @@ def loop_tools(bus: SwarmBus, own: bool) -> list[Tool]:
 def swarm_tools() -> ToolSource:
     """The tools of the swarm's channels, for a member's agent.
 
-    Pass it in the member's tools, `react(tools=[bash(), swarm_tools()])`. The member's own loop gets the tools of every channel of the swarm that has them; its nested loops, such as a `deepagent()` member's subagents, get only those of channels whose `reach` is `"member"`. A loop also gets `swarm_wait`, which waits for other members' work, when one of the channels it reaches wakes waits, as `shared_memory()` does. With automatic message injection, the turn gate identifies the member's own loop before its tools resolve, and that loop must use `swarm_tools()`. Otherwise the member's own loop is the first in which the tools are resolved, which for `react()` and `deepagent()` members is their top-level loop. Each tool acts as the member, whichever loop calls it.
+    Pass it in the member's tools, `react(tools=[bash(), swarm_tools()])`. The member's own loop gets the tools of every channel of the swarm that has them; its nested loops, such as a `deepagent()` member's subagents, get only those of channels whose `reach` is `"member"`. A loop also gets `swarm_wait`, which waits for other members' work, when one of the channels it reaches wakes waits, as `shared_memory()` does. With automatic message injection, the turn gate identifies the member's own loop before its tools resolve, and that channel and agent span must resolve `swarm_tools()` successfully. Sources resolved before that gate, or outside its channel and span, get only member-reach tools. Otherwise the member's own loop is the first in which the tools are resolved, which for `react()` and `deepagent()` members is their top-level loop. Each tool acts as the member, whichever loop calls it.
 
     The same member definition serves swarms with different channels, and one with none. Outside a swarm it gives no tools.
 
@@ -60,7 +65,7 @@ def swarm_tools() -> ToolSource:
     return _SwarmTools()
 
 
-def _acp_bound(loop: AgentChannel) -> bool:
+def acp_bound(loop: AgentChannel) -> bool:
     # whether the sample's ACP session drives this loop, so that an operator's
     # messages in the log can be attributed to the member
     active = sample_active()

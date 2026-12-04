@@ -6,7 +6,7 @@ import pytest
 from inspect_ai import Task
 from inspect_ai._eval.task.log import plan_to_eval_plan
 from inspect_ai._util.registry import create_registry_object
-from inspect_ai.agent import Agent, as_solver, react
+from inspect_ai.agent import Agent, agent, as_solver, react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, ToolEvent
 from inspect_ai.log import EvalSample, resolve_sample_attachments
@@ -20,6 +20,7 @@ from inspect_swarm._channel.messages import (
 from inspect_swarm._registry import resolve
 
 from .swarm_runtime import data, delivery
+from .test_binding import binding_test_loop
 from .test_shared_memory_channel import (
     _comm,  # pyright: ignore[reportPrivateUsage]
     _eval,  # pyright: ignore[reportPrivateUsage]
@@ -33,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "rate": (20, 60.0),
     "dedupe": True,
     "max_wait": 120,
+    "inject": False,
 }
 
 
@@ -44,6 +46,7 @@ def _config(channel: object) -> dict[str, Any]:
         "rate": channel.storm.rate,
         "dedupe": channel.dedupe,
         "max_wait": channel.max_wait,
+        "inject": channel.inject,
     }
 
 
@@ -90,9 +93,78 @@ def test_eval_set_arms_are_distinct() -> None:
         arm([messages(rate=None)]),
         arm([messages(dedupe=False)]),
         arm([messages(max_wait=30)]),
+        arm([messages(inject=True)]),
     ]
     identifiers = [_identifier(a) for a in arms]
     assert len(set(identifiers)) == len(arms)
+
+
+@pytest.mark.parametrize("invalid", [None, 0, 1, "all", (), [], ["a"]])
+def test_inject_requires_a_boolean(invalid: Any) -> None:
+    with pytest.raises(ValueError, match="inject must be a boolean"):
+        messages(inject=invalid)
+
+
+def test_inject_is_logged_and_replayed_without_building_factories() -> None:
+    @agent(name="messages_test_injection_factory")
+    def factory() -> Agent:
+        raise AssertionError("construction must not build the members")
+
+    def arm(channel: Any) -> Agent:
+        return swarm(member(factory, name="a", count=2), channels=[channel])
+
+    channel = messages(inject=True)
+    for configured, expected in (
+        (messages(), {}),
+        (messages(inject=False), {"inject": False}),
+        (channel, {"inject": True}),
+    ):
+        [step] = plan_to_eval_plan(
+            Plan([as_solver(arm(configured))]), GenerateConfig()
+        ).steps
+        assert step.params["channels"][0]["params"] == expected
+        rebuilt = create_registry_object(
+            "swarm_channel", "inspect_swarm/messages", expected
+        )
+        assert _identifier(arm(rebuilt)) == _identifier(arm(configured))
+        assert _config(rebuilt)["inject"] == expected.get("inject", False)
+    assert _identifier(arm(messages(inject=False))) != _identifier(arm(channel))
+    swarm(member(factory, name="b"), channels=channel)
+
+
+@pytest.mark.parametrize(
+    "bridge_kind", ["built", "built-namespace", "explicit", "namespace"]
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_inject_refuses_any_effective_bridge(bridge_kind: str, mixed: bool) -> None:
+    @agent(name="messages_test_injection_native")
+    def native() -> Agent:
+        raise AssertionError("construction must not build the members")
+
+    @agent(name="inspect_swe/messages_test_injection_cli")
+    def cli() -> Agent:
+        raise AssertionError("construction must not build the members")
+
+    @agent(name="inspect_swe/messages_test_injection_built_cli")
+    def built_cli() -> Agent:
+        return react()
+
+    bridge = (
+        member(react(), name="cli", bridged=True)
+        if bridge_kind == "built"
+        else member(built_cli(), name="cli")
+        if bridge_kind == "built-namespace"
+        else member(native, name="cli", count=2, bridged=True)
+        if bridge_kind == "explicit"
+        else member(cli, name="cli", count=2)
+    )
+    roster = [member(native, name="a"), bridge] if mixed else [bridge]
+    with pytest.raises(ValueError, match="cli.*bridged"):
+        swarm(roster, channels=messages(inject=True))
+    with pytest.raises(ValueError, match="cannot receive automatic message injection"):
+        swarm(roster, channels=[messages(inject=True), binding_test_loop()])
+    swarm(roster, channels=messages(inject=False))
+    swarm(member(cli, name="cli", bridged=False), channels=messages(inject=True))
 
 
 @pytest.mark.parametrize(

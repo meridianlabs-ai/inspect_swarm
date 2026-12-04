@@ -1,25 +1,25 @@
 import time
 from collections.abc import Sequence
 from contextlib import aclosing
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
-from inspect_ai._eval.task.log import plan_to_eval_plan
-from inspect_ai._util.registry import create_registry_object
 from inspect_ai.agent import (
     Agent,
     AgentChannel,
     AgentState,
     agent,
-    as_solver,
     deepagent,
     general,
+    react,
     run,
 )
-from inspect_ai.agent._channel import agent_channel
-from inspect_ai.agent._channel.items import UserMessage
-from inspect_ai.event import CommunicationEvent, ModelEvent
+from inspect_ai.agent._channel import agent_channel, current_agent_channel
+from inspect_ai.agent._channel.items import Cancel, UserMessage
+from inspect_ai.event import CommunicationEvent, ModelEvent, ToolEvent
+from inspect_ai.log import resolve_sample_attachments
+from inspect_ai.log._samples import sample_active
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageTool,
@@ -28,8 +28,15 @@ from inspect_ai.model import (
     GenerateConfig,
     ModelOutput,
 )
-from inspect_ai.solver import Plan
-from inspect_ai.tool import Tool, ToolChoice, ToolDef, ToolError, ToolInfo, tool
+from inspect_ai.tool import (
+    Tool,
+    ToolChoice,
+    ToolDef,
+    ToolError,
+    ToolInfo,
+    ToolSource,
+    tool,
+)
 from inspect_ai.util import (
     Limit,
     LimitExceededError,
@@ -37,10 +44,14 @@ from inspect_ai.util import (
     time_limit,
     token_limit,
 )
+from inspect_ai.util._span import current_agent_span_id
 
 from inspect_swarm import (
     Boundary,
     Budget,
+    Channel,
+    ChannelRun,
+    ChannelState,
     MemberEnded,
     MemberIdle,
     MemberNews,
@@ -52,18 +63,28 @@ from inspect_swarm import (
     shared_memory,
     swarm,
     swarm_bridged_tools,
+    swarm_channel,
     swarm_tools,
 )
 from inspect_swarm._budget import current_member
+from inspect_swarm._bus._bus import SwarmBus, current_bus
 from inspect_swarm._ledger import EventLog
 from inspect_swarm._metrics import CommMetrics, _comm_metrics
+from inspect_swarm._seam import message_hash
 
-from .swarm_runtime import comm_events, generator, output, sample, scripted_model
-from .test_binding import binding_test_loop
+from .swarm_runtime import (
+    TOKENS_PER_CALL,
+    comm_events,
+    generator,
+    output,
+    sample,
+    scripted_model,
+)
+from .test_binding import _WriteState, binding_test_loop
 from .test_messages import run as messages_run
-from .test_shared_memory_channel import _identifier
 from .test_turn_seam import (
     _call,
+    _changes,
     _drain,
     _eval,
     _metrics,
@@ -82,82 +103,28 @@ from .test_turn_seam import (
 )
 
 
-def test_inject_selection_is_validated_and_logged() -> None:
-    for invalid in (None, 0, 1, "all", ("a",), [1], ["a", "a"]):
-        with pytest.raises(ValueError, match="inject"):
-            messages(inject=invalid)  # type: ignore[arg-type]
-
-    @agent(name="injection_test_selection_worker")
-    def worker() -> Agent:
-        raise AssertionError("construction must not build the members")
-
-    for selection in (["a"], ["a-3"], ["A-1"]):
-        with pytest.raises(ValueError, match="not a member"):
-            swarm(
-                member(worker, name="a", count=2), channels=messages(inject=selection)
-            )
-
-    selection = ["a-2"]
-    channel = messages(inject=selection)
-    selection.append("absent")
-
-    def arm(selected: Any) -> Agent:
-        return swarm(member(worker, name="a", count=2), channels=[selected])
-
-    [step] = plan_to_eval_plan(Plan([as_solver(arm(channel))]), GenerateConfig()).steps
-    assert step.params["channels"][0]["params"] == {"inject": ["a-2"]}
-    rebuilt = create_registry_object(
-        "swarm_channel", "inspect_swarm/messages", {"inject": ["a-2"]}
-    )
-    arm(rebuilt)
-    assert (
-        len({_identifier(arm(c)) for c in (messages(), channel, messages(inject=True))})
-        == 3
-    )
-    # The same channel resolves to each roster at construction, not the previous one.
-    with pytest.raises(ValueError, match="not a member"):
-        swarm(member(worker, name="b"), channels=channel)
-
-
-@pytest.mark.parametrize("selection", [True, ["cli-2"]])
-@pytest.mark.parametrize("namespace", [True, False])
-def test_inject_refuses_selected_bridged_members(
-    selection: bool | list[str], namespace: bool
-) -> None:
-    @agent(name="injection_test_bridge_worker")
-    def worker() -> Agent:
-        raise AssertionError("construction must not build the members")
-
-    @agent(name="inspect_swe/injection_test_cli")
-    def cli() -> Agent:
-        raise AssertionError("construction must not build the members")
-
-    bridge = member(
-        cli if namespace else worker,
-        name="cli",
-        count=2,
-        bridged=None if namespace else True,
-    )
-    with pytest.raises(ValueError, match="cli-.*bridged"):
-        swarm([member(worker, name="a"), bridge], channels=messages(inject=selection))
-    for allowed in (False, [], ["a"]):
-        swarm([member(worker, name="a"), bridge], channels=messages(inject=allowed))
-
-
 @agent
 def _owned_reader(inner: Agent, seen: list[set[str]]) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         # A source resolved before the gate cannot bind the reader.
+        context = current_member.get()
+        assert context is not None
         seen.append({ToolDef(t).name for t in await swarm_tools().tools()})
+        async with agent_channel():
+            await run(_same_channel_child(seen), state.messages)
+        assert context.loop is None and not context.tools_wired
         return await inner(state)
 
     return execute
 
 
 @agent
-def _same_channel_child(seen: list[set[str]]) -> Agent:
+def _same_channel_child(seen: list[set[str]], read: Tool | None = None) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         seen.append({ToolDef(t).name for t in await swarm_tools().tools()})
+        if read is not None:
+            with pytest.raises(ToolError, match="subagent cannot use it"):
+                await read()
         return state
 
     return execute
@@ -168,8 +135,24 @@ def _probe_reader(seen: list[set[str]]) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         async with agent_channel() as channel:
             await channel.before_turn(state.messages, state)
-            seen.append({ToolDef(t).name for t in await swarm_tools().tools()})
+            context, bus = current_member.get(), current_bus.get()
+            assert context is not None and bus is not None
+            assert (
+                context.loop is channel and context.loop_span == current_agent_span_id()
+            )
+            assert not context.tools_wired and bus.idle_spec(context.name) is None
             await run(_same_channel_child(seen), state.messages)
+            assert not context.tools_wired and bus.idle_spec(context.name) is None
+            tools = {ToolDef(t).name: t for t in await swarm_tools().tools()}
+            seen.append(set(tools))
+            assert context.tools_wired and bus.idle_spec(context.name) is not None
+            await run(_same_channel_child(seen, tools["read_messages"]), state.messages)
+
+            async def parallel_read() -> None:
+                await tools["read_messages"]()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(parallel_read)
         return state
 
     return execute
@@ -183,8 +166,8 @@ async def test_inject_reserves_the_reader_for_the_gate_channel_and_span() -> Non
         _starting({}),
         channels=[messages(inject=True), shared_memory(), binding_test_loop()],
     )
-    assert seen[0] == seen[2] == {"shared_memory", "swarm_wait"}
-    assert {"read_messages", "send_message", "loop_write", "shared_memory"} <= seen[1]
+    assert seen[0] == seen[1] == seen[2] == seen[4] == {"shared_memory", "swarm_wait"}
+    assert {"read_messages", "send_message", "loop_write", "shared_memory"} <= seen[3]
 
 
 @agent
@@ -192,9 +175,15 @@ def _bridge_probe() -> Agent:
     async def execute(state: AgentState) -> AgentState:
         for bridged_tool in swarm_bridged_tools(["messages", "shared_memory"]).tools:
             with pytest.raises(ToolError, match="bridged member"):
-                # With no corresponding channel or parameters, the common guard
-                # still has to reject the call before looking up its target.
-                await bridged_tool()
+                name = ToolDef(bridged_tool).name
+                if name == "shared_memory":
+                    await bridged_tool(command="view", path="/shared_memory")
+                elif name == "swarm_wait":
+                    await bridged_tool(path=None, file_id=None, timeout=1)
+                elif name == "send_message":
+                    await bridged_tool(to="a", message="peer text")
+                else:
+                    await bridged_tool()
         context = current_member.get()
         assert context is not None and not context.bridge_used
         return state
@@ -205,11 +194,13 @@ def _bridge_probe() -> Agent:
 @agent
 def _bridges_before_and_after() -> Agent:
     async def execute(state: AgentState) -> AgentState:
+        await _bridge_probe()(state)
         await run(_bridge_probe(), state.messages)
         async with agent_channel() as channel:
             await channel.before_turn(state.messages, state)
             await _bridge_probe()(state)
             await swarm_tools().tools()
+            await _bridge_probe()(state)
             await run(_bridge_probe(), state.messages)
         return state
 
@@ -217,11 +208,16 @@ def _bridges_before_and_after() -> Agent:
 
 
 @pytest.mark.anyio
-async def test_inject_refuses_bridge_calls_before_and_after_tool_binding() -> None:
+@pytest.mark.parametrize("board", [False, True])
+async def test_inject_refuses_bridge_calls_before_and_after_tool_binding(
+    board: bool,
+) -> None:
     await _run(
         [member(_bridges_before_and_after(), name="a")],
         _starting({}),
-        channels=[messages(inject=True)],
+        channels=[messages(inject=True), shared_memory()]
+        if board
+        else [messages(inject=True)],
     )
 
 
@@ -253,12 +249,16 @@ async def test_inject_requires_the_gate_even_for_member_produced_endings(
     )
     assert sample.error is not None
     assert "never reached a turn boundary" in sample.error.message
+    assert _statuses(_Ran(sample)) == {"a": "errored"}
     if ending == "error":
         assert "own error" in sample.error.traceback
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("ending", ["submitted", "unsubmitted", "persistent"])
+@pytest.mark.parametrize(
+    "ending",
+    ["submitted", "unsubmitted", "persistent", "reply-persistent", "child-persistent"],
+)
 async def test_inject_requires_own_loop_wiring_for_normal_returns(ending: str) -> None:
     @agent
     def cutoff() -> Agent:
@@ -272,15 +272,89 @@ async def test_inject_requires_own_loop_wiring_for_normal_returns(ending: str) -
 
         return execute
 
-    built = cutoff() if ending == "unsubmitted" else _react(_Recording([_submit()]))
+    @tool
+    def child() -> Tool:
+        async def execute() -> str:
+            """Run a nested member-reach source."""
+            await run(_same_channel_child([]), "child")
+            return "done"
+
+        return execute
+
+    built = (
+        cutoff()
+        if ending == "unsubmitted"
+        else _react(_Recording([output("answer")]), submit=False)
+        if ending == "reply-persistent"
+        else _react(_Recording([_call("child"), _submit()]), tools=[child()])
+        if ending == "child-persistent"
+        else _react(_Recording([_submit()]))
+    )
     sample = await _eval(
         swarm(
-            member(built, name="a", persistent=ending == "persistent"),
+            member(built, name="a", persistent=ending.endswith("persistent")),
             channels=messages(inject=True),
         )
     )
     assert sample.error is not None
     assert "must use swarm_tools() in its own loop" in sample.error.message
+    ran = _Ran(sample)
+    assert _statuses(ran) == {"a": "errored"}
+    assert ran.record.final.member is None
+    assert not ran.record.members[0].answer_times
+    assert _metrics(ran).tools_unwired == ([] if ending == "unsubmitted" else ["a"])
+
+
+@pytest.mark.anyio
+async def test_disabled_and_no_channel_do_not_require_wiring() -> None:
+    for channels in ([], [messages()], [messages(inject=False)]):
+        ran = await _run(
+            [member(_react(_Recording([_submit()])), name="a")],
+            _starting({}),
+            channels=channels,
+        )
+        assert _statuses(ran) == {"a": "submitted"}
+        assert _metrics(ran).tools_unwired == (["a"] if channels else [])
+        assert not _reads(ran, "a")
+
+
+@pytest.mark.anyio
+async def test_failed_own_tool_resolution_does_not_wire_reader() -> None:
+    class FailedState(_WriteState):
+        def tools(self) -> list[Tool]:
+            raise ValueError("failed channel tools")
+
+    class FailedChannel(Channel):
+        name = "failed"
+        prefix = "f"
+
+        def open(self, run: ChannelRun) -> ChannelState:
+            return FailedState("failed", run.bus)
+
+    @swarm_channel
+    def injection_test_failed_channel() -> Channel:
+        return FailedChannel()
+
+    script = _Recording([_submit()])
+
+    async def hold(b: Boundary) -> None:
+        # This is a real step, so an unwired reader must be reported in metrics.
+        await scripted_model().generate(list(b.messages))
+
+    ran = _Ran(
+        await _eval(
+            _swarm(
+                [member(_react(script, tools=[swarm_tools()]), name="a")],
+                _starting({"a": [("test", hold)]}),
+                channels=[messages(inject=True), injection_test_failed_channel()],
+            )
+        )
+    )
+    assert ran.sample.error is not None
+    assert "failed channel tools" in ran.sample.error.message
+    assert _statuses(ran) == {"a": "errored"}
+    assert _metrics(ran).tools_unwired == ["a"]
+    assert not script.inputs and not _reads(ran, "a")
 
 
 @pytest.mark.anyio
@@ -346,6 +420,198 @@ def _reads(ran: _Ran, name: str = "receiver") -> list[CommunicationEvent]:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("inject", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_inject_real_send_during_first_gate_reaches_only_model_input(
+    inject: bool,
+    wrapped: bool,
+) -> None:
+    held, sent = anyio.Event(), anyio.Event()
+    receiver = _Recording([_submit()])
+    buses: list[SwarmBus] = []
+    spans: list[str | None] = []
+    member_spans: list[str | None] = []
+
+    async def hold(b: Boundary) -> None:
+        assert b.index == 0 and not receiver.inputs
+        context, bus = current_member.get(), current_bus.get()
+        assert context is not None and bus is not None
+        spans.append(current_agent_span_id())
+        member_spans.append(context.span_id)
+        buses.append(bus)
+        if inject:
+            assert context.loop is current_agent_channel()
+            assert context.loop_span == spans[-1]
+            active = sample_active()
+            assert active is not None
+            transport = active.acp_transport
+            ref = transport.ref if transport is not None else None
+            assert context.acp_bound is (
+                ref is not None and ref._channel is current_agent_channel()  # pyright: ignore[reportPrivateUsage]
+            )
+        else:
+            assert context.loop is None
+        assert not context.tools_wired and bus.idle_spec("receiver") is None
+        held.set()
+        await sent.wait()
+        assert bus.unread("receiver", "messages") == 1
+
+    @tool
+    def notify() -> Tool:
+        async def execute() -> str:
+            """Notify the receiver that the send completed."""
+            sent.set()
+            return "sent"
+
+        return execute
+
+    sender = _Recording(
+        [
+            _call("send_message", to="receiver", message="actual peer data"),
+            _call("notify"),
+            _submit(),
+        ]
+    )
+
+    async def controller(control: SwarmControl) -> StopReason:
+        control.member("receiver").on_boundary(hold, origin="test")
+        control.start("receiver")
+        await held.wait()
+        control.start("sender")
+        return await _drain(control)
+
+    root = _react(receiver, tools=[swarm_tools()])
+
+    @agent
+    def wrapped_root() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            return await run(root, state.messages)
+
+        return execute
+
+    ran = await _run(
+        [
+            member(wrapped_root() if wrapped else root, name="receiver"),
+            member(_react(sender, tools=[swarm_tools(), notify()]), name="sender"),
+        ],
+        controller,
+        channels=[messages(inject=inject)],
+    )
+    [event] = [
+        e
+        for e in resolve_sample_attachments(ran.sample).events
+        if isinstance(e, ModelEvent) and e.span_id == spans[0]
+    ]
+    [delivery] = [
+        e
+        for e in ran.events
+        if isinstance(e, CommunicationEvent) and e.kind == "delivered"
+    ]
+    assert len(receiver.inputs) == 1
+    assert delivery.record_ids == ["m-1"]
+    assert buses[0].unread("receiver", "messages") == int(not inject)
+    assert _metrics(ran).tools_unwired == []
+    assert _changes(ran) == []
+    if inject:
+        [message] = _injected(event.input)
+        [read] = _reads(ran)
+        assert "actual peer data" in message.text
+        assert read.record_ids == delivery.record_ids
+        assert read.data["via"] == "inject"
+        metadata = (message.metadata or {})["inspect_swarm"]
+        assert isinstance(metadata, dict)
+        assert read.data["delivery"] == {
+            "id": metadata["id"],
+            "message_id": message.id,
+        }
+        assert read.agent_span_id == member_spans[0]
+        assert read.loop_span_id == spans[0]
+        assert (read.agent_span_id != read.loop_span_id) == wrapped
+        assert not read.nested and read.data["tool_span_id"] is None
+    else:
+        assert not _injected(event.input) and not _reads(ran)
+
+
+@pytest.mark.anyio
+async def test_inject_captured_read_cannot_consume_before_recipient_gate() -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    borrowed: list[Tool] = []
+    script = _Recording([_submit()])
+
+    @agent
+    def sender_agent() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await ready.wait()
+            async with agent_channel() as channel:
+                await channel.before_turn(state.messages, state)
+                tools = {ToolDef(t).name: t for t in await swarm_tools().tools()}
+                await tools["send_message"](to="receiver", message="peer data")
+                borrowed.append(tools["read_messages"])
+                sent.set()
+            return state
+
+        return execute
+
+    @agent
+    def receiver_agent() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            ready.set()
+            await sent.wait()
+            with pytest.raises(ToolError, match="subagent cannot use it"):
+                await borrowed[0]()
+            return await _react(script, tools=[swarm_tools()])(state)
+
+        return execute
+
+    ran = await _run(
+        [
+            member(receiver_agent(), name="receiver"),
+            member(sender_agent(), name="sender"),
+        ],
+        _starting({}),
+        channels=[messages(inject=True)],
+    )
+    [message] = _injected(script.inputs[0])
+    assert "peer data" in message.text
+    [read] = _reads(ran)
+    assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+
+
+@pytest.mark.anyio
+async def test_enabled_channel_delivers_to_every_counted_factory_member() -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    held: set[str] = set()
+    script = _Recording([_submit(), _submit()])
+
+    async def callback(b: Boundary) -> None:
+        held.add(b.member)
+        if len(held) == 2:
+            ready.set()
+        await sent.wait()
+
+    ran = await _run(
+        [
+            member(
+                react,
+                args={"model": scripted_model(script), "tools": [swarm_tools()]},
+                name="receiver",
+                count=2,
+            ),
+            member(_send_batch(ready, sent, ["broadcast"], to="all"), name="sender"),
+        ],
+        _starting(
+            {name: [("test", callback)] for name in ("receiver-1", "receiver-2")}
+        ),
+        channels=[messages(inject=True)],
+    )
+    assert len(script.inputs) == 2
+    assert all("broadcast" in _injected(input)[0].text for input in script.inputs)
+    for name in ("receiver-1", "receiver-2"):
+        [read] = _reads(ran, name)
+        assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
+
+
+@pytest.mark.anyio
 async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -> None:
     ready, sent = anyio.Event(), anyio.Event()
     script = _Recording([_call("read_messages"), _call("fake"), _submit()])
@@ -402,6 +668,16 @@ async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -
     reads = _reads(ran)
     assert [r.record_ids for r in reads] == [["m-1"], ["m-2"], ["m-3"]]
     assert [r.data["via"] for r in reads] == ["inject", "tool", "inject"]
+    assert (
+        len(
+            [
+                e
+                for e in ran.events
+                if isinstance(e, ToolEvent) and e.function == "read_messages"
+            ]
+        )
+        == 1
+    )
     for event, message in zip(reads[::2], (first, later), strict=True):
         assert CommunicationEvent.model_validate_json(event.model_dump_json()) == event
         assert event.data["tool_span_id"] is None and not event.nested
@@ -451,7 +727,7 @@ async def _callback_case(outcome: str) -> None:
                     member(_send_batch(ready, sent, ["from callback"]), name="sender"),
                 ],
                 _starting({"receiver": [("test", callback)]}),
-                channels=[messages(inject=["receiver"])],
+                channels=[messages(inject=True)],
             )
         )
     )
@@ -460,6 +736,15 @@ async def _callback_case(outcome: str) -> None:
         assert script.inputs[0][-2].id == note.id
         assert script.inputs[0][-1].id == injection.id
         assert len(_reads(ran)) == 1
+        [change] = _changes(ran)
+        assert change["origin"] == "test"
+        assert change["added"] == [
+            {
+                "id": note.id,
+                "hash": message_hash(note),
+                "index": len(script.inputs[0]) - 2,
+            },
+        ]
     else:
         assert not script.inputs and not _reads(ran)
         assert _statuses(ran)["receiver"] == (
@@ -471,6 +756,92 @@ async def _callback_case(outcome: str) -> None:
 async def test_inject_selects_after_successful_callbacks_only() -> None:
     for outcome in ("continue", "end", "error"):
         await _callback_case(outcome)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["message", "token"])
+async def test_callback_limit_before_wiring_does_not_consume(kind: str) -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    script = _Recording([_submit()])
+    buses: list[SwarmBus] = []
+
+    async def callback(b: Boundary) -> list[ChatMessage] | None:
+        context, bus = current_member.get(), current_bus.get()
+        assert context is not None and bus is not None
+        assert context.loop is not None and not context.tools_wired
+        buses.append(bus)
+        ready.set()
+        await sent.wait()
+        if kind == "message":
+            return [
+                *b.messages,
+                ChatMessageUser(content="one"),
+                ChatMessageUser(content="two"),
+            ]
+        model = scripted_model()
+        await model.generate(list(b.messages))
+        await model.generate(list(b.messages))
+        return None
+
+    ran = await _run(
+        [
+            member(
+                _react(script, tools=[swarm_tools()]),
+                name="receiver",
+                limits=[
+                    message_limit(4)
+                    if kind == "message"
+                    else token_limit(TOKENS_PER_CALL)
+                ],
+            ),
+            member(_send_batch(ready, sent, ["pending record"]), name="sender"),
+        ],
+        _starting({"receiver": [("test", callback)]}),
+        channels=[messages(inject=True)],
+    )
+    assert _statuses(ran)["receiver"] == f"member_limit:{kind}"
+    assert not script.inputs and not _reads(ran)
+    assert buses[0].unread("receiver", "messages") == 1
+
+
+@pytest.mark.anyio
+async def test_time_limit_in_callback_preparation_leaves_pending_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    script = _Recording([_submit()])
+    buses: list[SwarmBus] = []
+
+    def slow_hash(message: ChatMessage) -> str:
+        if not buses:
+            bus = current_bus.get()
+            assert bus is not None
+            buses.append(bus)
+            time.sleep(
+                max(0, anyio.current_effective_deadline() - anyio.current_time()) + 0.02
+            )
+        return message_hash(message)
+
+    monkeypatch.setattr("inspect_swarm._seam.message_hash", slow_hash)
+
+    async def callback(b: Boundary) -> None:
+        pytest.fail("the exhausted time limit must refuse the hold")
+
+    ran = await _run(
+        [
+            member(
+                _await_batch(_react(script, tools=[swarm_tools()]), ready, sent),
+                name="receiver",
+                limits=[time_limit(1)],
+            ),
+            member(_send_batch(ready, sent, ["pending data"]), name="sender"),
+        ],
+        _starting({"receiver": [("test", callback)]}),
+        channels=[messages(inject=True)],
+    )
+    assert _statuses(ran)["receiver"] == "member_limit:time"
+    assert not script.inputs and not _reads(ran)
+    assert buses[0].unread("receiver", "messages") == 1
 
 
 async def _time_limit_boundary_case(overdue: bool) -> None:
@@ -507,7 +878,7 @@ async def _time_limit_boundary_case(overdue: bool) -> None:
             member(_send_batch(ready, sent, ["pending peer message"]), name="sender"),
         ],
         _starting({}),
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert _statuses(ran)["receiver"] == (
         "member_limit:time" if overdue else "submitted"
@@ -527,9 +898,12 @@ async def test_inject_checks_elapsed_time_limit_before_nonholding_boundary_commi
 
 
 @agent
-def _immutable_conversation() -> Agent:
+def _immutable_conversation(user: bool) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         async with agent_channel() as channel:
+            if not user:
+                state.messages.clear()
+                channel._post(UserMessage(message=ChatMessageUser(content="operator")))
             await channel.before_turn(tuple(state.messages), state)
             await swarm_tools().tools()
         return state
@@ -539,8 +913,10 @@ def _immutable_conversation() -> Agent:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("unread", [False, True])
+@pytest.mark.parametrize("user", [False, True])
 async def test_inject_requires_mutable_input_even_without_pending_messages(
     unread: bool,
+    user: bool,
 ) -> None:
     ready, sent = anyio.Event(), anyio.Event()
     ran = _Ran(
@@ -548,7 +924,7 @@ async def test_inject_requires_mutable_input_even_without_pending_messages(
             _swarm(
                 [
                     member(
-                        _await_batch(_immutable_conversation(), ready, sent),
+                        _await_batch(_immutable_conversation(user), ready, sent),
                         name="receiver",
                     ),
                     member(
@@ -557,12 +933,13 @@ async def test_inject_requires_mutable_input_even_without_pending_messages(
                     ),
                 ],
                 _starting({}),
-                channels=[messages(inject=["receiver"])],
+                channels=[messages(inject=True)],
             )
         )
     )
     assert ran.sample.error is not None
     assert "own message list" in ran.sample.error.message
+    assert _statuses(ran)["receiver"] == "errored"
     assert not _reads(ran)
 
 
@@ -587,11 +964,45 @@ async def test_inject_is_retained_for_compaction_without_another_read() -> None:
             member(_send_batch(ready, sent, ["peer message"]), name="sender"),
         ],
         _starting({}),
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     [message] = _injected(script.inputs[0])
     assert any(message.id == m.id for messages_ in script.summarized for m in messages_)
     assert len(_reads(ran)) == 1
+
+
+@pytest.mark.anyio
+async def test_callback_can_remove_delivery_identity_without_requeueing() -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    script = _Recording([_call("work"), _submit()])
+
+    async def rewrite(b: Boundary) -> list[ChatMessage] | None:
+        if b.index == 0:
+            return None
+        [injection] = _injected(b.messages)
+        return [
+            ChatMessageUser(content=m.text) if m.id == injection.id else m
+            for m in b.messages
+        ]
+
+    ran = await _run(
+        [
+            member(
+                _await_batch(_react(script, tools=[swarm_tools()]), ready, sent),
+                name="receiver",
+            ),
+            member(_send_batch(ready, sent, ["peer data"]), name="sender"),
+        ],
+        _starting({"receiver": [("test", rewrite)]}),
+        channels=[messages(inject=True)],
+    )
+    [first] = _injected(script.inputs[0])
+    assert not _injected(script.inputs[1])
+    [transformed] = [m for m in script.inputs[1] if m.text == first.text]
+    assert transformed.id != first.id and not transformed.metadata
+    [read] = _reads(ran)
+    delivery = read.data["delivery"]
+    assert isinstance(delivery, dict) and delivery["message_id"] == first.id
 
 
 @pytest.mark.anyio
@@ -633,7 +1044,7 @@ async def test_inject_arrival_during_compaction_reaches_recovery_input(
             ),
         ],
         _starting({}),
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert not _injected(script.inputs[0])
     assert len(script.summarized) == 1 and not _injected(script.summarized[0])
@@ -677,7 +1088,7 @@ async def test_inject_interrupt_recovery_follows_repaired_tool_and_operator_redi
             member(_send_batch(ready, sent, ["peer during interrupt"]), name="sender"),
         ],
         controller,
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert not _injected(script.inputs[0])
     [injected] = _injected(script.inputs[1])
@@ -689,6 +1100,64 @@ async def test_inject_interrupt_recovery_follows_repaired_tool_and_operator_redi
     assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
     delivery = read.data["delivery"]
     assert isinstance(delivery, dict) and delivery["message_id"] == injected.id
+    assert _statuses(ran)["receiver"] == "submitted"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("submit", [True, False])
+async def test_interrupt_during_preceding_source_recovers_before_own_tools_wire(
+    submit: bool,
+) -> None:
+    entered, sent = anyio.Event(), anyio.Event()
+    blocked: list[AgentChannel] = []
+    boundaries: list[tuple[int, bool]] = []
+
+    class Delayed(ToolSource):
+        def __init__(self) -> None:
+            self.resolutions = 0
+
+        async def tools(self) -> list[Tool]:
+            self.resolutions += 1
+            if self.resolutions == 1:
+                blocked.append(current_agent_channel())
+                entered.set()
+                await anyio.sleep_forever()
+            return []
+
+    source = Delayed()
+    script = _Recording([_submit() if submit else output("done")])
+
+    async def hold(b: Boundary) -> None:
+        context = current_member.get()
+        assert context is not None
+        boundaries.append((b.index, context.tools_wired))
+
+    async def controller(control: SwarmControl) -> StopReason:
+        control.member("receiver").on_boundary(hold, origin="test")
+        control.start("receiver")
+        await entered.wait()
+        control.start("sender")
+        await sent.wait()
+        blocked[0]._interrupt(Cancel())
+        blocked[0]._post(UserMessage(message=ChatMessageUser(content="redirect")))
+        return await _drain(control)
+
+    ran = await _run(
+        [
+            member(
+                _react(script, tools=[source, swarm_tools()], submit=submit),
+                name="receiver",
+            ),
+            member(_send_batch(entered, sent, ["recovery data"]), name="sender"),
+        ],
+        controller,
+        channels=[messages(inject=True)],
+    )
+    assert boundaries == [(0, False), (1, False)]
+    assert source.resolutions >= 2 and script.started == 1
+    [message] = _injected(script.inputs[0])
+    assert "recovery data" in message.text and script.inputs[0][-2].text == "redirect"
+    assert len(_reads(ran)) == 1 and _metrics(ran).tools_unwired == []
     assert _statuses(ran)["receiver"] == "submitted"
 
 
@@ -724,7 +1193,7 @@ async def test_inject_on_persistent_wake_keeps_news_and_quiet_record_rules() -> 
             member(_send_batch(ready, sent, ["loud"]), name="loud"),
         ],
         controller,
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert news == [MemberNews("receiver", "messages", "m-2", "loud")]
     assert not _injected(script.inputs[0])
@@ -740,7 +1209,7 @@ async def test_inject_maximum_envelopes_and_utf8_payloads_share_the_manual_budge
 ):
     names = [c * 48 for c in "abcdefghijklmnop"]
     sender, receiver = names[:2]
-    channel = messages(inject=[receiver], max_bytes=8_000, max_unread=3, rate=None)
+    channel = messages(inject=True, max_bytes=8_000, max_unread=3, rate=None)
     async with messages_run(names, channel) as (r, transcript):
         # Exercise the maximum ID length as well as roster and payload size.
         r.bus._ids["messages"] = 99_999_999_999_990
@@ -838,7 +1307,7 @@ async def test_inject_does_not_release_initial_operator_wait_and_precedes_later_
             member(_send_batch(ready, sent, ["peer content"]), name="sender"),
         ],
         _starting({}),
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert [m.text for m in seen[0]] == ["initial operator input"]
     assert len(seen[1]) == 3 and seen[1][-1].text == "later operator input"
@@ -883,7 +1352,7 @@ async def test_inject_follows_wait_result_without_preamble(count: int) -> None:
             ),
         ],
         controller,
-        channels=[messages(inject=["receiver"], max_bytes=100)],
+        channels=[messages(inject=True, max_bytes=100)],
     )
     assert not _injected(script.inputs[0])
     [message] = _injected(script.inputs[1])
@@ -970,7 +1439,7 @@ async def test_inject_delivers_to_deepagent_while_its_background_child_runs() ->
             member(_send_batch(ready, sent, ["for the parent"]), name="sender"),
         ],
         _starting({}),
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert len(parent_inputs) == 3
     assert not _injected(parent_inputs[0])
@@ -992,15 +1461,8 @@ def _read_through_bridge(sent: anyio.Event, results: list[str]) -> Agent:
 
 
 @pytest.mark.anyio
-async def test_inject_disabled_arms_and_unselected_bridged_members_keep_manual_delivery() -> (
-    None
-):
-    for channel, enabled in (
-        (messages(), False),
-        (messages(inject=False), False),
-        (messages(inject=[]), False),
-        (messages(inject=["receiver"]), True),
-    ):
+async def test_inject_disabled_arms_keep_native_and_bridge_manual_delivery() -> None:
+    for channel in (messages(), messages(inject=False)):
         ready, sent = anyio.Event(), anyio.Event()
         script = _Recording([_call("read_messages"), _submit()])
         bridge_results: list[str] = []
@@ -1020,16 +1482,13 @@ async def test_inject_disabled_arms_and_unselected_bridged_members_keep_manual_d
             _starting({}),
             channels=[channel],
         )
-        assert len(_injected(script.inputs[0])) == int(enabled)
+        assert not _injected(script.inputs[0])
         [native_read] = _reads(ran)
         [bridge_read] = _reads(ran, "bridge")
-        assert native_read.data["via"] == ("inject" if enabled else "tool")
+        assert native_read.data["via"] == "tool"
         assert bridge_read.data["via"] == "bridge" and "hello" in bridge_results[0]
         metrics = {m.name: m.comm["messages"] for m in _metrics(ran).members}
-        assert (metrics["receiver"].reads, metrics["receiver"].injections) == (
-            int(not enabled),
-            int(enabled),
-        )
+        assert (metrics["receiver"].reads, metrics["receiver"].injections) == (1, 0)
         assert metrics["bridge"].reads == 1 and metrics["bridge"].injections == 0
         assert metrics["sender"].records == 1 and metrics["sender"].record_bytes == 5
 
@@ -1064,7 +1523,7 @@ async def _cancellation_case(committed: bool) -> None:
             member(_send_batch(ready, sent, ["peer message"]), name="sender"),
         ],
         controller,
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
         budget=Budget(grace=0),
     )
     assert len(_reads(ran)) == int(committed)
@@ -1075,6 +1534,124 @@ async def _cancellation_case(committed: bool) -> None:
 async def test_inject_cancellation_before_and_after_commitment() -> None:
     for committed in (True, False):
         await _cancellation_case(committed)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_external_cancellation_respects_commitment(committed: bool) -> None:
+    ready, sent, cancel = anyio.Event(), anyio.Event(), anyio.Event()
+    script = _Recording([_submit()])
+
+    class BlockedSource(ToolSource):
+        async def tools(self) -> list[Tool]:
+            cancel.set()
+            await anyio.sleep_forever()
+            return []
+
+    async def callback(b: Boundary) -> None:
+        ready.set()
+        await sent.wait()
+        if not committed:
+            cancel.set()
+            await anyio.sleep_forever()
+
+    target = _swarm(
+        [
+            member(
+                _react(script, tools=[BlockedSource(), swarm_tools()]),
+                name="receiver",
+            ),
+            member(_send_batch(ready, sent, ["peer data"]), name="sender"),
+        ],
+        _starting({"receiver": [("test", callback)]}),
+        channels=[messages(inject=True)],
+    )
+
+    @agent
+    def cancel_swarm() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with anyio.create_task_group() as tg:
+
+                async def cancel_when_ready() -> None:
+                    await cancel.wait()
+                    tg.cancel_scope.cancel()
+
+                tg.start_soon(cancel_when_ready)
+                await target(state)
+            return state
+
+        return execute
+
+    ran = _Ran(await _eval(cancel_swarm()))
+    assert ran.sample.error is None and not script.inputs
+    assert len(_reads(ran)) == int(committed)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ending", ["self-stop", "error", "time", "share", "cap"])
+async def test_genuine_ending_before_wiring_keeps_committed_read(ending: str) -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+
+    @agent
+    def receiving_loop() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_channel() as channel:
+                await channel.before_turn(state.messages, state)
+                [message] = _injected(state.messages)
+                assert "pending peer data" in message.text
+                if ending == "self-stop":
+                    raise LimitExceededError("custom", value=1, limit=1, message="done")
+                if ending == "error":
+                    raise ValueError("after commitment")
+                if ending == "time":
+                    await anyio.sleep_forever()
+                else:
+                    return await generator(scripted_model(), calls=None)(state)
+            return state
+
+        return execute
+
+    budget = (
+        Budget(tokens=2 * TOKENS_PER_CALL, split="equal")
+        if ending == "share"
+        else Budget(tokens=TOKENS_PER_CALL)
+        if ending == "cap"
+        else Budget()
+    )
+    ran = _Ran(
+        await _eval(
+            _swarm(
+                [
+                    member(
+                        _await_batch(receiving_loop(), ready, sent),
+                        name="receiver",
+                        limits=[time_limit(1)] if ending == "time" else [],
+                    ),
+                    member(
+                        _send_batch(ready, sent, ["pending peer data"]), name="sender"
+                    ),
+                ],
+                _starting({}),
+                channels=[messages(inject=True)],
+                budget=budget,
+            )
+        )
+    )
+    expected = {
+        "self-stop": "member_limit:custom",
+        "error": "errored",
+        "time": "member_limit:time",
+        "share": "share",
+        "cap": "swarm_cap",
+    }
+    assert _statuses(ran)["receiver"] == expected[ending]
+    if ending == "error":
+        assert ran.sample.error is not None
+        assert "after commitment" in ran.sample.error.message
+    else:
+        assert ran.sample.error is None
+    [read] = _reads(ran)
+    assert read.record_ids == ["m-1"] and read.data["via"] == "inject"
 
 
 @agent
@@ -1109,7 +1686,7 @@ async def test_inject_nested_swarms_keep_their_own_inboxes() -> None:
                 name="inner-sender",
             ),
         ],
-        channels=[messages(inject=["inner-receiver"])],
+        channels=[messages(inject=True)],
         controller=leaderless(stop="end"),
     )
     ran = await _run(
@@ -1128,7 +1705,7 @@ async def test_inject_nested_swarms_keep_their_own_inboxes() -> None:
             ),
         ],
         _starting({}),
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     [inner_message] = _injected(inner.inputs[0])
     [outer_message] = _injected(outer.inputs[0])
@@ -1184,7 +1761,7 @@ async def test_inject_message_limit_preserves_commitment(
             member(_send_batch(ready, sent, ["peer message"]), name="sender"),
         ],
         controller,
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     assert _statuses(ran)["receiver"] == "member_limit:message"
     if post_operator:
@@ -1228,7 +1805,7 @@ async def test_inject_read_links_critical_path_to_the_senders_work_at_commit() -
             member(worked_sender(), name="sender"),
         ],
         controller,
-        channels=[messages(inject=["receiver"])],
+        channels=[messages(inject=True)],
     )
     [read] = _reads(ran)
     assert read.data["depends_on"] == ["m-1"]

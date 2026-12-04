@@ -412,7 +412,7 @@ class SwarmBus:
         # watch; None when no loop of the member has bound swarm_tools(), since it then
         # cannot read the channels
         context = self._contexts[name]
-        if context.loop is None:
+        if not context.tools_wired:
             return None
         return WaitSpec(
             id=f"idle-{name}", member=name, loop=context.loop_span, own=True, path=None
@@ -448,7 +448,7 @@ class SwarmBus:
         # conversations calls
         # with injection the turn gate binds the reader instead of swarm_tools(),
         # and before the gate binds every caller is nested
-        loop = context.turn_loop if context.inject else context.loop
+        loop = context.loop
         if loop is not None:
             return (
                 current_agent_channel() is not loop

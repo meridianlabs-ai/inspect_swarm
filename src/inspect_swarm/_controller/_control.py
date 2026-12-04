@@ -608,7 +608,7 @@ class SwarmRun:
         budget: Budget,
         shares: Mapping[str, Sequence[Limit]] | None = None,
         channels: Sequence["Channel"] = (),
-        injecting: frozenset[str] = frozenset(),
+        inject: bool = False,
         chain: Sequence[FinalName | FinalMode] = ("first",),
         result: ResultSpec | None = None,
         isolation: IsolationSetup | None = None,
@@ -627,7 +627,7 @@ class SwarmRun:
                 name,
                 self._shares.get(name, ()),
                 identities.get(name),
-                inject=name in injecting,
+                inject=inject,
             )
             for record, name in records
         ]
@@ -1160,10 +1160,7 @@ class SwarmRun:
                         for m in self._members
                     ],
                     [m.gates for m in self._members],
-                    [
-                        MemberWiring(tools=m.context.loop is not None)
-                        for m in self._members
-                    ],
+                    [MemberWiring(tools=m.context.tools_wired) for m in self._members],
                     list(self.bus.states),
                     self.bus.waits.max_wait is not None,
                     wall_clock,

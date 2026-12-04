@@ -334,16 +334,17 @@ class MemberContext:
     span_id: str | None = None
     # the agent channel of the member's own loop, bound by swarm_tools() where it is
     # first resolved, and whether ACP was bound to that channel then
-    # with injection, only the loop identified by the turn gate may bind these
+    # with injection, the turn gate binds these fields before tool resolution
     loop: AgentChannel | None = None
     acp_bound: bool | None = None
     # the agent span of that loop, recorded at the same binding: the loop whose views
     # clear a persistent member's news while it is idle
-    # with injection, the gate first records the span before tool resolution
     loop_span: str | None = None
+    # recording the reader at the gate does not mean its tools have resolved
+    tools_wired: bool = False
     # the agent channel of the loop the turn gate holds: the first loop to reach the
     # gate in the member's own task, which can differ from `loop`
-    # with injection, this also identifies the reader before `loop` binds
+    # with injection, this is also `loop`
     turn_loop: AgentChannel | None = None
     # whether the member's boundary callbacks are running, for the bus's all-waiting
     # check and the background owner
