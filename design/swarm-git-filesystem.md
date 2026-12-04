@@ -108,7 +108,7 @@ def git_filesystem(
     ...
 ```
 
-- **`path`**: an absolute, normalised directory in the sample's default sandbox. Its content seeds the repository when the swarm starts (an absent directory seeds an empty one), and the repository's final tree is written back to it when the swarm ends.
+- **`path`**: a normalised directory in the sample's default sandbox; a relative one resolves against the sandbox's working directory, as Inspect's own sandbox calls resolve it, so task setup (a sample's `files`) and a scorer's `sandbox()` calls find it by the same path. In the `local` sandbox, whose working directory is a per-sample temporary directory and whose absolute paths are the host's, shared by every sample, `path` must be relative. Its content seeds the repository when the swarm starts (an absent directory seeds an empty one), and the repository's final tree is written back to it when the swarm ends.
 - **`describe`**: what members are told ([What members are told](#what-members-are-told)).
 - **`exclude`**: patterns in `.gitignore` syntax for files that are not synced, applied with the `.gitignore` files in the tree, which are honoured as git honours them.
 - **`max_file_size`**: files larger than this are not synced; each sync's evidence lists the ones it skipped.
@@ -119,14 +119,13 @@ The arguments are plain values, so two arms that differ in any argument are dist
 
 What `git_filesystem()` and `swarm()` refuse at construction, with `ValueError` naming the argument:
 
-- a `path` that is relative or not normalised;
-- in a shared sandbox, a `path` that is, contains or lies inside the checkouts' tree (`/scratch` without isolation, the homes' tree under it) or a `rw` share;
+- a `path` that is not normalised;
 - the channel beside the `filesystem` channel, since both describe members' working files;
 - the channel beside an `artifact_result()` with a verifier, since the verifier would check `path` during the run, which holds the team's tree only at the end ([Not this design](#not-this-design));
 - a bridged member ([Members the channel refuses](#members-the-channel-refuses));
 - a member that chooses its own name, since its checkout's path would show the name the swarm gave it, and a member named `.` or `..`, whose checkout would not be a directory of its own.
 
-What the swarm refuses when it starts, with `RuntimeError` naming the sandbox or path: no `git` on the host, or one older than 2.43, the first whose `merge-tree` takes `-X` (decision: Ransom, 2026-12-04); no `git` in the sample's default sandbox or in a sandbox a member uses; a `path` that exists and is not a directory; a seed whose bundle is larger than the sandbox's file-read limit; and, under users isolation, a `path` members could redirect or write ([The end of the swarm](#the-end-of-the-swarm)).
+What the swarm refuses when it starts, with `RuntimeError` naming the sandbox or path: no `git` on the host, or one older than 2.43, the first whose `merge-tree` takes `-X` (decision: Ransom, 2026-12-04); no `git` in the sample's default sandbox or in a sandbox a member uses; an absolute `path` in the `local` sandbox; in a shared sandbox, a resolved `path` that is, contains or lies inside the checkouts' tree (`/scratch` without isolation, the homes' tree under it) or a `rw` share; a `path` that exists and is not a directory; a seed whose bundle is larger than the sandbox's file-read limit; and, under users isolation, a `path` members could redirect or write ([The end of the swarm](#the-end-of-the-swarm)).
 
 ### The repository and the checkouts
 
@@ -134,7 +133,7 @@ The repository, the *hub*, is a bare git repository in a temporary directory of 
 
 Each member has a checkout in the sandbox it works in, and beside it, outside the checkout, a git directory the sync commands use. The checkout holds plain files, with no `.git`. The host records, for each member, its *base*: the hub commit whose tree the checkout holds apart from the member's own changes since. The git directory is a cache the harness rebuilds from the hub and that record whenever it is missing or unusable.
 
-**What is synced.** The hub tracks files, symbolic links and the executable bit, as git does. It does not track empty directories, ownership, other permission bits or timestamps. A snapshot collects the checkout's files itself, pruning every `.git` directory or file at any depth, and drops what `exclude`, the tree's `.gitignore` files and `max_file_size` leave out. So a repository a member creates or clones inside its checkout is shared like any other directory, its files synced and its `.git` never: the member's local history stays private (decision: Ransom, 2026-12-04). `.git` cannot be carried: git refuses to check out a `.git` path, a file-by-file merge would corrupt a repository, and its hooks would run one member's code as another. A `.git` already at a checkout's path is left as it is. Private content (a nested `.git`, ignored or oversized files) is otherwise left alone, except where an incoming shared path needs its place: then the shared path wins and the private content is deleted, and the sync's evidence lists what was deleted (decision: Ransom, 2026-12-04).
+**What is synced.** The hub tracks files, symbolic links and the executable bit, as git does. It does not track empty directories, ownership, other permission bits or timestamps. A snapshot collects the checkout's files itself, pruning every `.git` directory or file at any depth, and skips what `exclude`, the tree's `.gitignore` files and `max_file_size` leave out, and any path a checkout could not hold. Only a file that is gone is a deletion: a path the member's base tracks that is still present but now skipped (grown past the size cap, newly ignored) keeps its shared entry, as git keeps an ignored tracked file, and the sync's evidence lists it as skipped. It stays in the member's checkout as private content. So a repository a member creates or clones inside its checkout is shared like any other directory, its files synced and its `.git` never: the member's local history stays private (decision: Ransom, 2026-12-04). `.git` cannot be carried: git refuses to check out a `.git` path, a file-by-file merge would corrupt a repository, and its hooks would run one member's code as another. A `.git` already at a checkout's path is left as it is. Private content (a nested `.git`, ignored or oversized files) is otherwise left alone, except where an incoming shared path needs its place: then the shared path wins and the private content is deleted, and the sync's evidence lists what was deleted (decision: Ransom, 2026-12-04).
 
 **Seeding.** When the swarm runs, before the controller starts and after users isolation's setup, the swarm snapshots `path` in the sample's default sandbox by the same rule as the hub's first commit. As with isolation's setup, the swarm's time cap is derived after seeding, so seeding is not counted against it.
 
@@ -160,7 +159,7 @@ So a member's own loop never generates with peer changes older than its last bou
 - **Accepted pushes are atomic and durable.** The hub's head moves only to a commit whose tree passed the hub's checks ([Integrating a push](#integrating-a-push)); a push that fails or is cancelled before acceptance leaves the hub unchanged. Once accepted, the member's base becomes the commit holding its snapshot, so the change survives a failed or cancelled update and no later sync pushes it again; the evidence records the push's and the update's outcomes separately.
 - **Every update brings the checkout to the head.** An update overwrites every path that differs between the member's base and the hub's head, and the head becomes the base, so a member always starts a turn with its peers' latest changes (decision: Ransom, 2026-12-04).
 - **Writes during a sync.** Every write made before a push's snapshot is pushed. A write the member's background work makes during the sync itself, from the snapshot to the update's write of the same file, to a file the update changes, can be lost: it is overwritten or, when a process holds the file open, goes to the file the update replaced. A write during the sync to a file the update does not change is pushed at the next sync (decision: Ransom, 2026-12-04).
-- **A member never generates on a half-updated checkout.** An update is a forced checkout of one target, so running it again brings the checkout to the same tree. One that fails (a command error, a timeout) is retried at once, a small fixed number of times, before the member's next model call; if it still cannot finish, the sync fails as a member error and the member ends `errored`, which ends the sample, as any member error does. This holds for the `start`, `boundary`, `release` and `tool` syncs. An update cancelled because the member is ending is not retried; the `end` sync then pushes nothing, since its snapshot would mix the member's work with the harness's partial writes, and the record says the hub's final tree may be incomplete ([Failures](#failures)).
+- **A member never generates without its peers' latest changes.** A sync either finishes, its push accepted (or nothing to push) and its update complete, or the member does not reach another model call. Both steps are idempotent: a push snapshots the same tree on the same recorded base, and an update is a forced checkout of one target. A step that fails (a command error, a timeout, a refused tree, a transfer over the sandbox's limits) is retried at once, a small fixed number of times; if it still cannot finish, the sync fails as a member error and the member ends `errored`, which ends the sample, as any member error does. A failed push runs no update, so the member's unpublished work is never overwritten. This holds for the `start`, `boundary`, `release` and `tool` syncs. An update cancelled because the member is ending is not retried; the `end` sync then pushes nothing, since its snapshot would mix the member's work with the harness's partial writes, and the record says the hub's final tree may be incomplete ([Failures](#failures)).
 - **Files arrive byte for byte.** No attribute, filter or line-ending conversion changes a file between one checkout and another: the harness's configuration overrides whatever `.gitattributes` files the tree holds.
 - **Members' identities.** Every git command in a checkout or its git directory runs as the member's user under users isolation (the sandbox's default user otherwise).
 - **No sync runs member-controlled code.** Git reads only the harness's configuration: none from the system, the member's home, the tree or the member's git directory, so no hook, helper (`core.fsmonitor`, a filter, a credential or merge driver) or alias a member planted runs. Each sync command runs git against a git directory it creates for itself with the harness's configuration, using the member's cached objects only as data. So the `end` sync, which runs after reaping, starts no member process, and reaping's result stays the member's last.
@@ -189,7 +188,7 @@ The channel's paragraph in each member's preamble names the member's checkout. T
 
 Neither mentions the shared repository's history, and the checkout has no `.git` to look at.
 
-**`sync_files`** takes no arguments. It runs a `tool` sync and returns one line of counts (files sent and received, from which members, changes replaced either way), never paths or content.
+**`sync_files`** takes no arguments. It runs a `tool` sync and returns one line of counts (files sent and received, from which members, changes replaced either way), never paths or content; a sync it cannot finish ends the member, as at a boundary.
 
 ### Background work
 
@@ -204,7 +203,7 @@ The mechanism is the same everywhere: bundles move between the host and each san
 - **Shared sandbox.** Each checkout is `/scratch/<member>/work`. Members are the default user, so a member can still write into a peer's checkout: the channel keeps members apart by convention, as the `filesystem` channel does.
 - **Users isolation.** Each checkout is `<home>/work`, with its git directory in the home, created and synced as the member, so with `peers="none"` only the member (and root) can change it. `path` is written only by the harness, as root ([The end of the swarm](#the-end-of-the-swarm)).
 - **A sandbox per member.** Each checkout is `path` in the member's own sandbox, so a member works where the image put the task's files, and separate sandboxes' checkouts share a path without sharing storage. Seeding reads `path` in the sample's default sandbox, which may be a member's own; the final write lands there too, replacing that member's ended checkout with the merged tree. Sharing needs no volume.
-- **`local`.** Works without isolation, with checkouts on the host, which the non-Docker tests use.
+- **`local`.** Works without isolation, with `path` and the checkouts relative, under the sandbox's per-sample directory, so concurrent samples never share them; the non-Docker tests use it.
 
 ### Members the channel refuses
 
@@ -223,10 +222,9 @@ Once every member has ended and its `end` sync has run, and before the final ste
 
 ### Failures
 
-- **A push that fails** (a command error, a timeout, a refused tree) is recorded with its error, leaves the checkout untouched and does not end the member; the sync runs no update, and the next sync retries, rebuilding the member's git directory from the hub when it is missing or unusable. A member is never told of a failed automatic push; `sync_files` returns it as a tool error.
-- **An update that fails** after its retries ends the member `errored` (above).
-- **A file that cannot be synced** (over `max_file_size`) is skipped and listed; it stays in the member's checkout.
-- **A transfer over the sandbox's limits** fails that sync, and every later one while the change remains; the evidence says so.
+- **A push or an update that fails** after its retries ends the member `errored` (above), with an error naming the step and its cause; each attempt is recorded. A retry rebuilds the member's git directory from the hub first when it is missing or unusable.
+- **A file that cannot be synced** (over `max_file_size`, or a name a checkout could not hold) is skipped and listed; it stays in the member's checkout, and the shared version, if any, is unchanged.
+- **A transfer over the sandbox's limits** (a push or an update larger than a file read allows) cannot succeed on retry, so it ends the member at once; the docs name the limit, which only many large files changed in one sync reach.
 - **The record.** `SwarmResultRecord.fs_incomplete` is `True` when the hub's final tree may lack a member's changes: a member's `end` sync failed, timed out or was cancelled before the hub accepted its push, or pushed nothing after an unfinished update, or the final write failed. It is `None` without the channel. `SwarmMetrics.fs_complete` is the matching harness-validity check.
 
 ### Evidence
@@ -245,7 +243,7 @@ Once every member has ended and its `end` sync has run, and before the final ste
 
 Paths are JSON strings in event data, never rendered as Markdown. The user docs own the field list.
 
-The metrics add per member `syncs`, `sync_failures`, `files_pushed`, `replaced` (paths where its push won over a peer's) and `overwritten` (its own changes a later push replaced), each defaulting to 0 so earlier metrics load.
+The metrics add per member `syncs`, `sync_retries` (failed attempts a retry recovered), `files_pushed`, `replaced` (paths where its push won over a peer's) and `overwritten` (its own changes a later push replaced), each defaulting to 0 so earlier metrics load.
 
 ### How this meets the attribution need
 
