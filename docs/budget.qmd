@@ -44,7 +44,7 @@ A split needs a cost or token cap, so with no explicit cap use `split="pool"`.
 
 ## Cost data
 
-A cost cap needs cost data for every member's model, and so does a sample cost limit under `derive=False`. The swarm checks this when it starts and raises an error naming the models that have none. Configure prices with `set_model_cost()` or `--model-cost-config`.
+A cost cap needs cost data for every member's model, and so does a sample cost limit under `derive=False`. The swarm checks this when it starts and raises an error naming the models that have none. A model a member picks while it runs, such as a subagent's, cannot be checked at the start. While any cost limit applies, Inspect refuses a call to a model with no cost data with `UnmeteredCallError`. Unless the member catches it, the error ends the sample. Configure prices with `set_model_cost()` or `--model-cost-config`.
 
 ## Splits
 

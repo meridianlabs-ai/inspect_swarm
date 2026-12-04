@@ -1668,6 +1668,55 @@ def test_without_derived_caps_a_call_completing_after_a_stop_is_charged_to_the_s
     assert ledger.calls == Calls(calls=1)
 
 
+@agent
+def _nested(inner: Agent) -> Agent:
+    # a member that runs a swarm of its own
+    async def execute(state: AgentState) -> AgentState:
+        await run(inner, "inner task")
+        return state
+
+    return execute
+
+
+@pytest.mark.parametrize(
+    "inner_derive", [True, False], ids=["inner-derive", "inner-no"]
+)
+@pytest.mark.parametrize(
+    "outer_derive", [True, False], ids=["outer-derive", "outer-no"]
+)
+def test_a_call_in_a_nested_swarm_reaching_the_sample_limit_ends_the_sample(
+    tmp_path: Path, outer_derive: bool, inner_derive: bool
+) -> None:
+    # a $2 call inside a nested swarm, under the outer member's $1 cost limit and a
+    # $1.50 sample cost limit: whichever swarm owns the nodes it reaches, the sample's
+    # limit ends the sample, and each reached cap still stops its own swarm
+    gc.collect()
+    model = scripted_model(cost=2.0)
+    inner = swarm(generator(model), channels=[], budget=Budget(derive=inner_derive))
+    outer = swarm(
+        member(_nested(inner), name="outer", limits=[cost_limit(1.0)]),
+        channels=[],
+        budget=Budget(derive=outer_derive),
+    )
+    sample = _eval_then_mark(tmp_path, outer, model, cost_limit=1.5)
+    ledgers = [
+        SwarmLedger.model_validate(e.data)
+        for e in sample.events
+        if isinstance(e, SwarmEvent) and e.kind == "ledger"
+    ]
+    assert sample.limit is not None and sample.limit.type == "cost"
+    assert "budget_test:after_swarm" not in sample.store
+    limit_events = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert [e.type for e in limit_events] == ["cost"]
+    # the inner swarm ends first; a swarm with derived caps reached its $1.425 cap
+    assert [
+        (ledger.stop_reason, [m.status for m in ledger.members]) for ledger in ledgers
+    ] == [
+        ("swarm_cap" if inner_derive else "all_done", ["errored"]),
+        ("swarm_cap" if outer_derive else "all_done", ["errored"]),
+    ]
+
+
 def test_an_explicit_cap_without_derived_caps_stops_the_swarm(
     tmp_path: Path,
 ) -> None:
