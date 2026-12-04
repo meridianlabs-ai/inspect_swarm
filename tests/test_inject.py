@@ -1,7 +1,7 @@
 import time
 from collections.abc import Sequence
 from contextlib import aclosing
-from typing import Literal
+from typing import Literal, cast
 
 import anyio
 import pytest
@@ -16,6 +16,7 @@ from inspect_ai.agent import (
     run,
 )
 from inspect_ai.agent._channel import agent_channel, current_agent_channel
+from inspect_ai.agent._channel.gate import after_answer
 from inspect_ai.agent._channel.items import Cancel, UserMessage
 from inspect_ai.event import CommunicationEvent, ModelEvent, ToolEvent
 from inspect_ai.log import resolve_sample_attachments
@@ -83,6 +84,7 @@ from .swarm_runtime import (
 from .test_binding import _WriteState, binding_test_loop
 from .test_budget import _retrying_model
 from .test_messages import run as messages_run
+from .test_operator import _act, _group
 from .test_turn_seam import (
     _call,
     _changes,
@@ -433,7 +435,9 @@ def _injected(input: Sequence[ChatMessage]) -> list[ChatMessageUser]:
     return [
         m
         for m in input
-        if isinstance(m, ChatMessageUser) and "inspect_swarm" in (m.metadata or {})
+        if isinstance(m, ChatMessageUser)
+        and isinstance(metadata := (m.metadata or {}).get("inspect_swarm"), dict)
+        and cast(dict[str, object], metadata).get("type") == "inject"
     ]
 
 
@@ -664,6 +668,47 @@ async def test_same_channel_child_gate_does_not_inject_into_its_conversation() -
 
 
 @pytest.mark.anyio
+async def test_same_channel_child_answer_does_not_publish_for_parent() -> None:
+    child_answers: list[bool] = []
+
+    @agent
+    def child() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            channel = current_agent_channel()
+            context = current_member.get()
+            assert context is not None and context.loop is channel
+            assert context.tools_wired and context.loop_span != current_agent_span_id()
+            state.output = output("child answer")
+            child_answers.append(await after_answer(channel, state))
+            return state
+
+        return execute
+
+    class StartChild(ToolSource):
+        async def tools(self) -> list[Tool]:
+            if not child_answers:
+                await run(child(), "child task")
+            return []
+
+    root = _react(
+        _Recording([_submit("parent answer")]), tools=[swarm_tools(), StartChild()]
+    )
+    ran = _Ran(
+        await _eval(
+            swarm(
+                member(root, name="root", persistent=True),
+                controller=leaderless(stop="end"),
+                channels=messages(inject=True),
+            )
+        )
+    )
+    assert ran.sample.error is None
+    assert child_answers == [False]
+    assert len(ran.record.members[0].answer_times) == 1
+    assert "parent answer" in ran.sample.output.completion
+
+
+@pytest.mark.anyio
 async def test_enabled_channel_delivers_to_every_counted_factory_member() -> None:
     ready, sent = anyio.Event(), anyio.Event()
     held: set[str] = set()
@@ -764,6 +809,7 @@ async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -
         )
         == 1
     )
+    batch_ids: list[str] = []
     for event, message in zip(reads[::2], (first, later), strict=True):
         assert CommunicationEvent.model_validate_json(event.model_dump_json()) == event
         assert event.data["tool_span_id"] is None and not event.nested
@@ -773,13 +819,17 @@ async def test_inject_first_boundary_backlog_and_manual_read_share_one_inbox() -
         delivery = event.data["delivery"]
         assert isinstance(delivery, dict)
         assert delivery["message_id"] == message.id
+        batch_id = delivery["id"]
+        assert isinstance(batch_id, str)
+        batch_ids.append(batch_id)
         assert message.metadata["inspect_swarm"] == {
             "version": 1,
             "type": "inject",
             "id": delivery["id"],
             "records": event.record_ids,
         }
-    assert reads[0].data["delivery"] != reads[2].data["delivery"]
+    first_id, later_id = batch_ids
+    assert first_id != later_id
     inputs = [e.input for e in ran.events if isinstance(e, ModelEvent)]
     assert any(first.id in [m.id for m in _injected(i)] for i in inputs)
     metrics = next(
@@ -1382,7 +1432,6 @@ async def test_inject_maximum_envelopes_and_utf8_payloads_share_the_manual_budge
         assert payloads[1] in first.text
         assert len(first.text.encode("utf-8")) <= r.state.budget
         assert len(manual.encode("utf-8")) <= r.state.budget
-        # The recipient may reply to the injected id, but not the remaining duplicate.
         await r.send(receiver, sender, "after reading", reply_to="m-99999999999993")
         with pytest.raises(ToolError, match="duplicate"):
             await r.send(sender, receiver, payloads[2])
@@ -1421,9 +1470,10 @@ def _operator_turns(
                 state.messages.extend(await channel.before_turn(state.messages, state))
             await swarm_tools().tools()
             seen.append(list(state.messages))
-            channel._post(
-                UserMessage(message=ChatMessageUser(content="later operator input"))
-            )
+            handle = (await _group()).agents["receiver"]
+            assert _act(
+                handle.message, "later operator input", interrupt=False, dry_run=False
+            ).changed
             state.messages.extend(await channel.before_turn(state.messages, state))
             seen.append(list(state.messages))
         return state
@@ -1447,7 +1497,10 @@ async def test_inject_does_not_release_initial_operator_wait_and_precedes_later_
     )
     assert [m.text for m in seen[0]] == ["initial operator input"]
     assert len(seen[1]) == 3 and seen[1][-1].text == "later operator input"
-    assert seen[1][1] == _injected(seen[1])[0]
+    metadata = (seen[1][-1].metadata or {})["inspect_swarm"]
+    assert isinstance(metadata, dict) and metadata["type"] == "operator"
+    [injected] = _injected(seen[1])
+    assert seen[1][1] == injected
     assert len(_reads(ran)) == 1
 
 
