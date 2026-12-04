@@ -98,7 +98,7 @@ An empty message is refused. Once the swarm begins to stop, sends are refused an
 
 ## The record of messages
 
-The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`, each in the span of the tool call that made it, or in the receiving loop's agent span for an injection. Its `kind` is one of:
+The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`. `span_id` is the tool call's span, or the active span at the turn boundary for an injection; `loop_span_id` identifies the acting agent loop. Its `kind` is one of:
 
 - `sent`: a send that reached the swarm, with its addresses, recipients, text and `reply_to` in `send.record`, why it was refused in `send.rejected` if it was, and `wake` in `data["record"]`. An inbox that is full, or a duplicate, is refused by the control `admit`.
 - `delivered`: a message delivered, with its recipients and commit sequence number in `delivery`.

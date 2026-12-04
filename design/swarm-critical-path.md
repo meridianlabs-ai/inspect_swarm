@@ -86,7 +86,7 @@ An edge from the reader's own member adds nothing, since its chain already passe
 
 ### The evidence the metric reads
 
-Each is a `CommunicationEvent` with source `inspect_swarm`, written in the tool span of the call that acted (or the receiving loop's agent span for an injection), with `agent`, the acting member, and `loop_span_id`, the acting loop's agent span ([swarm-event-types.md](swarm-event-types.md#how-inspect_swarm-writes-them)):
+Each is a `CommunicationEvent` with source `inspect_swarm`, written in the tool span of the call that acted (or the active span at the turn boundary for an injection, with `data.tool_span_id` null), with `agent`, the acting member, and `loop_span_id`, the acting loop's agent span ([swarm-event-types.md](swarm-event-types.md#how-inspect_swarm-writes-them)):
 
 | Kind | Written | What the metric reads |
 |---|---|---|
