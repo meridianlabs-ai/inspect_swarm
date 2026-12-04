@@ -417,8 +417,6 @@ class MemberRun:
         name: str,
         share: Sequence[Limit],
         identity: MemberIdentity | None = None,
-        *,
-        inject: bool = False,
     ) -> None:
         self.record = record
         self.name = name
@@ -463,7 +461,6 @@ class MemberRun:
         self.context = MemberContext(
             name,
             bridged=is_bridged(cast(Agent, agent), record.bridged),
-            inject=inject,
         )
         self.lever, self.nodes = member_nodes(record, name, share)
         self.gate = MemberGate(
@@ -622,15 +619,11 @@ class SwarmRun:
         self._isolation = isolation
         identities = {} if isolation is None else isolation.identities
         self._members = [
-            MemberRun(
-                record,
-                name,
-                self._shares.get(name, ()),
-                identities.get(name),
-                inject=inject,
-            )
+            MemberRun(record, name, self._shares.get(name, ()), identities.get(name))
             for record, name in records
         ]
+        for m in self._members:
+            m.context.inject = inject
         # the channel states open here, before any member starts
         self.bus = SwarmBus(
             self._members,

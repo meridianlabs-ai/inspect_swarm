@@ -439,14 +439,12 @@ class SwarmBus:
 
     def nested(self, context: MemberContext) -> bool:
         # whether the caller runs in a loop other than the member's own, such as a
-        # subagent's. The own loop is the one swarm_tools() bound, by its channel and
-        # its agent span: run() gives a nested agent a span of its own, and an agent
-        # that opens no channel, as a custom one may not, keeps its parent's. Until a
-        # loop binds, the own loop is the one in the member's agent span. A bridged
-        # member binds no loop, so its CLI is one loop, its own, whichever of its
-        # conversations calls
-        # with injection the turn gate binds the reader instead of swarm_tools(),
-        # and before the gate binds every caller is nested
+        # subagent's. The own loop is the one swarm_tools() (or the injection gate)
+        # bound, by its channel and its agent span: run() gives a nested agent a span
+        # of its own, and an agent that opens no channel, as a custom one may not,
+        # keeps its parent's. Until a loop binds, without injection the own loop is
+        # the one in the member's agent span. A bridged member binds no loop, so its
+        # CLI is one loop, its own, whichever of its conversations calls
         if context.loop is not None:
             return (
                 current_agent_channel() is not context.loop
