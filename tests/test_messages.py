@@ -140,8 +140,11 @@ def _rejected(transcript: Transcript) -> list[str | None]:
 
 
 @pytest.mark.anyio
-async def test_a_message_is_read_once_fenced_with_its_bound_sender() -> None:
-    async with run() as (r, transcript):
+@pytest.mark.parametrize("inject", [False, True])
+async def test_a_message_is_read_once_fenced_with_its_bound_sender(
+    inject: bool,
+) -> None:
+    async with run(channel=messages(rate=None, inject=inject)) as (r, transcript):
         assert await r.send("w-1", "w-2", "hello") == "Sent m-1 to w-2."
         assert await r.send("w-3", ["w-2", "w-1"], "hi") == "Sent m-2 to w-2, w-1."
         # the sender's own unread messages end its result
@@ -334,15 +337,24 @@ async def test_every_message_fits_in_one_read_within_the_budget(roster: str) -> 
 
 
 @pytest.mark.anyio
-async def test_a_read_that_does_not_fit_says_how_many_remain() -> None:
-    async with run(channel=messages(rate=None, max_bytes=100)) as (r, _):
+@pytest.mark.parametrize("inject", [False, True])
+async def test_a_read_that_does_not_fit_says_how_many_remain(inject: bool) -> None:
+    async with run(channel=messages(rate=None, max_bytes=100, inject=inject)) as (r, _):
         for n in range(3):
             await r.send("w-1", "w-2", f"{n}" * 100)
         first = await r.read("w-2")
-        assert first.startswith("1 message.\n\n")
-        assert first.endswith("\n2 more unread messages; call read_messages() again.")
+        assert first == (
+            "1 message.\n\n"
+            f'<peer_message id="m-1" from="w-1" to="w-2">\n{"0" * 100}\n</peer_message>\n'
+            "2 more unread messages; call read_messages() again."
+        )
         assert await r.send("w-2", "w-1", "x") == (
             "Sent m-4 to w-1.\nYou have 2 unread messages."
+        )
+        assert await r.read("w-2") == (
+            "1 message.\n\n"
+            f'<peer_message id="m-2" from="w-1" to="w-2">\n{"1" * 100}\n</peer_message>\n'
+            "1 more unread message; call read_messages() again."
         )
 
 

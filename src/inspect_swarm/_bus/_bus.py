@@ -383,7 +383,7 @@ class SwarmBus:
     def inject_messages(self, member: str, conversation: list[ChatMessage]) -> None:
         state = self._states["messages"]
         assert isinstance(state, MessagesState)
-        state.inject(member, conversation)
+        state.read(member, conversation=conversation)
 
     def depends(
         self, channel: str, loop: str | None, depends_on: Sequence[str]

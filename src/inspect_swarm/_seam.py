@@ -365,13 +365,14 @@ class MemberGate:
             # a second top-level loop, which the seam does not hold
             if self._callbacks:
                 self.withdraw(LOOP_ENDED)
-            if self._callbacks:
-                raise RuntimeError(
-                    f"Member {self.name!r} started a second agent loop after its first one ended. A member with boundary callbacks may run only one agent loop."
+            if self._callbacks or self.context.inject:
+                feature = (
+                    "boundary callbacks"
+                    if self._callbacks
+                    else "automatic message injection"
                 )
-            if self.context.inject:
                 raise RuntimeError(
-                    f"Member {self.name!r} started a second agent loop after its first one ended. A member with automatic message injection may run only one agent loop."
+                    f"Member {self.name!r} started a second agent loop after its first one ended. A member with {feature} may run only one agent loop."
                 )
             # None for a loop that does not pass its state, so that an earlier loop's
             # state is not kept for this one's output
@@ -392,11 +393,9 @@ class MemberGate:
             self._end_if_requested()
             if bound:
                 if self.context.inject:
-                    from ._bus._tools import acp_bound
+                    from ._bus._tools import bind_loop
 
-                    self.context.loop = channel
-                    self.context.loop_span = current_agent_span_id()
-                    self.context.acp_bound = acp_bound(channel)
+                    bind_loop(self.context, channel)
                 self.loop_bound(channel, state is not None)
             if self._callbacks and state is None:
                 self.withdraw(NO_STATE)

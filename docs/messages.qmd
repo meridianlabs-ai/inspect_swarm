@@ -42,7 +42,7 @@ solver = swarm(
 
 At each eligible turn boundary the swarm appends at most one bounded batch of whole unread messages, oldest first, as a user message. Injection follows tool results, wake and successful boundary callbacks, before the ordinary operator queue drains (after tool repair and operator redirect on interrupt recovery). Records are marked read on successful append, not model exposure; later failure, cancellation or retry does not requeue them. Records that arrive after selection or do not fit remain unread for later boundaries or `read_messages`. The insertion remains in the conversation subject to ordinary compaction and edits.
 
-Injection does not interrupt tools, create turns or release the initial operator wait; an idle member receives messages only on resuming under the existing wake rules, and an ending member may leave unread records. The read budget accounts for both manual and injection formats. The explanation and fences label peer text as information, not operator instructions; they are not a security boundary, and models may weight user messages differently from tool results.
+Injection does not interrupt tools, create turns or release the initial operator wait; an idle member receives messages only on resuming under the existing wake rules, and an ending member may leave unread records. The read budget accounts for both manual and injection formats. The explanation and fences distinguish peer text from operator instructions; they are not a security boundary, and models may weight user messages differently from tool results.
 
 ## The tools
 

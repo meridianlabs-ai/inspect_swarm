@@ -4,6 +4,7 @@ from inspect_ai.log._samples import sample_active
 from inspect_ai.tool import Tool, ToolSource
 from inspect_ai.util._span import current_agent_span_id
 
+from .._budget import MemberContext
 from ._bus import SwarmBus, current_bus
 
 
@@ -29,9 +30,7 @@ class _SwarmTools(ToolSource):
                 context.tools_wired = True
             return tools
         if context.loop is None:
-            context.loop = loop
-            context.loop_span = current_agent_span_id()
-            context.acp_bound = acp_bound(loop)
+            bind_loop(context, loop)
             context.tools_wired = True
         return loop_tools(bus, context.loop is loop)
 
@@ -65,10 +64,12 @@ def swarm_tools() -> ToolSource:
     return _SwarmTools()
 
 
-def acp_bound(loop: AgentChannel) -> bool:
+def bind_loop(context: MemberContext, loop: AgentChannel) -> None:
+    context.loop = loop
+    context.loop_span = current_agent_span_id()
     # whether the sample's ACP session drives this loop, so that an operator's
     # messages in the log can be attributed to the member
     active = sample_active()
     transport = active.acp_transport if active is not None else None
     ref = transport.ref if transport is not None else None
-    return ref is not None and ref._channel is loop  # pyright: ignore[reportPrivateUsage]
+    context.acp_bound = ref is not None and ref._channel is loop  # pyright: ignore[reportPrivateUsage]
