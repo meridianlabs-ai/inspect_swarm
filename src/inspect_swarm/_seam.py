@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 import anyio
+import anyio.lowlevel
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.working import known_work
 from inspect_ai.agent import AgentChannel, AgentState
@@ -18,6 +19,7 @@ from inspect_ai.model import (
     ModelOutput,
 )
 from inspect_ai.util import suspend_working_limit
+from inspect_ai.util._span import current_agent_span_id
 from pydantic import JsonValue
 
 from ._budget import Lever, MemberContext, SwarmTimeNode
@@ -208,12 +210,18 @@ class MemberGate:
     def turn_closed(self) -> bool:
         return self._turn_closed
 
-    # Whether callbacks were registered, or the member is persistent, but the member's
-    # own loop never reached the gate, so they never ran.
+    # Whether callbacks were registered, or the member is persistent or uses injection,
+    # but the member's own loop never reached the gate.
     def unsupervised(self) -> bool:
-        return (self.registered or self.persistent) and not self.reached
+        return (
+            self.registered or self.persistent or self.context.inject
+        ) and not self.reached
 
     def unsupervised_error(self) -> RuntimeError:
+        if self.context.inject:
+            return RuntimeError(
+                f"Member {self.name!r} has automatic message injection, but it never reached a turn boundary of an agent loop."
+            )
         if self.persistent and not self.registered:
             return RuntimeError(
                 f"Member {self.name!r} is persistent, but it never reached a turn boundary of an agent loop, so it could not be held after an answer."
@@ -300,6 +308,10 @@ class MemberGate:
             or anyio.get_current_task().id != self.task
             or channel is not self.context.turn_loop
             or self._turn_closed
+            or (
+                self.context.inject
+                and current_agent_span_id() != self.context.loop_span
+            )
         ):
             # a nested loop's answer returns to its caller
             return False
@@ -314,6 +326,7 @@ class MemberGate:
             # the loop returns from the exit it was at, and the member ends
             # `unsubmitted`
             return False
+        self.check_injection_wiring()
         self.record_answer(state.output)
         self.answered = True
         return True
@@ -352,14 +365,21 @@ class MemberGate:
             # a second top-level loop, which the seam does not hold
             if self._callbacks:
                 self.withdraw(LOOP_ENDED)
-            if self._callbacks:
+            if self._callbacks or self.context.inject:
+                feature = (
+                    "boundary callbacks"
+                    if self._callbacks
+                    else "automatic message injection"
+                )
                 raise RuntimeError(
-                    f"Member {self.name!r} started a second agent loop after its first one ended. A member with boundary callbacks may run only one agent loop."
+                    f"Member {self.name!r} started a second agent loop after its first one ended. A member with {feature} may run only one agent loop."
                 )
             # None for a loop that does not pass its state, so that an earlier loop's
             # state is not kept for this one's output
             self.state = state
             self._end_if_requested()
+            return False
+        elif self.context.inject and current_agent_span_id() != self.context.loop_span:
             return False
         self.state = state
         self.reached = True
@@ -367,24 +387,48 @@ class MemberGate:
         self._index += 1
         if self.answered:
             # the boundary after an answer, where the member is held idle
-            return await self._idle(index, messages, state)
-        self._check_reader()
-        self._end_if_requested()
-        if bound:
-            self.loop_bound(channel, state is not None)
-        if self._callbacks and state is None:
-            self.withdraw(NO_STATE)
-        if self._callbacks and self.context.background_running:
-            self.withdraw(STARTS_BACKGROUND)
-        if not self._callbacks:
-            return False
-        if state is None:
-            raise RuntimeError(
-                f"Member {self.name!r} has boundary callbacks, but its agent loop does not pass its state to before_turn(), so a callback could not be given its output."
-            )
-        if self.context.background_running:
-            raise RuntimeError(f"Member {self.name!r} {_BACKGROUND_RUNNING}.")
-        return await self._hold(index, messages, state)
+            rewritten = await self._idle(index, messages, state)
+        else:
+            self._check_reader()
+            self._end_if_requested()
+            if bound:
+                if self.context.inject:
+                    from ._bus._tools import bind_loop
+
+                    bind_loop(self.context, channel)
+                self.loop_bound(channel, state is not None)
+            if self._callbacks and state is None:
+                self.withdraw(NO_STATE)
+            if self._callbacks and self.context.background_running:
+                self.withdraw(STARTS_BACKGROUND)
+            rewritten = False
+            if self._callbacks:
+                if state is None:
+                    raise RuntimeError(
+                        f"Member {self.name!r} has boundary callbacks, but its agent loop does not pass its state to before_turn(), so a callback could not be given its output."
+                    )
+                if self.context.background_running:
+                    raise RuntimeError(f"Member {self.name!r} {_BACKGROUND_RUNNING}.")
+                rewritten = await self._hold(index, messages, state)
+        if self.context.inject:
+            self._end_if_requested()
+            # the deadline may have elapsed before its timer task ran
+            for node in self.time_nodes:
+                if node.overdue():
+                    await node.expire()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if not isinstance(messages, list):
+                raise TypeError(
+                    f"Member {self.name!r} has automatic message injection, but its agent loop did not pass its own message list to before_turn()."
+                )
+            # peer input must not release the initial operator wait
+            if any(isinstance(message, ChatMessageUser) for message in messages):
+                from ._bus._bus import current_bus
+
+                bus = current_bus.get()
+                assert bus is not None
+                bus.inject_messages(self.name, messages)
+        return rewritten
 
     # A persistent member's board must be read by the loop the gate holds, when the
     # swarm has a channel that gives news: no other loop lives across its activations.
@@ -405,6 +449,12 @@ class MemberGate:
         error = self._reader_error()
         if error is not None:
             raise error
+
+    def check_injection_wiring(self) -> None:
+        if self.context.inject and not self.context.tools_wired:
+            raise RuntimeError(
+                f"Member {self.name!r} has automatic message injection and must use swarm_tools() in its own loop."
+            )
 
     # The boundary after a persistent member's answer: the admission (the stop and end
     # checks, background work, the reader rule, then the time limit in the hold), each

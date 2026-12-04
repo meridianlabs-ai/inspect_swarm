@@ -261,7 +261,8 @@ class ScoreRecord:
 # A communication evidence event (a `CommunicationEvent` written by `_evidence.py`):
 # its kind, the acting member and the channel; for `sent` and `delivered`, the record's id; for
 # `sent`, the control that rejected the record, if one did, and otherwise its payload's
-# UTF-8 bytes; for `read`, whether it showed a listing.
+# UTF-8 bytes; for `read`, whether it showed a listing or an injection, and the
+# latter's rendered UTF-8 bytes.
 @dataclass(frozen=True)
 class CommRecord:
     kind: str
@@ -271,6 +272,8 @@ class CommRecord:
     rejected: str | None
     payload_bytes: int
     listing: bool
+    injected: bool
+    injected_bytes: int
 
 
 # A wait's evidence event (a `CommunicationEvent` of kind `waited`): the waiting member, what ended the
@@ -401,6 +404,8 @@ def _comm_record(event: CommunicationEvent) -> CommRecord:
         rejected=rejected,
         payload_bytes=payload_bytes,
         listing=event.data.get("listing") is True,
+        injected=event.data.get("via") == "inject",
+        injected_bytes=cast(int, event.data.get("injected_bytes", 0)),
     )
 
 

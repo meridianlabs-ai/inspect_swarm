@@ -746,6 +746,8 @@ def _returned(gate: MemberGate, state: AgentState, stopped: bool) -> str:
     if gate.end_origin is not None:
         # an end requested before the agent returned wins over its output
         return "stopped"
+    if gate.reached:
+        gate.check_injection_wiring()
     if gate.persistent:
         # every answer was held where the loop gave it, so a loop that returns has
         # stopped without one: a cut-off, or an output that was not an answer

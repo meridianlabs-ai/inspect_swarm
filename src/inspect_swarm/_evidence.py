@@ -237,12 +237,19 @@ def comm_read(
     depends_on: list[str],
     listing: bool,
     files: list[JsonValue] | None = None,
+    *,
+    injection: dict[str, JsonValue] | None = None,
+    injected_bytes: int = 0,
 ) -> None:
     # a loop's tool was shown peer content, from the channel's state, never from the
     # content: `records` are the records the result concerns, `depends_on` those whose
     # content or news it showed that no earlier result of the loop had, and the shared
     # memory's `files` the versions it showed
+    # for injection, the records are those inserted into the conversation
     shown: dict[str, JsonValue] = {} if files is None else {"files": files}
+    if injection is not None:
+        shown.update(delivery=injection, injected_bytes=injected_bytes)
+        tool_span_id = None
     _comm(
         "read",
         agent=member,
@@ -257,7 +264,7 @@ def comm_read(
             "depends_on": list(depends_on),
             **shown,
             "listing": listing,
-            "via": current_via.get(),
+            "via": "inject" if injection is not None else current_via.get(),
         },
     )
 

@@ -605,6 +605,7 @@ class SwarmRun:
         budget: Budget,
         shares: Mapping[str, Sequence[Limit]] | None = None,
         channels: Sequence["Channel"] = (),
+        inject: bool = False,
         chain: Sequence[FinalName | FinalMode] = ("first",),
         result: ResultSpec | None = None,
         isolation: IsolationSetup | None = None,
@@ -621,6 +622,8 @@ class SwarmRun:
             MemberRun(record, name, self._shares.get(name, ()), identities.get(name))
             for record, name in records
         ]
+        for m in self._members:
+            m.context.inject = inject
         # the channel states open here, before any member starts
         self.bus = SwarmBus(
             self._members,
@@ -1150,10 +1153,7 @@ class SwarmRun:
                         for m in self._members
                     ],
                     [m.gates for m in self._members],
-                    [
-                        MemberWiring(tools=m.context.loop is not None)
-                        for m in self._members
-                    ],
+                    [MemberWiring(tools=m.context.tools_wired) for m in self._members],
                     list(self.bus.states),
                     self.bus.waits.max_wait is not None,
                     wall_clock,

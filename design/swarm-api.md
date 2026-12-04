@@ -577,7 +577,7 @@ The rule a task author follows is the one `eval_set()`'s error message gives: di
 | Scoring | `reporter` mode, reserved | valid only on controllers with a reporter; `coordinator(lead=...)` defaults to it |
 | Scoring | `baseline(member, result)` | after M2, `swarm(members=member, controller=leaderless(final="first"), channels=[], result=result)`, where `member` is a built agent or a `Member` record, as `members=` takes |
 | Communication | `channels=["filesystem", messages(...)]` | the same call; `messages` is a `@swarm_channel` factory, `"messages"` resolves to it |
-| Communication | after M2, `member(remind=)` and `member(inject=)`, depending on [swarm-communication.md open question 2](swarm-communication.md#open-questions) | `member()` fields |
+| Communication | after M2, `member(remind=)` (proposed) | `member()` field |
 | Communication | `swarm(policy=)` | Not in M2, where sentinel is the only monitor. If the bus hook is later a setting rather than the sentinel adapter, `swarm(policy=)` is the setting of the observer's interception point; a callable, so it is logged by name and varied across arms through a task argument or a registered swarm builder ([Task identity](#task-identity-what-makes-two-arms-distinct)) |
 | Communication | the `Channel` protocol | M2's operations on `Channel`, with per-sample state on a per-run `ChannelState` |
 | Communication | `swarm_tools()`, `swarm_bridged_tools()` | member-side helpers, not `swarm()` arguments; a member using them is a registered member builder, which builds them per member and which the log can name |

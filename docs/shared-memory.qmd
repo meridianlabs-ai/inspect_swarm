@@ -85,7 +85,7 @@ Two commands need no view:
 
 ## Hearing about changes
 
-The swarm adds no messages to a member's conversation. A member learns what other agents changed only through its tools:
+The shared memory channel adds no messages to a member's conversation. A member learns what other agents changed on its board only through its tools:
 
 - The status line at the end of every `shared_memory` result. With the [messages](messages.qmd) channel, a result in the member's own loop then ends with its count of unread messages.
 - `shared_memory(command="changes")`, which returns the board's status line, naming every changed file, to check for changes without viewing anything.
