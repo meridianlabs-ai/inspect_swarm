@@ -255,6 +255,31 @@ async def test_inject_requires_the_gate_even_for_member_produced_endings(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("refusal", [False, True])
+async def test_inject_pre_call_failure_keeps_original_error(refusal: bool) -> None:
+    @agent(name="injection_test_pre_call_factory")
+    def factory() -> Agent:
+        if refusal:
+            return generator(scripted_model(), calls=0)
+        raise ValueError("factory failed")
+
+    ran = _Ran(
+        await _eval(
+            swarm(
+                member(factory, name="a", persistent=refusal),
+                channels=messages(inject=True),
+            )
+        )
+    )
+    assert ran.sample.error is not None
+    assert "never reached a turn boundary" not in ran.sample.error.traceback
+    assert (
+        "is persistent" if refusal else "factory failed"
+    ) in ran.sample.error.message
+    assert _statuses(ran) == {"a": "errored"}
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "ending",
     ["submitted", "unsubmitted", "persistent", "reply-persistent", "child-persistent"],
