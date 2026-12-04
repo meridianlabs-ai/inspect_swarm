@@ -81,6 +81,7 @@ from .swarm_runtime import (
     scripted_model,
 )
 from .test_binding import _WriteState, binding_test_loop
+from .test_budget import _retrying_model
 from .test_messages import run as messages_run
 from .test_turn_seam import (
     _call,
@@ -614,6 +615,55 @@ async def test_inject_captured_read_cannot_consume_before_recipient_gate() -> No
 
 
 @pytest.mark.anyio
+async def test_same_channel_child_gate_does_not_inject_into_its_conversation() -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    child_inputs: list[list[ChatMessage]] = []
+    own_inputs: list[list[ChatMessage]] = []
+
+    @agent(name="injection_test_same_channel_child")
+    def child() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            context = current_member.get()
+            channel = current_agent_channel()
+            assert context is not None and context.loop is channel
+            assert context.loop_span != current_agent_span_id()
+            await channel.before_turn(state.messages, state)
+            child_inputs.append(list(state.messages))
+            return state
+
+        return execute
+
+    @agent(name="injection_test_same_channel_receiver")
+    def receiving_loop() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_channel() as channel:
+                await channel.before_turn(state.messages, state)
+                await swarm_tools().tools()
+                ready.set()
+                await sent.wait()
+                await run(child(), "nested input")
+                await channel.before_turn(state.messages, state)
+                own_inputs.append(list(state.messages))
+            return state
+
+        return execute
+
+    ran = await _run(
+        [
+            member(receiving_loop(), name="receiver"),
+            member(_send_batch(ready, sent, ["for root"]), name="sender"),
+        ],
+        _starting({}),
+        channels=[messages(inject=True)],
+    )
+    assert not _injected(child_inputs[0])
+    [message] = _injected(own_inputs[0])
+    assert "for root" in message.text
+    [read] = _reads(ran)
+    assert read.agent_span_id == read.loop_span_id and not read.nested
+
+
+@pytest.mark.anyio
 async def test_enabled_channel_delivers_to_every_counted_factory_member() -> None:
     ready, sent = anyio.Event(), anyio.Event()
     held: set[str] = set()
@@ -1005,6 +1055,58 @@ async def test_inject_is_retained_for_compaction_without_another_read() -> None:
     [message] = _injected(script.inputs[0])
     assert any(message.id == m.id for messages_ in script.summarized for m in messages_)
     assert len(_reads(ran)) == 1
+
+
+@pytest.mark.anyio
+async def test_provider_retry_does_not_create_another_delivery_boundary() -> None:
+    ready, sent = anyio.Event(), anyio.Event()
+    retry_ready, retry_sent = anyio.Event(), anyio.Event()
+
+    class RetryingScript(_Recording):
+        async def __call__(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            if not self.inputs:
+                self.inputs.append(list(input))
+                retry_ready.set()
+                await retry_sent.wait()
+                raise RuntimeError("transport timeout")
+            return await super().__call__(input, tools, tool_choice, config)
+
+    script = RetryingScript([_call("list_members"), _submit()])
+    ran = await _run(
+        [
+            member(
+                _await_batch(
+                    react(
+                        model=_retrying_model(script, cost=0.0), tools=[swarm_tools()]
+                    ),
+                    ready,
+                    sent,
+                ),
+                name="receiver",
+            ),
+            member(_send_batch(ready, sent, ["first"]), name="first"),
+            member(
+                _send_batch(retry_ready, retry_sent, ["during retry"]),
+                name="second",
+            ),
+        ],
+        _starting({}),
+        channels=[messages(inject=True)],
+    )
+    assert len(script.inputs) == 3
+    [first] = _injected(script.inputs[0])
+    [retry] = _injected(script.inputs[1])
+    assert first.id == retry.id
+    prior, later = _injected(script.inputs[2])
+    assert prior.id == first.id and later.id != first.id
+    assert "during retry" in later.text
+    assert [r.record_ids for r in _reads(ran)] == [["m-1"], ["m-2"]]
 
 
 @pytest.mark.anyio
