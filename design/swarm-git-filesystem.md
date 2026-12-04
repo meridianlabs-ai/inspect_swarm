@@ -130,7 +130,7 @@ What the swarm refuses when it starts, with `RuntimeError` naming the sandbox or
 
 ### The repository and the checkouts
 
-The repository, the *hub*, is a bare git repository in a temporary directory of the swarm's host process, one per swarm run, owned by the harness and removed when the run ends, after its history is saved ([The end of the swarm](#the-end-of-the-swarm)). Its configuration, attributes and hooks are the harness's; members never reach it. Changes reach it and leave it as bundles that sandbox commands produce and apply.
+The repository, the *hub*, is a bare git repository in a temporary directory of the swarm's host process, one per swarm run, owned by the harness and removed when the run ends, after its history is saved ([The end of the swarm](#the-end-of-the-swarm)). Its configuration, attributes and hooks are the harness's; members reach it only through syncs, in every sandboxed topology. The `local` sandbox is the exception: its commands run on the host as the user that owns the hub ([Sandbox topologies](#sandbox-topologies)). Changes reach it and leave it as bundles that sandbox commands produce and apply.
 
 Each member has a checkout in the sandbox it works in, and beside it, outside the checkout, a git directory the sync commands use. The checkout holds plain files, with no `.git`. The host records, for each member, its *base*: the hub commit whose tree the checkout holds apart from the member's own changes since. The git directory is a cache the harness rebuilds from the hub and that record whenever it is missing or unusable.
 
@@ -206,7 +206,7 @@ The mechanism is the same everywhere: bundles move between the host and each san
 - **Shared sandbox.** Each checkout is `/scratch/<member>/work`. Members are the default user, so a member can still write into a peer's checkout: the channel keeps members apart by convention, as the `filesystem` channel does.
 - **Users isolation.** Each checkout is `<home>/work`, the member's working directory in place of its home, with its git directory in the home, created and synced as the member, so with `peers="none"` only the member (and root) can change it. `path` is written only by the harness, as root ([The end of the swarm](#the-end-of-the-swarm)).
 - **A sandbox per member.** Each checkout is `path` in the member's own sandbox, so a member works where the image put the task's files, and separate sandboxes' checkouts share a path without sharing storage. Seeding reads `path` in the sample's default sandbox, which may be a member's own; the final write lands there too, replacing that member's ended checkout with the merged tree. Sharing needs no volume.
-- **`local`.** Works without isolation, with `path` and the checkouts relative, under the sandbox's per-sample directory, so concurrent samples never share them; the non-Docker tests use it.
+- **`local`.** Works without isolation, with `path` and the checkouts relative, under the sandbox's per-sample directory, so concurrent samples never share them; the non-Docker tests use it. Members' commands run on the host as the user that owns the hub, so a member can write the hub directly, bypassing its checks and forging authorship in its history and the saved bundle. `local` runs therefore need trusted members; attribution there is as good as the members' good behaviour.
 
 ### Members the channel refuses
 
@@ -294,7 +294,7 @@ The metrics add per member `syncs`, `sync_retries` (failed attempts a retry reco
 - **The saved bundle** holds only hub commits, whose trees passed the hub's checks, and no hooks or configuration; checking one out is as safe as checking out the members' files.
 - **Evidence.** Paths are recorded as JSON strings, and no content; `sync_files` returns counts and member names, never paths or content, so a peer's file names reach a model only by reading the checkout.
 
-**What it does not guarantee.** In a shared sandbox without isolation a member can write into a peer's checkout, and that change is attributed to the checkout's owner. A file a peer will run (a test, a build script) runs in the peer's identity once synced, as with any shared tree ([swarm-sandbox-isolation.md, Security](swarm-sandbox-isolation.md#security)).
+**What it does not guarantee.** In the `local` sandbox the hub, its checks and its history are within members' reach, so none of the guarantees above hold against a member that reaches past its checkout. In a shared sandbox without isolation a member can write into a peer's checkout, and that change is attributed to the checkout's owner. A file a peer will run (a test, a build script) runs in the peer's identity once synced, as with any shared tree ([swarm-sandbox-isolation.md, Security](swarm-sandbox-isolation.md#security)).
 
 ## Test environment
 
