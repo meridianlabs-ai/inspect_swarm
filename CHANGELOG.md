@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.5](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.4...0.4.5) (2026-12-04)
+
+
+### Features
+
+* automatic message injection ([#250](https://github.com/meridianlabs-ai/inspect_swarm/issues/250)) ([2982e2e](https://github.com/meridianlabs-ai/inspect_swarm/commit/2982e2e47b54a31100824a30a8a1d779dfad9979))
+
 ## [0.4.4](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.3...0.4.4) (2026-12-01)
 
 
