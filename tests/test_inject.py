@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import Sequence
 from contextlib import aclosing
@@ -898,6 +899,58 @@ async def test_inject_selects_after_successful_callbacks_only(outcome: str) -> N
         assert _statuses(ran)["receiver"] == (
             "errored" if outcome == "error" else "stopped"
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize("swallowed", [False, True])
+async def test_inject_pending_native_cancellation_does_not_consume(
+    swallowed: bool,
+) -> None:
+    # asyncio's own Task.cancel() of the member's task, which no AnyIO scope knows of:
+    # requested after the callback's last await, or delivered and caught there without
+    # uncancel()
+    ready, sent = anyio.Event(), anyio.Event()
+    script = _Recording([_submit()])
+    buses: list[SwarmBus] = []
+
+    async def callback(b: Boundary) -> None:
+        bus = current_bus.get()
+        assert bus is not None
+        buses.append(bus)
+        ready.set()
+        await sent.wait()
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        if swallowed:
+            try:
+                await anyio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+            assert task.cancelling() > 0
+        return None
+
+    ran = _Ran(
+        await _eval(
+            _swarm(
+                [
+                    member(_react(script, tools=[swarm_tools()]), name="receiver"),
+                    member(_send_batch(ready, sent, ["pending record"]), name="sender"),
+                ],
+                _starting({"receiver": [("test", callback)]}),
+                channels=[messages(inject=True)],
+            )
+        )
+    )
+    assert ran.sample.error is None
+    assert _statuses(ran)["receiver"] == "cancelled"
+    assert not script.inputs and not _reads(ran)
+    assert buses[0].unread("receiver", "messages") == 1
+    assert (
+        next(m.comm["messages"] for m in _metrics(ran).members if m.name == "receiver")
+        == CommMetrics()
+    )
 
 
 @pytest.mark.anyio
