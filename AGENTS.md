@@ -33,6 +33,7 @@
 - Body lines starting with `<type>:` are parsed as extra changelog entries—don't begin description lines with a conventional-commit prefix unless that's intended
 - Never edit `CHANGELOG.md`, version numbers, or `.release-please-manifest.json`—Release Please owns them
 - Install `inspect-ai` from PyPI only: no git or path source in `pyproject.toml`. A change that needs an unreleased inspect_ai waits for its release, then raises the `inspect-ai>=` floor
+- **Tests run.** Before opening any PR, run the tests that cover your change, including any opt-in suites (slow, API-key, Docker) that cover it. The PR description must state that you ran them, name them, and give their results. A PR without that statement is not ready for review.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines
 
 ## Python
