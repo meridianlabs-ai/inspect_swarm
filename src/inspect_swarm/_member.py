@@ -57,9 +57,9 @@ from pydantic import (
 
 from ._background import MemberBackground, self_stop
 from ._budget import (
-    CostPair,
     Lever,
     MemberContext,
+    SwarmCostNode,
     SwarmMessageNode,
     SwarmNode,
     SwarmTimeNode,
@@ -408,7 +408,7 @@ def _member_sandboxes(
         sandbox_environments_context_var.reset(environments_token)
 
 
-# The member's lever and the nodes its wrapper enters: the lever's pair, its share of
+# The member's lever and the nodes its wrapper enters: the lever's nodes, its share of
 # the swarm's caps, then its own limits re-created from their values, fresh for each
 # run (limits are single-use).
 def member_nodes(
@@ -422,7 +422,7 @@ def member_nodes(
                 SwarmTokenNode(limit.limit, limit.type, owner=name, role="limit")
             )
         elif isinstance(limit, _CostLimit):
-            nodes.extend(CostPair(limit.limit, owner=name, role="limit").nodes)
+            nodes.append(SwarmCostNode(limit.limit, owner=name, role="limit"))
         elif isinstance(limit, _TurnLimit):
             nodes.append(SwarmTurnNode(limit.limit, owner=name))
         elif isinstance(limit, _MessageLimit):
