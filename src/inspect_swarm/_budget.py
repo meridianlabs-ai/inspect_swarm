@@ -22,6 +22,7 @@ from inspect_ai.util._limit import (
     _TimeLimit,  # pyright: ignore[reportPrivateUsage]
     _TokenLimit,  # pyright: ignore[reportPrivateUsage]
     _TurnLimit,  # pyright: ignore[reportPrivateUsage]
+    cost_limit_tree,
     token_limit_fields,
     token_limit_tree,
 )
@@ -443,6 +444,9 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         self.owner = owner
         self.role = role
         self.unpriced_calls = 0
+        # a lever's stop gate for calls made while cost metering is suspended, when
+        # Inspect skips the cost tree and its gate there
+        self.reason: str | None = None
 
     @property
     def model_usage(self) -> ModelUsage:
@@ -454,8 +458,11 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
             self.unpriced_calls += 1
 
     def _check_self(self, raise_for_equal: bool = False) -> None:
-        limit = self.limit
         total = self._metering.value(self._usage)
+        if self.reason is not None and cost_limit_tree.is_suspended():
+            self.exceeded("custom", "token", total, total, "", self.reason)
+            return
+        limit = self.limit
         if limit is not None and (
             total > limit or (raise_for_equal and total == limit)
         ):
@@ -522,9 +529,11 @@ class Lever(MeterNodes):
         return self.cost_node.reason
 
     def close(self, reason: str) -> None:
-        # closes the stop gate on the cost-tree node; the first reason stays
+        # closes the stop gate on both nodes, so a call is refused whichever tree is
+        # suspended; the first reason stays
         if self.cost_node.reason is None:
             self.cost_node.reason = reason
+            self.token_node.reason = reason
 
     def stop_error(self, reason: str) -> LimitExceededError:
         # closes the lever and returns the error its next check would raise, for the

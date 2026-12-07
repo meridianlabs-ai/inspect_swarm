@@ -4,7 +4,7 @@ import logging
 import math
 import weakref
 from collections.abc import Callable, Generator, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +75,7 @@ from inspect_ai.util._limit import (
     record_model_cost,
     record_model_usage,
     record_turn,
+    suspend_cost_limit,
     suspend_token_limit,
 )
 from pydantic import ValidationError
@@ -672,7 +673,6 @@ def _shares(
     result: list[tuple[float | None, int | None]] = []
     for nodes in shares.values():
         cost = [n.limit for n in nodes if isinstance(n, SwarmCostNode)]
-        # a cost pair's token-tree node has no token limit
         tokens = [n.limit for n in nodes if isinstance(n, SwarmTokenNode) and n.limit]
         result.append((cost[0] if cost else None, tokens[0] if tokens else None))
     return result
@@ -768,10 +768,14 @@ def _single(node: Callable[[], Limit]) -> Callable[[], tuple[list[Limit], Limit]
     return build
 
 
-def _closed_lever() -> tuple[list[Limit], Limit]:
-    lever = Lever(owner="a")
-    lever.close("verified answer")
-    return lever.nodes, lever.cost_node
+def _closed_lever(tree: str) -> Callable[[], tuple[list[Limit], Limit]]:
+    # `tree`: the tree whose node is expected to refuse the call
+    def build() -> tuple[list[Limit], Limit]:
+        lever = Lever(owner="a")
+        lever.close("verified answer")
+        return lever.nodes, lever.cost_node if tree == "cost" else lever.token_node
+
+    return build
 
 
 def _record_and_check(tokens: int, cost: float | None = None) -> Callable[[], None]:
@@ -795,8 +799,10 @@ def _pre_dispatch() -> None:
     check_limits(raise_for_equal=True)
 
 
-def _suspended_pre_dispatch() -> None:
-    with suspend_token_limit():
+def _suspended_pre_dispatch(
+    suspend: Callable[[], AbstractContextManager[None]],
+) -> None:
+    with suspend():
         check_limits(raise_for_equal=True)
 
 
@@ -865,7 +871,7 @@ NODE_CASES = [
     ),
     _NodeCase(
         "closed lever",
-        _closed_lever,
+        _closed_lever("cost"),
         _pre_dispatch,
         "custom",
         "Stopped by the swarm: verified answer",
@@ -873,8 +879,16 @@ NODE_CASES = [
     ),
     _NodeCase(
         "closed lever while token metering is suspended",
-        _closed_lever,
-        _suspended_pre_dispatch,
+        _closed_lever("cost"),
+        lambda: _suspended_pre_dispatch(suspend_token_limit),
+        "custom",
+        "Stopped by the swarm: verified answer",
+        False,
+    ),
+    _NodeCase(
+        "closed lever while cost metering is suspended",
+        _closed_lever("token"),
+        lambda: _suspended_pre_dispatch(suspend_cost_limit),
         "custom",
         "Stopped by the swarm: verified answer",
         False,
@@ -955,6 +969,9 @@ async def test_meters_count_each_call_once() -> None:
             # suspended from token metering only: counted by the cost tree
             with suspend_token_limit():
                 await priced.generate("x")
+            # suspended from cost metering only: its cost is counted by no node
+            with suspend_cost_limit():
+                await priced.generate("x")
             # Inspect refuses an unpriced model under a cost node with a limit
             with pytest.raises(UnmeteredCallError):
                 await unpriced.generate("x")
@@ -963,7 +980,7 @@ async def test_meters_count_each_call_once() -> None:
         assert node.suspended_cost == pytest.approx(10.0)
     for nodes in (meter, lever):
         assert nodes.token_node.unpriced_calls == 1
-        assert nodes.token_node.model_usage.total_tokens == 2 * TOKENS_PER_CALL
+        assert nodes.token_node.model_usage.total_tokens == 3 * TOKENS_PER_CALL
 
 
 @agent(name="inspect_swe/claude_code")
@@ -1156,12 +1173,15 @@ def _router_model(outputs: Sequence[ModelOutput]) -> Model:
 
 @agent
 def _approving(
-    model: Model, approver: Model | None = None, approvals: int = 1
+    model: Model,
+    approver: Model | None = None,
+    approvals: int = 1,
+    suspend: Callable[[], AbstractContextManager[None]] = suspend_token_limit,
 ) -> Agent:
     # generates, then makes approval calls, which run with token metering suspended
     async def execute(state: AgentState) -> AgentState:
         state.output = await model.generate(state.messages)
-        with suspend_token_limit():
+        with suspend():
             for _ in range(approvals):
                 await (approver or model).generate("approve?")
         return state
@@ -1830,6 +1850,28 @@ async def test_ledger_charges_an_approval_call_to_its_member_and_leaves_its_toke
     assert m.meter.usage.total_tokens == TOKENS_PER_CALL
     assert ledger.unattributed.total_tokens == TOKENS_PER_CALL
     assert ledger.unattributed.total_cost == pytest.approx(0.0, abs=1e-9)
+    assert ledger.total_complete
+    assert not ledger.attribution_complete
+
+
+@pytest.mark.anyio
+async def test_ledger_leaves_the_cost_of_a_call_with_cost_metering_suspended_unattributed() -> (
+    None
+):
+    gc.collect()
+    ledger = await _ledger(
+        swarm(
+            _approving(scripted_model(cost=1.0), suspend=suspend_cost_limit),
+            channels=[],
+        )
+    )
+    [m] = ledger.members
+    # Inspect records the call's cost in no cost limit, so no swarm meter has it
+    assert m.meter.cost == pytest.approx(1.0)
+    assert m.meter.suspended_cost == 0
+    assert m.meter.usage.total_tokens == 2 * TOKENS_PER_CALL
+    assert ledger.unattributed.total_tokens == 0
+    assert ledger.unattributed.total_cost == pytest.approx(1.0)
     assert ledger.total_complete
     assert not ledger.attribution_complete
 

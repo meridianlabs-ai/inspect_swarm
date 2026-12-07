@@ -67,7 +67,7 @@ class Meter(BaseModel):
     """Token usage of the calls recorded, except those made while token metering was suspended (approval and review calls)."""
 
     cost: float
-    """Cost in dollars of the priced calls recorded, suspended calls included."""
+    """Cost in dollars of the priced calls recorded, including those made while token metering was suspended. A call made while cost metering was suspended adds no cost here; its cost stays in the sample's usage and is unattributed."""
 
     suspended_cost: float
     """The part of `cost` recorded while token metering was suspended (approval and review calls)."""
