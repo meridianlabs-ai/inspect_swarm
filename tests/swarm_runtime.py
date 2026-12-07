@@ -67,7 +67,7 @@ def output(content: str = "ok") -> ModelOutput:
 
 
 class Script:
-    """Scripted mockllm outputs that count calls, take `delay` seconds, and can be held in flight until `gate` is set. With `after`, each call waits, before it counts as started, until `after` has a call in flight."""
+    """Scripted mockllm outputs that count calls, take `delay` seconds, and can be held in flight until `gate` is set. With `after`, each call waits, before it counts as started, until `after` has started a call."""
 
     def __init__(
         self,
