@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 import anyio
-import anyio.lowlevel
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.working import known_work
 from inspect_ai.agent import AgentChannel, AgentState
@@ -23,6 +22,7 @@ from inspect_ai.util._span import current_agent_span_id
 from pydantic import JsonValue
 
 from ._budget import Lever, MemberContext, SwarmTimeNode
+from ._cancel import end_if_cancelled
 from ._evidence import seam_boundary, seam_changed
 
 BoundaryAfter: TypeAlias = Literal["start", "tools", "reply", "user", "wake"]
@@ -416,7 +416,9 @@ class MemberGate:
             for node in self.time_nodes:
                 if node.overdue():
                     await node.expire()
-            await anyio.lowlevel.checkpoint_if_cancelled()
+            # a cancellation requested before the commitment consumes nothing, asyncio's
+            # own included
+            await end_if_cancelled()
             if not isinstance(messages, list):
                 raise TypeError(
                     f"Member {self.name!r} has automatic message injection, but its agent loop did not pass its own message list to before_turn()."
