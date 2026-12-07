@@ -35,6 +35,7 @@ from inspect_swarm import (
     ChannelState,
     Record,
     member,
+    messages,
     swarm,
     swarm_channel,
     swarm_tools,
@@ -269,8 +270,9 @@ def binding_test_probe(probes: list[tuple[str, bool | None, bool]]) -> Tool:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("inject", [False, True])
 async def test_the_acp_flag_says_whether_acp_drives_the_members_loop_and_nothing_is_posted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inject: bool
 ) -> None:
     posted: list[object] = []
 
@@ -292,7 +294,9 @@ async def test_the_acp_flag_says_whether_acp_drives_the_members_loop_and_nothing
                 name="w",
                 count=2,
             ),
-            channels=[binding_test_loop()],
+            channels=[binding_test_loop(), messages(inject=True)]
+            if inject
+            else [binding_test_loop()],
         ),
         tmp_path,
     )

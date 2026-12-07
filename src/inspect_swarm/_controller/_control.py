@@ -1,7 +1,5 @@
-import asyncio
 import contextvars
 import functools
-import math
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -9,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import anyio
-import anyio.lowlevel
 from anyio import TaskInfo
 from anyio.abc import TaskGroup
 from inspect_ai._control.operator import operator_group
@@ -31,9 +28,9 @@ from .._background import cancellation
 from .._budget import (
     Budget,
     BudgetState,
-    CostPair,
     Lever,
     MemberContext,
+    MeterNodes,
     SwarmNode,
     SwarmTimeNode,
     current_budget,
@@ -41,6 +38,7 @@ from .._budget import (
     is_bridged,
 )
 from .._bus._record import FrozenJson
+from .._cancel import cancelled, end_if_cancelled
 from .._evidence import (
     SwarmTimeline,
     claim_member_names,
@@ -605,6 +603,7 @@ class SwarmRun:
         budget: Budget,
         shares: Mapping[str, Sequence[Limit]] | None = None,
         channels: Sequence["Channel"] = (),
+        inject: bool = False,
         chain: Sequence[FinalName | FinalMode] = ("first",),
         result: ResultSpec | None = None,
         isolation: IsolationSetup | None = None,
@@ -621,6 +620,8 @@ class SwarmRun:
             MemberRun(record, name, self._shares.get(name, ()), identities.get(name))
             for record, name in records
         ]
+        for m in self._members:
+            m.context.inject = inject
         # the channel states open here, before any member starts
         self.bus = SwarmBus(
             self._members,
@@ -673,14 +674,8 @@ class SwarmRun:
         self._budget = budget
         # the ledger's meters: the swarm meter around everything the swarm runs, and the
         # final meter around its final step
-        self._swarm_meter = CostPair(owner=None, role="meter")
-        self._final_meter = CostPair(owner=None, role="meter")
-        if not budget.derive:
-            # the sample's limits end this swarm: its nodes charge the sample for a call
-            # before they raise for it
-            for node in self._nodes():
-                if isinstance(node, SwarmNode):
-                    node.charge_sample = True
+        self._swarm_meter = MeterNodes(owner=None)
+        self._final_meter = MeterNodes(owner=None)
         self._controller_scope = anyio.CancelScope()
         self._members_tg: TaskGroup | None = None
         self._runtime_tg: TaskGroup | None = None
@@ -964,7 +959,7 @@ class SwarmRun:
                         # a model call that caught a cancellation returned: its
                         # answer is discarded, and the cancellation ends the final
                         # step here
-                        await _end_if_cancelled()
+                        await end_if_cancelled()
                         self._synthesis = synthesis
                         finalise(
                             self._state,
@@ -1150,10 +1145,7 @@ class SwarmRun:
                         for m in self._members
                     ],
                     [m.gates for m in self._members],
-                    [
-                        MemberWiring(tools=m.context.loop is not None)
-                        for m in self._members
-                    ],
+                    [MemberWiring(tools=m.context.tools_wired) for m in self._members],
                     list(self.bus.states),
                     self.bus.waits.max_wait is not None,
                     wall_clock,
@@ -1486,13 +1478,13 @@ class SwarmRun:
     # cancellation and returned.
     async def _verify(self, verifier: Verifier) -> None:
         with self._verifying:
-            while not _cancelled():
-                while self._unverified and not _cancelled():
+            while not cancelled():
+                while self._unverified and not cancelled():
                     m, index = self._unverified[0]
                     await self._take_verdict(m, verifier, index)
                     self._unverified.popleft()
                     self._settled(m, index)
-                if not _cancelled():
+                if not cancelled():
                     await self._changed.wait()
         while self._unverified:
             self._settled(*self._unverified.popleft())
@@ -1526,7 +1518,7 @@ class SwarmRun:
             if foreign is not None:
                 raise foreign
             return
-        if _cancelled():
+        if cancelled():
             # cancelled while the verifier ran, which caught the cancellation and
             # returned: the submission stays unverified
             return
@@ -1572,7 +1564,7 @@ class SwarmRun:
             await self._take_verdict(m, verifier, None)
             # a verifier that caught a cancellation returned, and its verdict was
             # discarded: the cancellation ends the final step here
-            await _end_if_cancelled()
+            await end_if_cancelled()
 
     # In the final step, for an artifact task with a verifier: the verdict on the
     # environment the task's scorer will grade, called with the final answer's
@@ -1592,7 +1584,7 @@ class SwarmRun:
         verdict = await verifier(completion, metadata)
         # a verifier that caught a cancellation returned: its verdict is discarded, and
         # the cancellation ends the final step here
-        await _end_if_cancelled()
+        await end_if_cancelled()
         self._final_verdict = _checked_verdict(verdict, "the final environment")
 
     # A submission or an answer off the verification queue, with its verdict or without
@@ -1886,29 +1878,6 @@ def _sample_cause() -> str | None:
     if time.limit is not None and time.usage >= time.limit:
         return "sample_limit:time"
     return None
-
-
-# Whether the current task is cancelled: by its own scope or an enclosing one, or, on
-# asyncio, by the task's own `cancel()` (as `asyncio.timeout()` and `wait_for()` do),
-# which no AnyIO scope knows of and which stays requested after a callee caught it.
-def _cancelled() -> bool:
-    if anyio.current_effective_deadline() == -math.inf:
-        return True
-    try:
-        task = asyncio.current_task()
-    except RuntimeError:
-        # not on asyncio
-        return False
-    return task is not None and task.cancelling() > 0
-
-
-# Raises the current task's cancellation, when `_cancelled()`, after a callee that
-# caught it returned.
-async def _end_if_cancelled() -> None:
-    await anyio.lowlevel.checkpoint_if_cancelled()
-    if _cancelled():
-        # asyncio's own cancellation, which the checkpoint does not deliver
-        raise asyncio.CancelledError()
 
 
 # A verifier's result, checked as returned rather than as annotated (task code), by

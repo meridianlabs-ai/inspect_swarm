@@ -27,6 +27,7 @@ from inspect_ai.model import ModelOutput
 from inspect_swarm import (
     leaderless,
     member,
+    messages,
     shared_memory,
     swarm,
     swarm_tools,
@@ -129,7 +130,10 @@ async def test_records_rejections_and_reads_are_counted_per_member_and_channel(
 
 
 @pytest.mark.anyio
-async def test_a_subagents_records_are_counted_for_its_member(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inject", [False, True])
+async def test_a_subagents_records_are_counted_for_its_member(
+    tmp_path: Path, inject: bool
+) -> None:
     def call(function: str, **arguments: Any) -> ModelOutput:
         return ModelOutput.for_tool_call("mockllm", function, arguments)
 
@@ -169,14 +173,22 @@ async def test_a_subagents_records_are_counted_for_its_member(tmp_path: Path) ->
                 ),
                 _member("q"),
             ],
-            channels=[shared_memory()],
+            channels=[shared_memory(), messages(inject=True)]
+            if inject
+            else [shared_memory()],
             controller=leaderless(stop="end"),
         ),
         tmp_path,
     )
     assert {m.name: m.comm for m in metrics} == {
-        "w": {"shared_memory": CommMetrics(records=2, record_bytes=2)},
-        "q": {"shared_memory": CommMetrics()},
+        "w": {
+            "shared_memory": CommMetrics(records=2, record_bytes=2),
+            **({"messages": CommMetrics()} if inject else {}),
+        },
+        "q": {
+            "shared_memory": CommMetrics(),
+            **({"messages": CommMetrics()} if inject else {}),
+        },
     }
 
 

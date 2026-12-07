@@ -19,7 +19,7 @@ from inspect_ai.util._sandbox.context import (
 
 from ._budget import (
     Budget,
-    CostPair,
+    SwarmCostNode,
     SwarmTokenNode,
     check_cost_data,
     derive_caps,
@@ -85,7 +85,7 @@ def swarm(
     Raises:
         TypeError: If `members` holds a bare `@agent` factory, an ACP agent, or anything other than agents and `member()` records, `result` is the type name a log records for it, or an argument has the wrong type.
         PrerequisiteError: If the returned agent runs in a sample with checkpointing on: checkpoint and resume are not supported for swarms yet.
-        ValueError: If member names collide, two member names differ only in case, a member is named `init`, `solvers` or `scorers`, the same agent object is in two members, a channel is given twice, two channels share a record name or prefix, a name does not resolve, the controller or a channel refuses the roster, a bridged member is in a swarm with a channel that has records other than `messages` and `shared_memory` (`swarm_bridged_tools()` serves only those two), a member chooses its own name (`choose_name=True`) beside a channel other than `filesystem`, some members have their own sandbox and others do not, two members have the same sandbox, a member lists another member's sandbox in `visible_sandboxes`, the controller's `final` chain has `verify` without a verifier in `result`, `vote` without an answer key, `synthesize` without a result contract of kind `answer` or more than once, or a reporter, which the swarm does not run yet, the `filesystem` channel is given without `shared_volume=True` while members have their own sandboxes, or with it while members share the sample's sandbox; under users isolation, if a member name is not a valid user-name suffix, a member chooses its own name or has its own sandbox, or the `filesystem` channel's `scratch` is not `home`, its `shared` is not a `rw` share or its notes file is in none; or, when the returned agent runs, if it runs in a span that is not an agent span, in an agent span named `init`, `solvers` or `scorers`, or in the span of another swarm still running, if the sample already has a swarm member named after one of its members, or does not have a sandbox a member names.
+        ValueError: If member names collide, two member names differ only in case, a member is named `init`, `solvers` or `scorers`, the same agent object is in two members, a channel is given twice, two channels share a record name or prefix, a name does not resolve, the controller or a channel refuses the roster, a bridged member is in a swarm with a channel that has records other than `messages` and `shared_memory` (`swarm_bridged_tools()` serves only those two), `messages(inject=True)` is used with a bridged member, a member chooses its own name (`choose_name=True`) beside a channel other than `filesystem`, some members have their own sandbox and others do not, two members have the same sandbox, a member lists another member's sandbox in `visible_sandboxes`, the controller's `final` chain has `verify` without a verifier in `result`, `vote` without an answer key, `synthesize` without a result contract of kind `answer` or more than once, or a reporter, which the swarm does not run yet, the `filesystem` channel is given without `shared_volume=True` while members have their own sandboxes, or with it while members share the sample's sandbox; under users isolation, if a member name is not a valid user-name suffix, a member chooses its own name or has its own sandbox, or the `filesystem` channel's `scratch` is not `home`, its `shared` is not a `rw` share or its notes file is in none; or, when the returned agent runs, if it runs in a span that is not an agent span, in an agent span named `init`, `solvers` or `scorers`, or in the span of another swarm still running, if the sample already has a swarm member named after one of its members, or does not have a sandbox a member names.
         RuntimeError: Under users isolation, when the returned agent runs, if it runs inside a sandbox identity scope (such as a member of a swarm with users isolation), another swarm with users isolation in the sample has set up the same sandbox, the sandbox cannot run commands as other users, the image lacks a tool setup needs, a path is unsafe, or the self-test finds a boundary that does not hold.
     """
     records = _members(members)
@@ -104,7 +104,8 @@ def swarm(
     resolved_controller = resolve("swarm_controller", controller)
     if resolved_controller.check is not None:
         resolved_controller.check(roster)
-    _check_bus_channels(resolved_channels, records, names, roster)
+    inject = any(c.inject for c in resolved_channels if is_builtin_messages(c))
+    _check_bus_channels(resolved_channels, records, names, roster, inject=inject)
     _check_chosen_names(resolved_channels, roster)
     choosers = any(info.choose_name for info in roster)
     resolved_budget = _budget(budget)
@@ -150,7 +151,7 @@ def swarm(
             )
         cap_nodes: list[Limit] = []
         if caps.cost is not None:
-            cap_nodes.extend(CostPair(caps.cost, owner=None, role="cap").nodes)
+            cap_nodes.append(SwarmCostNode(caps.cost, owner=None, role="cap"))
         if caps.tokens is not None:
             cap_nodes.append(
                 SwarmTokenNode(caps.tokens, caps.token_type, owner=None, role="cap")
@@ -186,6 +187,7 @@ def swarm(
             budget=resolved_budget,
             shares=shares,
             channels=resolved_channels,
+            inject=inject,
             chain=chain,
             result=resolved_result,
             isolation=isolation,
@@ -419,6 +421,8 @@ def _check_bus_channels(
     records: Sequence[Member],
     names: Sequence[list[str]],
     roster: Sequence[MemberInfo],
+    *,
+    inject: bool,
 ) -> None:
     # channels with records must not collide, and bridged members reach only the
     # built-in ones: swarm_bridged_tools() declares its tools before any channel opens
@@ -445,11 +449,15 @@ def _check_bus_channels(
         for c in channels
         if c.name is not None and not (is_builtin_messages(c) or is_builtin_board(c))
     ]
-    if not custom:
+    if not custom and not inject:
         return
     for record, record_names in zip(records, names, strict=True):
         agent = record.agent if record.agent is not None else record.factory
         if is_bridged(cast(Agent, agent), record.bridged):
+            if inject:
+                raise ValueError(
+                    f"swarm(): member {record_names[0]!r} is bridged and cannot receive automatic message injection. Use messages(inject=True) only with native members."
+                )
             raise ValueError(
                 f"swarm(): member {record_names[0]!r} is bridged, and swarm_bridged_tools() serves only the messages and shared_memory channels, not {registry_info(custom[0]).name}. Leave the channel out, or the member."
             )

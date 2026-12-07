@@ -20,7 +20,7 @@ or, in a uv project:
 uv add inspect_swarm
 ```
 
-It needs Python 3.11 or later. It installs inspect_ai 0.3.291 or later from PyPI and needs nothing else.
+It needs Python 3.11 or later. It installs inspect_ai 0.3.295 or later from PyPI and needs nothing else.
 
 To install the latest development version from GitHub:
 

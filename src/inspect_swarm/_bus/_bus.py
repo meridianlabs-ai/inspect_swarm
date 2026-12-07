@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from inspect_ai._util.json import to_json_safe
 from inspect_ai.agent._channel import current_agent_channel
+from inspect_ai.model import ChatMessage
 from inspect_ai.model._call_tools import MAX_TOOL_CALL_ARGUMENTS_DEPTH
 from inspect_ai.tool import ToolError
 from inspect_ai.util._span import current_agent_span_id, current_span_id
@@ -67,7 +68,7 @@ class Caller:
     """The member's name."""
 
     nested: bool
-    """Whether the calling loop is not the member's own, such as a subagent's. The member's own loop is the first in which it resolves `swarm_tools()`, or until then the loop its agent runs directly. An agent run with `run()` from it is nested. A bridged member's CLI is one loop, its own."""
+    """Whether the calling loop is not the member's own, such as a subagent's. The member's own loop is the first in which it resolves `swarm_tools()`, or until then the loop its agent runs directly. With injection, the turn gate binds the own loop instead; callers before it binds are nested. An agent run with `run()` from it is nested. A bridged member's CLI is one loop, its own."""
 
     loop_span_id: str | None
     """The agent span of the calling loop."""
@@ -343,6 +344,8 @@ class SwarmBus:
         depends_on: Sequence[str] | None = None,
         files: list[JsonValue] | None = None,
         listing: bool = False,
+        injection: dict[str, JsonValue] | None = None,
+        injected_bytes: int = 0,
     ) -> str:
         # a result of the channel's tool concerned `records` and showed the calling
         # loop the content or news of `depends_on` (by default `records`): writes its
@@ -372,8 +375,15 @@ class SwarmBus:
             depends,
             listing,
             files,
+            injection=injection,
+            injected_bytes=injected_bytes,
         )
         return read
+
+    def inject_messages(self, member: str, conversation: list[ChatMessage]) -> None:
+        state = self._states["messages"]
+        assert isinstance(state, MessagesState)
+        state.read(member, conversation=conversation)
 
     def depends(
         self, channel: str, loop: str | None, depends_on: Sequence[str]
@@ -401,7 +411,7 @@ class SwarmBus:
         # watch; None when no loop of the member has bound swarm_tools(), since it then
         # cannot read the channels
         context = self._contexts[name]
-        if context.loop is None:
+        if not context.tools_wired:
             return None
         return WaitSpec(
             id=f"idle-{name}", member=name, loop=context.loop_span, own=True, path=None
@@ -429,17 +439,19 @@ class SwarmBus:
 
     def nested(self, context: MemberContext) -> bool:
         # whether the caller runs in a loop other than the member's own, such as a
-        # subagent's. The own loop is the one swarm_tools() bound, by its channel and
-        # its agent span: run() gives a nested agent a span of its own, and an agent
-        # that opens no channel, as a custom one may not, keeps its parent's. Until a
-        # loop binds, the own loop is the one in the member's agent span. A bridged
-        # member binds no loop, so its CLI is one loop, its own, whichever of its
-        # conversations calls
+        # subagent's. The own loop is the one swarm_tools() (or the injection gate)
+        # bound, by its channel and its agent span: run() gives a nested agent a span
+        # of its own, and an agent that opens no channel, as a custom one may not,
+        # keeps its parent's. Until a loop binds, without injection the own loop is
+        # the one in the member's agent span. A bridged member binds no loop, so its
+        # CLI is one loop, its own, whichever of its conversations calls
         if context.loop is not None:
             return (
                 current_agent_channel() is not context.loop
                 or current_agent_span_id() != context.loop_span
             )
+        if context.inject:
+            return True
         if context.bridged or context.bridge_used:
             return False
         return current_agent_span_id() != context.span_id

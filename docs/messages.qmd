@@ -7,7 +7,7 @@ llms-description: "The `messages` channel: direct messages between members with 
 
 `messages()` lets members address each other. A member sends with `send_message` and reads what was sent to it with `read_messages`. `list_members` shows who is in the swarm and whether each member is still running. Every message goes through the swarm as a record from the member that sent it, so the log keeps who sent what to whom and when it was read.
 
-The swarm adds no messages to a member's conversation. A member hears about new messages only through its tools.
+By default, a member hears about new messages only through its tools: the swarm adds none to its conversation.
 
 ## Wiring
 
@@ -35,6 +35,14 @@ solver = swarm(
 - The channel can be combined with `shared_memory()`. Then the member's own loop gets both channels' tools and one `swarm_wait` for both.
 - The channel needs member names that start with a lowercase letter, followed by at most 47 lowercase letters, digits, `_` or `-`. `all` and `swarm` are reserved.
 - A bridged member gets the tools from `swarm_bridged_tools(["messages"])`. All of its CLI's conversations, subagents included, share its inbox: a message any of them reads is read ([Bridged members](restrictions.qmd#bridged-members)).
+
+## Automatic delivery
+
+`messages(inject=True)` enables automatic delivery for every member of a native-only swarm; `swarm()` refuses any bridged member. Each member must run one Inspect agent loop with its own `swarm_tools()`; subagents cannot read its inbox or receive injections. The turn gate binds the reader before tools resolve, so messages can reach the first model input. Normal return or a persistent answer without own-loop tool wiring fails the sample.
+
+At each eligible turn boundary the swarm appends at most one bounded batch of whole unread messages, oldest first, as a user message. Injection follows tool results, wake and successful boundary callbacks, before the ordinary operator queue drains (after tool repair and operator redirect on interrupt recovery). Records are marked read on successful append, not model exposure; later failure, cancellation or retry does not requeue them. Records that arrive after selection or do not fit remain unread for later boundaries or `read_messages`. The insertion remains in the conversation subject to ordinary compaction and edits.
+
+Injection does not interrupt tools, create turns or release the initial operator wait; an idle member receives messages only on resuming under the existing wake rules, and an ending member may leave unread records. The read budget accounts for both manual and injection formats. The explanation and fences distinguish peer text from operator instructions; they are not a security boundary, and models may weight user messages differently from tool results.
 
 ## The tools
 
@@ -90,15 +98,17 @@ An empty message is refused. Once the swarm begins to stop, sends are refused an
 
 ## The record of messages
 
-The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`, each in the span of the tool call that made it. Its `kind` is one of:
+The swarm logs messages as `CommunicationEvent`s with source `inspect_swarm`. `span_id` is the tool call's span, or the active span at the turn boundary for an injection; `loop_span_id` identifies the acting agent loop. Its `kind` is one of:
 
 - `sent`: a send that reached the swarm, with its addresses, recipients, text and `reply_to` in `send.record`, why it was refused in `send.rejected` if it was, and `wake` in `data["record"]`. An inbox that is full, or a duplicate, is refused by the control `admit`.
 - `delivered`: a message delivered, with its recipients and commit sequence number in `delivery`.
-- `read`: a `read_messages` result, with the ids of the messages it showed in `record_ids` and the messages it depends on in `data["depends_on"]`. A read that showed nothing has no event.
+- `read`: a `read_messages` result or an injected batch, with the ids of the messages it showed in `record_ids` and the messages it depends on in `data["depends_on"]`. A read that showed nothing has no event. An injection has `data.via="inject"`, `data.delivery` with `id` and `message_id`, `data.injected_bytes` (the rendered UTF-8 bytes), and a null `data.tool_span_id`.
 - `waited`: a `swarm_wait` call, with what ended it and the unread messages it named. A wait that reports unread messages depends on all of them (`data["depends_on"]`), including those sent with `wake=False`. A wait that ends with only the unread count depends on none.
 
 `depends_on` names each message once per loop, so a read of messages that an earlier wait reported depends on none of them.
 
+Match `data.delivery.message_id` or the delivery id in `ChatMessageUser.metadata["inspect_swarm"]` to messages in `ModelEvent.input`. The metadata also names the record ids. A match identifies logged inclusion; an injection's `read` alone proves insertion, and a failed match does not prove absence. Provider-wire exposure is not guaranteed.
+
 The [metrics](analysis.qmd#communication) count these events for each member.
 
-A native member's calls to `send_message` and `read_messages` are ordinary tool calls, so [Inspect Sentinel](https://meridianlabs-ai.github.io/inspect_sentinel)'s tool stages see them, as in [Shared Memory](shared-memory.qmd#monitoring-with-inspect-sentinel).
+A native member's calls to `send_message` and `read_messages` are ordinary tool calls, so [Inspect Sentinel](https://meridianlabs-ai.github.io/inspect_sentinel)'s tool stages see them, as in [Shared Memory](shared-memory.qmd#monitoring-with-inspect-sentinel). Automatic delivery is not a tool call, so a sentinel after-tool stage on `read_messages` does not see injections.

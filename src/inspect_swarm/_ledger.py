@@ -33,7 +33,7 @@ from inspect_ai.util._sandbox._framework_operation import (
 from inspect_ai.util._span import AGENT_SPAN_TYPE
 from pydantic import BaseModel, ConfigDict
 
-from ._budget import Budget, CostPair, cost_node, token_node
+from ._budget import Budget, Lever, MeterNodes, cost_node, token_node
 from ._critical_path import PathLog
 from ._fence import utf8_bytes
 
@@ -67,7 +67,7 @@ class Meter(BaseModel):
     """Token usage of the calls recorded, except those made while token metering was suspended (approval and review calls)."""
 
     cost: float
-    """Cost in dollars of the priced calls recorded, suspended calls included."""
+    """Cost in dollars of the priced calls recorded, including those made while token metering was suspended. A call made while cost metering was suspended adds no cost here; its cost stays in the sample's usage and is unattributed."""
 
     suspended_cost: float
     """The part of `cost` recorded while token metering was suspended (approval and review calls)."""
@@ -213,7 +213,7 @@ class MemberAccount:
     name: str
     status: str | None
     bridged: bool
-    lever: CostPair
+    lever: Lever
     # None for a member never started
     span_id: str | None
     cancelled: bool
@@ -261,7 +261,8 @@ class ScoreRecord:
 # A communication evidence event (a `CommunicationEvent` written by `_evidence.py`):
 # its kind, the acting member and the channel; for `sent` and `delivered`, the record's id; for
 # `sent`, the control that rejected the record, if one did, and otherwise its payload's
-# UTF-8 bytes; for `read`, whether it showed a listing.
+# UTF-8 bytes; for `read`, whether it showed a listing or an injection, and the
+# latter's rendered UTF-8 bytes.
 @dataclass(frozen=True)
 class CommRecord:
     kind: str
@@ -271,6 +272,8 @@ class CommRecord:
     rejected: str | None
     payload_bytes: int
     listing: bool
+    injected: bool
+    injected_bytes: int
 
 
 # A wait's evidence event (a `CommunicationEvent` of kind `waited`): the waiting member, what ended the
@@ -401,6 +404,8 @@ def _comm_record(event: CommunicationEvent) -> CommRecord:
         rejected=rejected,
         payload_bytes=payload_bytes,
         listing=event.data.get("listing") is True,
+        injected=event.data.get("via") == "inject",
+        injected_bytes=cast(int, event.data.get("injected_bytes", 0)),
     )
 
 
@@ -471,9 +476,9 @@ class LedgerInterval:
         caps: Sequence[Limit],
         time_cap: float | None,
         members: Sequence[MemberAccount],
-        runtime: CostPair,
-        final: CostPair,
-        swarm: CostPair,
+        runtime: Lever,
+        final: MeterNodes,
+        swarm: MeterNodes,
         stop_reason: str | None,
         ended_by: str | None,
         interrupted: bool,
@@ -657,11 +662,11 @@ def sample_resumed() -> bool:
     return resume is not None and resume.attempt != "initial"
 
 
-def _meter(pair: CostPair) -> Meter:
+def _meter(meter: MeterNodes) -> Meter:
     return Meter(
-        usage=pair.token_node.model_usage.model_copy(),
-        cost=pair.cost,
-        suspended_cost=pair.suspended_cost,
+        usage=meter.token_node.model_usage.model_copy(),
+        cost=meter.cost_node.usage,
+        suspended_cost=meter.cost_node.suspended_cost,
     )
 
 

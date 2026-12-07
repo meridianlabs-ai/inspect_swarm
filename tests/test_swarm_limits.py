@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -8,9 +8,10 @@ from uuid import uuid4
 import anyio
 import pytest
 from inspect_ai import Task, eval  # pyright: ignore[reportUnknownVariableType]
+from inspect_ai._sentinel._scope import sentinel_solving
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.exception import TerminateSampleError
-from inspect_ai.agent import Agent, AgentState, agent, react
+from inspect_ai.agent import Agent, AgentState, agent, react, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import SwarmEvent
 from inspect_ai.log import EvalSample
@@ -46,6 +47,7 @@ from inspect_ai.util._limit import (
     _MessageLimit,
     _TimeLimit,
     _TokenLimit,
+    suspend_cost_limit,
     suspend_token_limit,
 )
 from inspect_ai.util._limit_overrides import (
@@ -64,7 +66,7 @@ from inspect_swarm import (
     swarm_controller,
     swarm_result,
 )
-from inspect_swarm._budget import CostPair, SwarmNode
+from inspect_swarm._budget import SwarmCostNode, SwarmNode
 from inspect_swarm._controller._control import SwarmRun
 from inspect_swarm._evidence import LEDGER_KEY
 from inspect_swarm._ledger import SwarmLedger
@@ -292,10 +294,13 @@ async def test_the_first_stop_wins() -> None:
 
 
 @agent
-def approver(model: Model) -> Agent:
-    # model calls an approval or review callback makes, with token metering suspended
+def approver(
+    model: Model,
+    suspend: Callable[[], AbstractContextManager[None]] = suspend_token_limit,
+) -> Agent:
+    # two model calls made with token or cost metering suspended
     async def execute(state: AgentState) -> AgentState:
-        with suspend_token_limit():
+        with suspend():
             await model.generate("approve?")
             await model.generate("approve again?")
         return state
@@ -304,7 +309,12 @@ def approver(model: Model) -> Agent:
 
 
 @pytest.mark.anyio
-async def test_the_soft_stop_refuses_the_next_suspended_call() -> None:
+@pytest.mark.parametrize(
+    "suspend", [suspend_token_limit, suspend_cost_limit], ids=["token", "cost"]
+)
+async def test_the_soft_stop_refuses_the_next_suspended_call(
+    suspend: Callable[[], AbstractContextManager[None]],
+) -> None:
     gate = anyio.Event()
     script = Script(gate=gate)
 
@@ -317,8 +327,8 @@ async def test_the_soft_stop_refuses_the_next_suspended_call() -> None:
 
     stop = await run_swarm(
         swarm(
-            approver(scripted_model(script, cost=1.0)),
-            controller=_controller(run, "limits_test_approval"),
+            approver(scripted_model(script, cost=1.0), suspend),
+            controller=_controller(run, f"limits_test_approval_{suspend.__name__}"),
             channels=[],
         )
     )
@@ -372,23 +382,23 @@ async def test_the_runtime_lever_and_member_levers_are_siblings(staged: bool) ->
         return "all_done"
 
     record = member(generator, args={"model": model}, count=2)
-    cap = CostPair(100.0, owner=None, role="cap")
+    cap = SwarmCostNode(100.0, owner=None, role="cap")
     async with sample():
         swarm_run = SwarmRun(
             [(record, "a"), (record, "b")],
             state=AgentState(messages=[]),
             input=[ChatMessageUser(content="task")],
             preambles={"a": "", "b": ""},
-            caps=cap.nodes,
+            caps=[cap],
             time=None,
             grace=1.0,
             budget=Budget(),
         )
         await swarm_run.run(run)
     # each member's call is charged to its own lever and the cap, never the runtime's
-    assert [m.lever.cost for m in swarm_run._members] == [10.0, 10.0]
-    assert swarm_run._runtime_lever.cost == 10.0
-    assert cap.cost == 30.0
+    assert [m.lever.cost_node.usage for m in swarm_run._members] == [10.0, 10.0]
+    assert swarm_run._runtime_lever.cost_node.usage == 10.0
+    assert cap.usage == 30.0
 
 
 # ---------------------------------------------------------------------------
@@ -1626,6 +1636,175 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
     assert line.bridged and line.status == "errored"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "limits,budget,caller,sample_tokens,status,stop_reason,error",
+    [
+        # the token cap is in the other tree from the member's cost limit: it stops the
+        # swarm but does not replace the kept limit
+        pytest.param(
+            [cost_limit(0.5)],
+            Budget(tokens=TOKENS_PER_CALL),
+            None,
+            None,
+            "member_limit:cost",
+            "swarm_cap",
+            None,
+            id="cost-then-token-cap",
+        ),
+        pytest.param(
+            [token_limit(TOKENS_PER_CALL // 2)],
+            Budget(cost=1.0),
+            None,
+            None,
+            "member_limit:token",
+            "swarm_cap",
+            None,
+            id="token-then-cost-cap",
+        ),
+        # the cost cap encloses the member's cost limit in the cost tree
+        pytest.param(
+            [cost_limit(0.5)],
+            Budget(cost=1.0),
+            None,
+            None,
+            "swarm_cap",
+            "swarm_cap",
+            None,
+            id="cost-then-cost-cap",
+        ),
+        # the caller's token limit, entered first, is the combined error's primary: it
+        # encloses nothing in the cost tree, so it is lost, and the cost cap it holds
+        # with it, though the cap still stops the swarm
+        pytest.param(
+            [cost_limit(0.5)],
+            Budget(cost=1.0),
+            TOKENS_PER_CALL,
+            None,
+            "member_limit:cost",
+            "swarm_cap",
+            None,
+            id="cost-then-caller-token",
+        ),
+        # a sample limit replaces any other
+        pytest.param(
+            [cost_limit(0.5)],
+            Budget(derive=False),
+            None,
+            TOKENS_PER_CALL,
+            "errored",
+            "all_done",
+            "token",
+            id="cost-then-sample-token",
+        ),
+    ],
+)
+async def test_a_bridged_members_kept_limit_is_replaced_only_within_its_tree(
+    limits: list[Limit],
+    budget: Budget,
+    caller: int | None,
+    sample_tokens: int | None,
+    status: str,
+    stop_reason: str,
+    error: str | None,
+) -> None:
+    # Inspect's bridge keeps the first limit a member reaches and replaces it only
+    # with a later limit that encloses it in the same tree, or a sample limit
+    # (design/swarm-limits.md, Bridged members). The member's one $1, 50-token call
+    # crosses its own limit; its retry finds a second limit reached, at equality.
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("cli")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    agent_swarm = swarm(
+        member(
+            cli(scripted_model(cost=1.0), retries=1),
+            name="cli",
+            bridged=True,
+            limits=limits,
+        ),
+        controller=_controller(run_controller, f"limits_test_kept_{uuid4().hex}"),
+        channels=[],
+        budget=budget,
+    )
+    # as the sample's solvers run, when its limits are the roots of the limit trees
+    async with sample(tokens=sample_tokens):
+        raised: LimitExceededError | None
+        try:
+            with sentinel_solving():
+                # a limit is entered once, so each backend's run makes its own
+                caller_limits: list[Limit] = (
+                    [] if caller is None else [token_limit(caller)]
+                )
+                _, raised = await run(agent_swarm, "task", limits=caller_limits)
+        except LimitExceededError as ex:
+            raised = ex
+        ledger = _ledger()
+    assert (raised.type if raised is not None else None) == error
+    assert ledger.stop_reason == stop_reason
+    [line] = ledger.members
+    assert line.bridged and line.status == status
+
+
+@agent
+def cost_suspended(inner: Agent) -> Agent:
+    # runs `inner` with cost metering suspended
+    async def execute(state: AgentState) -> AgentState:
+        with suspend_cost_limit():
+            return await inner(state)
+
+    return execute
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "suspended,status", [(False, "member_limit:token"), (True, "stopped")]
+)
+async def test_a_stop_replaces_a_bridged_members_kept_token_error_only_under_cost_suspension(
+    suspended: bool, status: str
+) -> None:
+    # the member's first call crosses its token limit, which the bridge keeps; the
+    # controller then closes the member's lever before the CLI retries. The lever's
+    # cost-tree gate encloses nothing in the token tree, but while cost metering is
+    # suspended the lever raises through its token-tree gate, an ancestor of the
+    # member's token limit, which replaces the kept error
+    replied = anyio.Event()
+    resume = anyio.Event()
+    script = Script()
+
+    async def before_retry() -> None:
+        replied.set()
+        await resume.wait()
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("cli")
+        await replied.wait()
+        control.member("cli").end(origin="test")
+        resume.set()
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    agent_cli = cli(scripted_model(script), retries=1, before_retry=before_retry)
+    stop = await run_swarm(
+        swarm(
+            member(
+                cost_suspended(agent_cli) if suspended else agent_cli,
+                name="cli",
+                bridged=True,
+                limits=[token_limit(TOKENS_PER_CALL // 2)],
+            ),
+            controller=_controller(run_controller, f"limits_test_stop_{uuid4().hex}"),
+            channels=[],
+        )
+    )
+    assert statuses(stop) == {"cli": status}
+    # the retry made no call
+    assert script.calls == 1
+
+
 # what one native compaction of the cli's conversation uses
 COMPACTION_TOKENS = 30
 
@@ -1773,8 +1952,8 @@ CALL_COST = 2.0
             "sample_limit:cost",
             id="lever",
         ),
-        # controls: a call below the sample's limit, and derived caps (a $1.425 cap
-        # raises and the sample's limit is not checked, for either kind of member)
+        # controls: a call below the sample's limit, and derived caps (the call that
+        # reaches the $1.425 cap reaches the sample's limit too, which raises as well)
         pytest.param(
             Budget(derive=False),
             [cost_limit(1.0)],
@@ -1790,9 +1969,9 @@ CALL_COST = 2.0
             [cost_limit(1.0)],
             1.5,
             False,
-            False,
-            "swarm_cap",
-            None,
+            True,
+            "errored",
+            "sample_limit:cost",
             id="derived",
         ),
     ],
@@ -1855,8 +2034,8 @@ async def test_without_derived_caps_a_sample_cost_limit_raises_ahead_of_a_swarm_
 @pytest.mark.anyio
 async def test_queued_bridged_requests_make_no_call_after_a_kept_turn_limit() -> None:
     # three requests pass the bridge's entry check and wait for the model's one
-    # connection; the first generation reaches the member's turn limit, and the bridge
-    # keeps that error before the others reach the provider
+    # connection; the first generation reaches the member's turn limit, and the others
+    # are refused before they reach the provider
     script = Script()
     model = get_model(
         f"mockllm/m-{uuid4().hex}",
@@ -1877,7 +2056,7 @@ async def test_queued_bridged_requests_make_no_call_after_a_kept_turn_limit() ->
                 cli(model, requests=3),
                 name="cli",
                 bridged=True,
-                limits=[turn_limit(0)],
+                limits=[turn_limit(1)],
             ),
             controller=_controller(run, "limits_test_bridged_queued_turn"),
             channels=[],
