@@ -21,7 +21,7 @@ jobs:
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/slack-approval-ping@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle ransomr"
@@ -37,7 +37,7 @@ jobs:
   build:
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
     with:
       python-version: "3.11"
 
@@ -69,7 +69,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
     with:
       python-version: "3.11"
       extras: doc
@@ -82,7 +82,7 @@ jobs:
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: meridianlabs-ai/actions/slack-release-announce@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/slack-release-announce@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-swarm ${{ github.event.release.tag_name }} released"
