@@ -94,7 +94,7 @@ Manual reads and injections share packing and acknowledgment. With injection ena
 
 The existing own-loop gate runs a synchronous injection stage after wake and callback processing, before the operator queue drains:
 
-1. At every eligible own-loop boundary, it rechecks stopping; if continuing, a conversation that is not a mutable list fails the sample with a `TypeError`, consuming nothing even with no unread records or user message. With an empty inbox or no user message yet, injection waits until a later boundary; peer input must not release initial operator waiting.
+1. At every eligible own-loop boundary, it rechecks stopping and cancellation, including a cancellation asyncio has requested of the member's task that no AnyIO scope knows of, or one a callback caught; if continuing, a conversation that is not a mutable list fails the sample with a `TypeError`, consuming nothing even with no unread records or user message. With an empty inbox or no user message yet, injection waits until a later boundary; peer input must not release initial operator waiting.
 2. It selects and formats the oldest whole batch that fits at this arrival cutoff, preparing the message and evidence without changing the inbox or read accounting.
 3. It appends that message to the conversation, acknowledges exactly those records in the inbox (including the known ids used for replies), and writes the read evidence. These steps do not await.
 
