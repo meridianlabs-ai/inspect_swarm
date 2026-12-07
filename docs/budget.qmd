@@ -5,7 +5,7 @@ llms-description: "The swarm's cost, token and time caps with `Budget`: defaults
 
 ## Overview
 
-A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts and stops its members at 95% of each. The other 5% (`reserve`) covers calls already in flight when the swarm stops.
+A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts and stops its members at 95% of each. The other 5% (`reserve`) covers calls already in flight when the swarm stops. A single model call that exceeds the sample's cost or token limit ends the sample even if it also trips a swarm cap.
 
 After a stop, members have up to `grace` seconds (default 120) to finish calls already in flight. If the sample has a time limit, this period is capped at half its remaining time. Members still running are then cancelled.
 
@@ -44,7 +44,7 @@ A split needs a cost or token cap, so with no explicit cap use `split="pool"`.
 
 ## Cost data
 
-A cost cap needs cost data for every member's model, and so does a sample cost limit under `derive=False`. The swarm checks this when it starts and raises an error naming the models that have none. Configure prices with `set_model_cost()` or `--model-cost-config`.
+A cost cap needs cost data for every member's model, and so does a sample cost limit under `derive=False`. The swarm checks this when it starts and raises an error naming the models that have none. A model a member picks while it runs, such as a subagent's, cannot be checked at the start. While any cost limit applies, Inspect refuses a call to a model with no cost data with `UnmeteredCallError`. Unless the member catches it, the error ends the sample. Configure prices with `set_model_cost()` or `--model-cost-config`.
 
 ## Splits
 

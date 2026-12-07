@@ -384,8 +384,6 @@ class SwarmNode(Limit):
     role: NodeRole
     # set by the runtime on the swarm's caps
     stop_swarm: Callable[[str], None] | None = None
-    # set by the runtime on every node of a swarm whose budget has derive=False
-    charge_sample: bool = False
 
     def exceeded(
         self,
@@ -466,10 +464,6 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         token_reached = limit is not None and (
             total > limit or (raise_for_equal and total == limit)
         )
-        if token_reached or (
-            self.pair is not None and _pair_cost_reached(self.pair, raise_for_equal)
-        ):
-            self._sample_first(raise_for_equal)
         if token_reached:
             assert limit is not None
             kind = "token" if self.type == "all" else f"token ({self.type})"
@@ -484,24 +478,6 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
             return
         if self.pair is not None:
             _check_pair_cost(self.pair, self, raise_for_equal)
-
-    def _sample_first(self, raise_for_equal: bool) -> None:
-        # The one gate every raise of a pair's token-tree node goes through, run when
-        # the node is about to raise. Under Budget(derive=False) the sample's own limits
-        # end the swarm, but this node raises in the token check, where Inspect has
-        # already charged the call just recorded to the cost tree (inspect_ai#6349) but
-        # not yet checked that tree. So check the pair's cost-tree ancestors root first,
-        # as Inspect's cost check would with the same `raise_for_equal`: the sample's
-        # cost limit raises ahead of this node. With derived caps nothing changes. The
-        # swarm that owns this node decides, not a nested swarm the call runs in.
-        if self.pair is None or not self.charge_sample:
-            return
-        if self.stop_swarm is not None:
-            # a reached cap stops the swarm even when a tool consumes the sample's error
-            self.stop_swarm("swarm_cap")
-        parent = self.pair.cost_node.parent
-        if parent is not None:
-            parent.check(raise_for_equal)
 
 
 class SwarmCostNode(SwarmNode, _CostLimit):
