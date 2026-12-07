@@ -1,6 +1,6 @@
 """Helpers for tests that run a swarm: scripted mockllm models, member agents and a sample context."""
 
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -157,8 +157,9 @@ def cli(
     requests: int = 1,
     compaction: CompactionStrategy | None = None,
     retries: int = 0,
+    before_retry: Callable[[], Awaitable[None]] | None = None,
 ) -> Agent:
-    """A CLI agent run as inspect_ai's sandbox bridge runs one: `calls` turns (`None`: until stopped) of `requests` overlapping generations, each served through the bridge service's error forwarding, compacted with `compaction` and tracked into the agent's state as the bridge's dialects track it. A limit a generation reaches is answered with an error reply, after which the CLI makes `retries` more requests, one at a time, and exits; the bridge then raises the limit it kept."""
+    """A CLI agent run as inspect_ai's sandbox bridge runs one: `calls` turns (`None`: until stopped) of `requests` overlapping generations, each served through the bridge service's error forwarding, compacted with `compaction` and tracked into the agent's state as the bridge's dialects track it. A limit a generation reaches is answered with an error reply, after which the CLI awaits `before_retry`, if given, makes `retries` more requests, one at a time, and exits; the bridge then raises the limit it kept."""
 
     async def execute(state: AgentState) -> AgentState:
         bridge = SandboxAgentBridge(
@@ -205,6 +206,8 @@ def cli(
                 for _ in range(requests):
                     tg.start_soon(request)
             if any(PROVIDER_ERROR_KEY in reply for reply in replies):
+                if before_retry is not None:
+                    await before_retry()
                 for _ in range(retries):
                     await request()
                 break

@@ -1645,7 +1645,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
         pytest.param(
             [cost_limit(0.5)],
             Budget(tokens=TOKENS_PER_CALL),
-            [],
+            None,
             None,
             "member_limit:cost",
             "swarm_cap",
@@ -1655,7 +1655,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
         pytest.param(
             [token_limit(TOKENS_PER_CALL // 2)],
             Budget(cost=1.0),
-            [],
+            None,
             None,
             "member_limit:token",
             "swarm_cap",
@@ -1666,7 +1666,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
         pytest.param(
             [cost_limit(0.5)],
             Budget(cost=1.0),
-            [],
+            None,
             None,
             "swarm_cap",
             "swarm_cap",
@@ -1679,7 +1679,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
         pytest.param(
             [cost_limit(0.5)],
             Budget(cost=1.0),
-            [token_limit(TOKENS_PER_CALL)],
+            TOKENS_PER_CALL,
             None,
             "member_limit:cost",
             "swarm_cap",
@@ -1690,7 +1690,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
         pytest.param(
             [cost_limit(0.5)],
             Budget(derive=False),
-            [],
+            None,
             TOKENS_PER_CALL,
             "errored",
             "all_done",
@@ -1702,7 +1702,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
 async def test_a_bridged_members_kept_limit_is_replaced_only_within_its_tree(
     limits: list[Limit],
     budget: Budget,
-    caller: list[Limit],
+    caller: int | None,
     sample_tokens: int | None,
     status: str,
     stop_reason: str,
@@ -1734,7 +1734,11 @@ async def test_a_bridged_members_kept_limit_is_replaced_only_within_its_tree(
         raised: LimitExceededError | None
         try:
             with sentinel_solving():
-                _, raised = await run(agent_swarm, "task", limits=caller)
+                # a limit is entered once, so each backend's run makes its own
+                caller_limits: list[Limit] = (
+                    [] if caller is None else [token_limit(caller)]
+                )
+                _, raised = await run(agent_swarm, "task", limits=caller_limits)
         except LimitExceededError as ex:
             raised = ex
         ledger = _ledger()
@@ -1742,6 +1746,63 @@ async def test_a_bridged_members_kept_limit_is_replaced_only_within_its_tree(
     assert ledger.stop_reason == stop_reason
     [line] = ledger.members
     assert line.bridged and line.status == status
+
+
+@agent
+def cost_suspended(inner: Agent) -> Agent:
+    # runs `inner` with cost metering suspended
+    async def execute(state: AgentState) -> AgentState:
+        with suspend_cost_limit():
+            return await inner(state)
+
+    return execute
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "suspended,status", [(False, "member_limit:token"), (True, "stopped")]
+)
+async def test_a_stop_replaces_a_bridged_members_kept_token_error_only_under_cost_suspension(
+    suspended: bool, status: str
+) -> None:
+    # the member's first call crosses its token limit, which the bridge keeps; the
+    # controller then closes the member's lever before the CLI retries. The lever's
+    # cost-tree gate encloses nothing in the token tree, but while cost metering is
+    # suspended the lever raises through its token-tree gate, an ancestor of the
+    # member's token limit, which replaces the kept error
+    replied = anyio.Event()
+    resume = anyio.Event()
+    script = Script()
+
+    async def before_retry() -> None:
+        replied.set()
+        await resume.wait()
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("cli")
+        await replied.wait()
+        control.member("cli").end(origin="test")
+        resume.set()
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    agent_cli = cli(scripted_model(script), retries=1, before_retry=before_retry)
+    stop = await run_swarm(
+        swarm(
+            member(
+                cost_suspended(agent_cli) if suspended else agent_cli,
+                name="cli",
+                bridged=True,
+                limits=[token_limit(TOKENS_PER_CALL // 2)],
+            ),
+            controller=_controller(run_controller, f"limits_test_stop_{uuid4().hex}"),
+            channels=[],
+        )
+    )
+    assert statuses(stop) == {"cli": status}
+    # the retry made no call
+    assert script.calls == 1
 
 
 # what one native compaction of the cli's conversation uses
