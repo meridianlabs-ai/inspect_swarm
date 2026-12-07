@@ -2047,17 +2047,20 @@ async def test_leaderless_stops_when_the_chains_leading_mode_has_its_answer(
 async def test_a_persistent_members_answer_stops_leaderless_as_its_chain_says(
     result: ResultSpec, text: str, reason: str, slow: str
 ) -> None:
+    # slow is still running when p answers: in flight in a call held past the grace when
+    # p's answer stops the swarm, otherwise waiting for p's answer before its call
+    if slow == "cancelled":
+        held = Script(gate=anyio.Event())
+        answers = Script([output(text)], after=held)
+        slow_agent = generator(scripted_model(held), calls=1)
+    else:
+        answers = Script([output(text)])
+        slow_agent = after(["p"], generator(scripted_model(), calls=1), kind="answer")
     sample = await _eval(
         swarm(
             [
-                member(
-                    _react(Script([output(text)]), submit=False),
-                    name="p",
-                    persistent=True,
-                ),
-                member(
-                    generator(scripted_model(Script(delay=0.5)), calls=1), name="slow"
-                ),
+                member(_react(answers, submit=False), name="p", persistent=True),
+                member(slow_agent, name="slow"),
             ],
             controller=leaderless(),
             channels=[],

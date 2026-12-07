@@ -67,7 +67,7 @@ def output(content: str = "ok") -> ModelOutput:
 
 
 class Script:
-    """Scripted mockllm outputs that count calls, take `delay` seconds, and can be held in flight until `gate` is set."""
+    """Scripted mockllm outputs that count calls, take `delay` seconds, and can be held in flight until `gate` is set. With `after`, each call waits, before it counts as started, until `after` has a call in flight."""
 
     def __init__(
         self,
@@ -75,10 +75,12 @@ class Script:
         gate: anyio.Event | None = None,
         respond: Callable[[list[ChatMessage]], ModelOutput] | None = None,
         delay: float = 0,
+        after: "Script | None" = None,
     ) -> None:
         self.outputs = list(outputs)
         self.delay = delay
         self.gate = gate
+        self.after = after
         self.respond = respond
         self.started = 0
         self.calls = 0
@@ -90,6 +92,8 @@ class Script:
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput:
+        while self.after is not None and self.after.started < 1:
+            await anyio.sleep(0)
         self.started += 1
         if self.gate is not None:
             await self.gate.wait()
@@ -230,14 +234,12 @@ def sleeper(seconds: float = 3600.0) -> Agent:
 
 
 @agent
-def after(names: list[str], inner: Agent) -> Agent:
-    """Wait, making no model call, until the named members' `member_result` evidence is in the transcript, then run `inner`."""
+def after(names: list[str], inner: Agent, kind: str = "member_result") -> Agent:
+    """Wait, making no model call, until the named members' `kind` evidence (by default `member_result`) is in the transcript, then run `inner`."""
 
     async def execute(state: AgentState) -> AgentState:
         while True:
-            ended = {
-                e.member for e in swarm_events(current_transcript(), "member_result")
-            }
+            ended = {e.member for e in swarm_events(current_transcript(), kind)}
             if ended >= set(names):
                 return await inner(state)
             await anyio.sleep(0.01)
