@@ -1217,10 +1217,15 @@ async def call_ask(model: Model, suspended: bool) -> ChatMessageTool:
 
 
 @agent
-def asker(model: Model, suspended: bool = False) -> Agent:
-    # its last act is a tool call; it returns normally whatever the tool returned
+def asker(
+    model: Model, suspended: bool = False, release: anyio.Event | None = None
+) -> Agent:
+    # its last act is a tool call; it returns normally whatever the tool returned,
+    # setting `release` once the tool has returned
     async def execute(state: AgentState) -> AgentState:
         state.messages.append(await call_ask(model, suspended))
+        if release is not None:
+            release.set()
         return state
 
     return execute
@@ -1235,9 +1240,14 @@ _CAP_CASES = {
 }
 
 
-def _waiting_sibling() -> Agent:
-    # priced, and still in its call when a stop's short grace ends
-    return generator(scripted_model(Script(delay=0.5), cost=0.0))
+def _waiting_sibling() -> tuple[Agent, anyio.Event, Model]:
+    # a priced sibling whose call is held until the gate is set, so it is still in flight
+    # when a stop's grace ends if nothing sets it, and a $1 model for the call that
+    # reaches the cap, whose calls start only once the sibling's call is in flight
+    gate = anyio.Event()
+    script = Script(gate=gate)
+    model = scripted_model(Script(after=script), cost=1.0)
+    return generator(scripted_model(script, cost=0.0)), gate, model
 
 
 @pytest.mark.anyio
@@ -1250,23 +1260,26 @@ async def test_a_cap_reached_in_a_members_last_tool_call_stops_the_swarm(
     # the tool returns the cap's error as a message and the member returns normally,
     # so only the cap itself can begin the stop
     budget, suspended = _CAP_CASES.get(case, (Budget(), False))
+    capped = case not in ("below the caps", "member limit")
     limits = [token_limit(TOKENS_PER_CALL // 2)] if case == "member limit" else []
+    # uncapped, the sibling is released once the asker's tool has returned
+    sibling, gate, model = _waiting_sibling()
     stop = await run_swarm(
         swarm(
             [
                 member(
-                    asker(scripted_model(cost=1.0), suspended=suspended),
+                    asker(model, suspended, release=None if capped else gate),
                     name="asker",
                     limits=limits,
                 ),
-                member(_waiting_sibling(), name="sibling"),
+                member(sibling, name="sibling"),
             ],
             controller=leaderless(stop="end"),
             channels=[],
             budget=budget,
         )
     )
-    if case in ("below the caps", "member limit"):
+    if not capped:
         assert stop.reason == "all_done"
         assert statuses(stop) == {"asker": "submitted", "sibling": "submitted"}
     else:
@@ -1284,20 +1297,22 @@ async def test_a_cap_reached_in_a_controllers_tool_call_stops_the_swarm(
     case: str,
 ) -> None:
     budget, suspended = _CAP_CASES[case]
-    model = scripted_model(cost=1.0)
     errors: list[str | None] = []
+    sibling, gate, model = _waiting_sibling()
 
     async def run(control: SwarmControl) -> StopReason:
         control.start("sibling")
         reply = await call_ask(model, suspended)
         errors.append(reply.error.type if reply.error is not None else None)
+        if case == "below the caps":
+            gate.set()
         async for _ in control.events():
             pass
         return "all_done"
 
     stop = await run_swarm(
         swarm(
-            member(_waiting_sibling(), name="sibling"),
+            member(sibling, name="sibling"),
             controller=_controller(
                 run, f"limits_test_controller_tool_{case.replace(' ', '_')}"
             ),
