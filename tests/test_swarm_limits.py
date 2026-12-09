@@ -70,7 +70,7 @@ from inspect_swarm import (
     swarm_controller,
     swarm_result,
 )
-from inspect_swarm._budget import SwarmCostNode, SwarmNode
+from inspect_swarm._budget import SwarmCostNode, SwarmNode, SwarmTokenNode
 from inspect_swarm._controller._control import SwarmRun
 from inspect_swarm._evidence import LEDGER_KEY
 from inspect_swarm._ledger import SwarmLedger
@@ -1225,9 +1225,10 @@ def carrier(caught: list[LimitExceededError]) -> Agent:
 
 
 @pytest.mark.anyio
-async def test_the_runtime_removes_a_swarm_leaf_its_wrapper_did_not_own() -> None:
-    # the carrier's wrapper owns neither leaf, so both reach the runtime, which
-    # removes the other member's
+async def test_the_runtime_passes_on_what_a_members_wrapper_did_not_own() -> None:
+    # the carrier's wrapper owns neither leaf, so both reach the runtime, which does
+    # not judge them again: the other member's lever stop propagates with the foreign
+    # error
     caught: list[LimitExceededError] = []
 
     async def run_members(control: SwarmControl) -> StopReason:
@@ -1235,7 +1236,7 @@ async def test_the_runtime_removes_a_swarm_leaf_its_wrapper_did_not_own() -> Non
             control.start(m)
         return "enough"
 
-    with pytest.raises(RuntimeError, match="foreign") as raised:
+    with pytest.raises(ExceptionGroup) as raised:
         await run_swarm(
             swarm(
                 [
@@ -1249,9 +1250,10 @@ async def test_the_runtime_removes_a_swarm_leaf_its_wrapper_did_not_own() -> Non
                 channels=[],
             )
         )
-    assert type(raised.value) is RuntimeError
     [lever_stop] = caught
     assert lever_stop.type == "custom"
+    first, second = _leaves(raised.value)
+    assert first is lever_stop and str(second) == "foreign"
 
 
 @agent
@@ -1442,26 +1444,64 @@ def _expiring_time_limit() -> Generator[Callable[[], None]]:
         yield lambda: set_time_limit(0)
 
 
+async def _reach_an_owned_or_foreign_limit(model: Model, kind: str) -> None:
+    # under a member token limit below one call: reach it alone, stop itself, reach it
+    # and combine it with a stop of itself, run a nested swarm whose call also crosses
+    # that swarm's cost cap, or call under a token limit the agent enters itself, which
+    # no one in the swarm owns
+    match kind:
+        case "member limit":
+            await model.generate("x")
+        case "self stop":
+            raise _self_stop()
+        case "limit and stop":
+            try:
+                await model.generate("x")
+            except LimitExceededError as ex:
+                # its fields are those of its first limit, the member's token limit
+                combined = LimitExceededError(
+                    "token",
+                    value=ex.value,
+                    limit=ex.limit,
+                    message=ex.message,
+                    source=ex.source,
+                    limits=[*ex.limits, _self_stop()],
+                )
+                raise combined from combined.__cause__
+        case "nested swarm":
+            inner = swarm(
+                member(generator(model), name=f"inner_{uuid4().hex[:8]}"),
+                channels=[],
+                budget=Budget(cost=0.5),
+            )
+            await run(inner, "inner task")
+        case _:
+            assert kind == "foreign constituent"
+            with token_limit(1):
+                await model.generate("x")
+
+
 @agent
 def limited_cleanup(
     model: Model,
     owned: list[LimitExceededError],
     expire: Callable[[], None],
-    self_stop: bool = False,
+    kind: str,
+    cleanup_error: bool,
+    where: str,
 ) -> Agent:
-    # reaches its own limit (or stops itself) in one task, still cleaning up when the
-    # sample's time limit cancels it, while another task's cleanup fails
+    # reaches a limit in one task, still cleaning up when the sample's time limit
+    # cancels it, while another task's cleanup fails or not; in the agent's own task
+    # group or in background work the agent starts
     async def execute(state: AgentState) -> AgentState:
         cancelled = anyio.Event()
 
         async def limited() -> None:
             try:
-                if self_stop:
-                    raise _self_stop()
-                await model.generate(state.messages)
+                await _reach_an_owned_or_foreign_limit(model, kind)
             except LimitExceededError as ex:
                 owned.append(ex)
-                # the sample's time limit expires only once the member's is raised
+                # the sample's time limit expires only once the limit is raised
                 expire()
                 raise
             finally:
@@ -1469,16 +1509,24 @@ def limited_cleanup(
                 with anyio.CancelScope(shield=True):
                     await cancelled.wait()
 
-        async def failing_cleanup() -> None:
+        async def other_cleanup() -> None:
             try:
                 await anyio.sleep_forever()
             finally:
                 cancelled.set()
-                raise RuntimeError("cleanup failed")
+                if cleanup_error:
+                    raise RuntimeError("cleanup failed")
 
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(limited)
-            tg.start_soon(failing_cleanup)
+        async def both() -> None:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(limited)
+                tg.start_soon(other_cleanup)
+                await anyio.sleep_forever()
+
+        if where == "foreground":
+            await both()
+        else:
+            background(both)
             await anyio.sleep_forever()
         return state
 
@@ -1486,12 +1534,26 @@ def limited_cleanup(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("self_stop", [False, True])
+@pytest.mark.parametrize(
+    "kind,cleanup_error,where",
+    [
+        ("member limit", True, "foreground"),
+        ("self stop", True, "foreground"),
+        ("limit and stop", True, "foreground"),
+        ("limit and stop", False, "foreground"),
+        ("limit and stop", True, "background"),
+        ("limit and stop", False, "background"),
+        ("nested swarm", True, "foreground"),
+        ("foreign constituent", True, "foreground"),
+    ],
+)
 async def test_a_cancellation_grouped_with_errors_loses_the_swarms_leaves(
-    self_stop: bool,
+    kind: str, cleanup_error: bool, where: str
 ) -> None:
-    # on trio the cancellation stays in the member's group: the runtime removes the
-    # member's limit, and the wrapper the agent's stop of itself
+    # on trio the cancellation stays in the member's group. The member's wrapper
+    # removes the leaves wholly its own (its limit, combined with its stop of itself
+    # or a nested swarm's cap) and the agent's stop of itself, and the runtime passes
+    # the rest on; a limit no one in the swarm owns keeps the whole combined leaf
     owned: list[LimitExceededError] = []
     with pytest.raises(BaseException) as raised:
         # the member ends the sample's time limit; 10 s only bounds a failing run
@@ -1500,19 +1562,86 @@ async def test_a_cancellation_grouped_with_errors_loses_the_swarms_leaves(
                 await swarm(
                     member(
                         limited_cleanup(
-                            scripted_model(), owned, expire, self_stop=self_stop
+                            scripted_model(cost=1.0),
+                            owned,
+                            expire,
+                            kind,
+                            cleanup_error,
+                            where,
                         ),
-                        limits=[] if self_stop else [token_limit(1)],
+                        limits=[]
+                        if kind == "self stop"
+                        else [token_limit(TOKENS_PER_CALL // 2)],
                     ),
                     channels=[],
                     budget=Budget(time=60),
                 )(AgentState(messages=[ChatMessageUser(content="task")]))
-    # the member's limit or stop was raised before the sample's time limit
+    # the limit was raised before the sample's time limit
     [limit] = owned
-    assert (limit.source is None) if self_stop else isinstance(limit.source, SwarmNode)
     leaves = _leaves(raised.value)
-    assert "cleanup failed" in [str(e) for e in leaves]
-    assert all(e is not limit for e in leaves)
+    if cleanup_error:
+        assert "cleanup failed" in [str(e) for e in leaves]
+    else:
+        # the sample's own time limit
+        assert isinstance(raised.value, LimitExceededError)
+        assert raised.value.type == "time"
+    if kind == "foreign constituent":
+        assert limit in leaves
+        assert [type(e.source) for e in limit.limits] == [SwarmTokenNode, _TokenLimit]
+    else:
+        assert all(e is not limit for e in leaves)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("caller", ["controller", "verifier"])
+async def test_a_cancellation_grouped_with_errors_loses_the_caps_leaf(
+    caller: str,
+) -> None:
+    # the controller's or the live verifier's call reaches the swarm's token cap, whose
+    # stop cancels it (the verifier at the hard stop) while its other task's cleanup
+    # fails: its wrapper removes the cap's leaf, and the cleanup error alone reaches
+    # the sample
+    owned: list[LimitExceededError] = []
+
+    async def reach_the_cap() -> None:
+        await limited_cleanup(
+            scripted_model(), owned, lambda: None, "member limit", True, "foreground"
+        )(AgentState(messages=[]))
+
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        await reach_the_cap()
+        return Verdict(passed=True)
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        if caller == "controller":
+            await reach_the_cap()
+        control.start("submitter")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    with pytest.raises(BaseException) as raised:
+        await run_swarm(
+            swarm(
+                member(
+                    generator(scripted_model(), calls=0, answer="42"),
+                    name="submitter",
+                ),
+                controller=_controller(
+                    run_controller, f"limits_test_grouped_{uuid4().hex[:8]}"
+                ),
+                channels=[],
+                # the stop cancels a live verifier once its grace has run out
+                budget=Budget(tokens=TOKENS_PER_CALL // 2, grace=0.05),
+                result=answer_result(verifier=verifier)
+                if caller == "verifier"
+                else None,
+            )
+        )
+    [cap] = owned
+    assert isinstance(cap.source, SwarmNode)
+    leaves = _leaves(raised.value)
+    assert [str(e) for e in leaves] == ["cleanup failed"]
 
 
 def test_the_swarms_messages_stay_within_a_small_sample_message_limit(

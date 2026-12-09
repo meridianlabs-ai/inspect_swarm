@@ -624,6 +624,8 @@ async def _run_member(
             try:
                 async with owner:
                     foreign: BaseException | None = None
+                    # on trio, what is left of a cancellation grouped with errors
+                    grouped: BaseException | None = None
                     try:
                         agent = build_member(record)
                         if record.persistent and record.factory is not None:
@@ -683,6 +685,17 @@ async def _run_member(
                                 status = "submitted"
                         else:
                             own = foreign
+                    except BaseExceptionGroup as ex:
+                        # on trio, a cancellation grouped with the errors that ended
+                        # the agent: the member's own leaves leave it here, as above,
+                        # and the rest, the cancellation with any foreign error, is
+                        # raised; the runtime passes it on as it is
+                        _, _, grouped = classify_errors(
+                            ex, caps, nodes, marker, stops=True
+                        )
+                        assert grouped is not None
+                    if grouped is not None:
+                        raise grouped
                     if called and gate.unsupervised() and (returned or own is not None):
                         # its result is never an answer, so an unsupervised run cannot
                         # pass as a supervised one

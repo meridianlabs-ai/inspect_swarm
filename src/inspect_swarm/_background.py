@@ -68,12 +68,12 @@ def cancellation(error: BaseException) -> bool:
 
 # The owner of one member's background work: the target of inspect_ai's
 # background_target while the member runs, entered once. Leaving it cancels the tasks
-# still running and waits for them. A task that raises a bare limit error that is wholly
-# the member's (`owns()`, over `contain`: the member's nodes and the swarm's caps, with
-# any stop of itself combined in it), or a sourceless custom limit error, which the task
-# raised to stop itself, ends alone; any
-# other error from a task cancels the block and the other tasks and is raised from it,
-# as from the sample's task group.
+# still running and waits for them. A task that raises a limit error that is wholly the
+# member's (`owns()`, over `contain`: the member's nodes and the swarm's caps, with any
+# stop of itself combined in it), or a sourceless custom limit error, which the task
+# raised to stop itself, ends alone; a group loses such leaves first. Any other error
+# from a task, or what is left of a group, cancels the block and the other tasks and is
+# raised from it, as from the sample's task group.
 class MemberBackground:
     def __init__(
         self,
@@ -170,6 +170,8 @@ class MemberBackground:
         func: Callable[..., Coroutine[Any, Any, Any]],
         args: tuple[Any, ...],
     ) -> None:
+        # what is left of grouped errors once the member's own leaves end here
+        remainder: BaseException | None = None
         try:
             await func(*args)
         except anyio.get_cancelled_exc_class():
@@ -182,11 +184,24 @@ class MemberBackground:
                 self._member.fatal()
                 raise
         except BaseException as ex:
-            if not cancellation(ex):
+            if not isinstance(ex, BaseExceptionGroup):
+                if not cancellation(ex):
+                    self._member.fatal()
+                raise
+            # grouped errors, with a cancellation on trio: the member's own leaves end
+            # here, as a bare one does, and the rest is raised
+            _, rest = cast(BaseExceptionGroup[BaseException], ex).split(
+                lambda e: (
+                    self_stop(e) or owns(e, self._contain, self._marker, stops=True)
+                )
+            )
+            if rest is None:
+                return
+            if not cancellation(rest):
                 # it ends the member and the swarm; the runtime learns of it before the
                 # owner cancels and waits for the other tasks
                 self._member.fatal()
-            raise
+            remainder = rest
         finally:
             self.running -= 1
             self._member.background_running -= 1
@@ -196,3 +211,5 @@ class MemberBackground:
             if self._member.background_running == 0 and self._bus is not None:
                 # the member may now be waiting, and so may every member
                 self._bus.recheck()
+        if remainder is not None:
+            raise remainder
