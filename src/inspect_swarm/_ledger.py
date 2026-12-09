@@ -180,7 +180,7 @@ class SwarmLedger(BaseModel):
     """Models in `sample_delta` with tokens but no cost."""
 
     native_compaction_classes: list[str]
-    """The `ModelAPI` classes that override `compact()`, among those of the models the swarm's generations used. Native compaction emits no event, so the ledger cannot count its calls."""
+    """The `ModelAPI` classes that override `compact()`, among those of the models the swarm's generations used. Native compaction emits model events, but the ledger still marks the totals incomplete whenever this list is nonempty."""
 
     overshoot: dict[str, float]
     """How far usage at the end went past each cap, keyed by `cost`, `tokens` and `time`. Only kinds over their cap appear."""
@@ -642,8 +642,9 @@ def count_call(calls: Calls, call: CallRecord) -> None:
 
 
 # The ModelAPI classes that override compact(), among those of the models that made
-# the generations. Native compaction emits no event, so only the capability can be
-# checked; a model that compacted without generating is not seen.
+# the generations. Native compaction emits model events, but the ledger keeps this
+# capability check and marks the totals incomplete for any class found; a model that
+# compacted without generating is not seen.
 def native_compaction_classes(generations: Sequence[CollectedGeneration]) -> set[str]:
     found: set[str] = set()
     for generation in generations:

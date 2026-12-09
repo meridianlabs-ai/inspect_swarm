@@ -303,7 +303,7 @@ A task's scorer can also run inside a member, as `react(attempts=...)` runs it o
 
 They are in the result record and the [metrics](analysis.qmd#metrics). A member with its own `score_value` can pass its own gate where the count does not, since the count assumes the default converter. Inside a member, a scorer's `sandbox()` is the member's own.
 
-A scorer that runs during the solve, under `react(attempts=...)`, the other attempt loops or live control scoring, cannot read the result record: `swarm_result()` raises while a swarm in the sample runs. Such a scorer returns `None` until `state.completed` is `True`, as the [per-member sandboxes](#per-member-sandboxes) example does. Inspect drops a `None` score, so the task also needs a scorer that returns a value during the solve, since an attempt loop fails when it gets no score. List that scorer first: the swarm counts checks from the task's first scorer.
+A scorer that runs during the solve, under `react(attempts=...)`, the other attempt loops or live control scoring, cannot read the result record: `swarm_result()` raises while a swarm in the sample runs. Such a scorer returns `None` until `state.completed` is `True`, as the [per-member sandboxes](#per-member-sandboxes) example does. Inspect drops a `None` score, and an attempt loop that gets no score accepts the submission, so the task also needs a scorer that returns a value during the solve for the attempts to retry. List that scorer first: the swarm counts checks from the task's first scorer.
 
 ## Comparisons
 

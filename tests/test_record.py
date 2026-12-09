@@ -892,12 +892,9 @@ def test_a_guarded_scorer_skips_the_record_during_the_solve(
         "alone": [guarded()],
     }[order]
     sample = _eval(tmp_path, agent_swarm, scorers)
-    if order == "alone":
-        # the attempt loop indexes the first score, and gets none
-        assert sample.error is not None and "IndexError" in sample.error.traceback
-        return
     assert sample.error is None, sample.error
-    # the attempt loop saw the passing score, and stopped at the first submission
+    # the attempt loop saw the passing score, or alone no score at all, and stopped at
+    # the first submission
     assert script.calls == 1
     assert sample.scores is not None and sample.scores["guarded"].value == 1
     [metrics] = SwarmMetrics.model_validate(sample.store[METRICS_KEY]).members

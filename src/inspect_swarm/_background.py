@@ -8,19 +8,52 @@ from anyio.abc import TaskGroup
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai.util import Limit, LimitExceededError
 from inspect_ai.util._background import BackgroundTarget, background_target
+from inspect_ai.util._limit import entered_inside
 
-from ._budget import MemberContext
+from ._budget import MemberContext, SwarmNode, SwarmTimeNode
 
 PosArgsT = TypeVarTuple("PosArgsT")
 
 
-# an error an agent raised to stop itself: a sourceless custom limit; here so that the
-# member wrapper and the owner share it
+# an error an agent raised to stop itself: a sourceless custom limit, every one of them
+# when the error combines several; here so that the member wrapper and the owner share it
 def self_stop(error: BaseException) -> bool:
+    return isinstance(error, LimitExceededError) and all(
+        _stops_itself(limit) for limit in error.limits
+    )
+
+
+def _stops_itself(limit: LimitExceededError) -> bool:
+    return limit.type == "custom" and limit.source is None
+
+
+# Whether a limit error is wholly its owner's: its first limit, the one its `source`
+# reports, is one of `nodes`, and so is each of its other limits, or is a nested swarm's
+# node (a swarm node entered inside the owner, the scope with `marker`), or, with
+# `stops`, is a member's stop of itself. A combined error that also holds any other
+# limit, such as one agent code entered itself, must reach that limit's owner.
+def owns(
+    error: BaseException,
+    nodes: Sequence[Limit],
+    marker: object | None,
+    stops: bool = False,
+) -> bool:
+    def own(limit: Limit | None) -> bool:
+        return any(limit is node for node in nodes)
+
     return (
         isinstance(error, LimitExceededError)
-        and error.type == "custom"
-        and error.source is None
+        and own(error.source)
+        and all(
+            own(limit.source)
+            or (
+                marker is not None
+                and isinstance(limit.source, SwarmNode | SwarmTimeNode)
+                and entered_inside(limit.source, marker)
+            )
+            or (stops and _stops_itself(limit))
+            for limit in error.limits
+        )
     )
 
 
@@ -35,13 +68,19 @@ def cancellation(error: BaseException) -> bool:
 
 # The owner of one member's background work: the target of inspect_ai's
 # background_target while the member runs, entered once. Leaving it cancels the tasks
-# still running and waits for them. A task that raises a bare limit error from one of
-# `contain` (the member's nodes and the swarm's caps), or a sourceless custom limit
-# error, which the task raised to stop itself, ends alone; any other error from
-# a task cancels the block and the other tasks and is raised from it, as from the
-# sample's task group.
+# still running and waits for them. A task that raises a limit error that is wholly the
+# member's (`owns()`, over `contain`: the member's nodes and the swarm's caps, with any
+# stop of itself combined in it), or a sourceless custom limit error, which the task
+# raised to stop itself, ends alone; a group loses such leaves first. Any other error
+# from a task, or what is left of a group, cancels the block and the other tasks and is
+# raised from it, as from the sample's task group.
 class MemberBackground:
-    def __init__(self, member: MemberContext, contain: Sequence[Limit]) -> None:
+    def __init__(
+        self,
+        member: MemberContext,
+        contain: Sequence[Limit],
+        marker: object | None = None,
+    ) -> None:
         # deferred: the bus imports the runtime, which imports this module
         from ._bus._bus import current_bus
 
@@ -50,6 +89,9 @@ class MemberBackground:
         # when a nested swarm's controller starts it
         self._bus = current_bus.get()
         self._contain = list(contain)
+        # the member's limit scope, which the limits entered inside it record; None
+        # counts none of them as the member's
+        self._marker = marker
         # tasks background() has started in this owner
         self.started = 0
         # of those, not finished
@@ -128,6 +170,8 @@ class MemberBackground:
         func: Callable[..., Coroutine[Any, Any, Any]],
         args: tuple[Any, ...],
     ) -> None:
+        # what is left of grouped errors once the member's own leaves end here
+        remainder: BaseException | None = None
         try:
             await func(*args)
         except anyio.get_cancelled_exc_class():
@@ -136,15 +180,31 @@ class MemberBackground:
             self.cancelled += 1
             raise
         except LimitExceededError as ex:
-            if not (self_stop(ex) or any(ex.source is node for node in self._contain)):
+            if not (self_stop(ex) or owns(ex, self._contain, self._marker, stops=True)):
                 self._member.fatal()
                 raise
         except BaseException as ex:
-            if not cancellation(ex):
+            if not isinstance(ex, BaseExceptionGroup):
+                if not cancellation(ex):
+                    self._member.fatal()
+                raise
+            # grouped errors, with a cancellation on trio: the member's own leaves end
+            # here, as a bare one does, and the rest is raised
+            _, rest = cast(BaseExceptionGroup[BaseException], ex).split(
+                lambda e: (
+                    self_stop(e) or owns(e, self._contain, self._marker, stops=True)
+                )
+            )
+            if rest is None:
+                return
+            if cancellation(rest):
+                # a cancellation left alone, counted as a bare one is
+                self.cancelled += 1
+            else:
                 # it ends the member and the swarm; the runtime learns of it before the
                 # owner cancels and waits for the other tasks
                 self._member.fatal()
-            raise
+            remainder = rest
         finally:
             self.running -= 1
             self._member.background_running -= 1
@@ -154,3 +214,5 @@ class MemberBackground:
             if self._member.background_running == 0 and self._bus is not None:
                 # the member may now be waiting, and so may every member
                 self._bus.recheck()
+        if remainder is not None:
+            raise remainder

@@ -15,7 +15,7 @@ classifiers = [
     "Development Status :: 3 - Alpha",
 ]
 dependencies = [
-    "inspect-ai>=0.3.295",
+    "inspect-ai>=0.3.296",
     # imported directly; inspect-ai depends on them too, but a transitive
     # dependency is not a promise; `TaskInfo.has_pending_cancellation()` needs a
     # recent anyio, and inspect-ai already requires this one
