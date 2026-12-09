@@ -1843,8 +1843,10 @@ def _exhaustion(error: BaseException | None) -> str | None:
             limits.working,
             limits.time,
         ]
-        # the error's first limit, as Inspect reports a combined error: a sample limit
-        # is entered before any swarm node, so it comes first in the error that holds it
+        # the error's first limit, as Inspect reports a combined error: a sample token,
+        # cost, turn or message limit is entered before any swarm node, so it comes first
+        # in the error that holds it. Time and working limits have no entry order, but
+        # they end the sample by cancellation, which _sample_cause() reads
         limit = first_limit(error, roots)
         if limit is not None:
             return f"sample_limit:{limit.type}"

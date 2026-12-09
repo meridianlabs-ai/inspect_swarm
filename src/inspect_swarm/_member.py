@@ -613,7 +613,8 @@ async def _run_member(
             member_identity(identity),
             context.scope,
             # the limits entered inside the member, its background work's included,
-            # record it, so that a limit error that also holds one is still the member's
+            # record it, so that a limit error that also holds a nested swarm's node is
+            # still the member's
             limit_scope_marker() as marker,
         ):
             # inside the member's scopes, so the hard stop cancels its background work

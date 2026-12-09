@@ -878,6 +878,59 @@ async def test_a_combined_limit_error_holding_a_limit_the_member_does_not_own_pr
     assert [m.status for m in ledger.members] == ["errored"]
 
 
+@agent
+def limits_its_call(model: Model, inner: Limit, where: str) -> Agent:
+    # agent code that limits one model call itself and does not catch the limit's
+    # error, in its own loop or in background work it starts and waits for
+    async def execute(state: AgentState) -> AgentState:
+        done = anyio.Event()
+
+        async def call() -> None:
+            try:
+                with inner:
+                    await model.generate("x")
+            finally:
+                done.set()
+
+        if where == "foreground":
+            await call()
+        else:
+            background(call)
+            await done.wait()
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["foreground", "background"])
+@pytest.mark.parametrize("member_limit", [False, True])
+async def test_a_limit_agent_code_enters_itself_is_foreign_even_behind_a_member_limit(
+    where: str, member_limit: bool
+) -> None:
+    # the $1, 50-token call crosses the agent's own token limit and, when the member
+    # has one, the member's cost limit, which leads the combined error. The agent's
+    # limit is no node of the swarm's, so the whole error reaches the sample
+    inner = token_limit(1)
+    async with sample():
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                member(
+                    limits_its_call(scripted_model(cost=1.0), inner, where),
+                    limits=[cost_limit(0.5)] if member_limit else [],
+                ),
+                channels=[],
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    if member_limit:
+        first, second = raised.value.limits
+        assert (first.type, second.type) == ("cost", "token")
+        assert second.source is inner
+    else:
+        assert raised.value.source is inner
+    assert [m.status for m in ledger.members] == ["errored"]
+
+
 @tool
 def ask_and_stop(model: Model) -> Tool:
     async def execute() -> str:
@@ -948,37 +1001,68 @@ async def test_a_members_limit_combined_with_a_stop_of_itself_is_the_members(
 
 
 @agent
-def runs_a_swarm(inner: Agent) -> Agent:
+def runs_a_swarm(inner: Agent, where: str, log: list[str]) -> Agent:
+    # runs the inner swarm in its own loop, or in background work beside a sibling task
+    # that waits for it to end; the agent then goes on
     async def execute(state: AgentState) -> AgentState:
-        await run(inner, "inner task")
+        if where == "foreground":
+            await run(inner, "inner task")
+            log.append("agent continued")
+            return state
+        ended = anyio.Event()
+        sibling_done = anyio.Event()
+
+        async def nested() -> None:
+            try:
+                await run(inner, "inner task")
+            finally:
+                ended.set()
+
+        async def sibling() -> None:
+            await ended.wait()
+            log.append("sibling finished")
+            sibling_done.set()
+
+        background(nested)
+        background(sibling)
+        await sibling_done.wait()
+        log.append("agent continued")
         return state
 
     return execute
 
 
 @pytest.mark.anyio
-async def test_a_combined_limit_error_holding_a_nested_swarms_cap_is_the_outer_members() -> (
-    None
-):
+@pytest.mark.parametrize("where", ["foreground", "background"])
+async def test_a_combined_limit_error_holding_a_nested_swarms_cap_is_the_outer_members(
+    where: str,
+) -> None:
     # one call crosses the outer member's token limit and the inner swarm's cost cap,
     # entered inside the outer member. The inner swarm does not own the outer member's
-    # limit, so its member fails; the outer member owns both, and ends on its own limit
+    # limit, so its member fails; the outer member owns both, and ends on its own limit,
+    # or its background task ends alone while its sibling and the agent go on
     inner = swarm(
         member(generator(scripted_model(cost=1.0)), name="inner"),
         channels=[],
         budget=Budget(cost=0.5),
     )
+    log: list[str] = []
     stop = await run_swarm(
         swarm(
             member(
-                runs_a_swarm(inner),
+                runs_a_swarm(inner, where, log),
                 name="outer",
                 limits=[token_limit(TOKENS_PER_CALL // 2)],
             ),
             channels=[],
         )
     )
-    assert statuses(stop) == {"outer": "member_limit:token"}
+    if where == "foreground":
+        assert statuses(stop) == {"outer": "member_limit:token"}
+        assert log == []
+    else:
+        assert statuses(stop) == {"outer": "submitted"}
+        assert log == ["sibling finished", "agent continued"]
 
 
 # ---------------------------------------------------------------------------

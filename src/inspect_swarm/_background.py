@@ -10,7 +10,7 @@ from inspect_ai.util import Limit, LimitExceededError
 from inspect_ai.util._background import BackgroundTarget, background_target
 from inspect_ai.util._limit import entered_inside
 
-from ._budget import MemberContext
+from ._budget import MemberContext, SwarmNode, SwarmTimeNode
 
 PosArgsT = TypeVarTuple("PosArgsT")
 
@@ -28,10 +28,10 @@ def _stops_itself(limit: LimitExceededError) -> bool:
 
 
 # Whether a limit error is wholly its owner's: its first limit, the one its `source`
-# reports, is one of `nodes`, and so is each of its other limits, or was entered inside
-# the owner (the scope with `marker`), as a nested swarm's nodes are, or, with `stops`,
-# is a member's stop of itself. A combined error that also holds any other limit must
-# reach that limit's owner.
+# reports, is one of `nodes`, and so is each of its other limits, or is a nested swarm's
+# node (a swarm node entered inside the owner, the scope with `marker`), or, with
+# `stops`, is a member's stop of itself. A combined error that also holds any other
+# limit, such as one agent code entered itself, must reach that limit's owner.
 def owns(
     error: BaseException,
     nodes: Sequence[Limit],
@@ -48,7 +48,7 @@ def owns(
             own(limit.source)
             or (
                 marker is not None
-                and limit.source is not None
+                and isinstance(limit.source, SwarmNode | SwarmTimeNode)
                 and entered_inside(limit.source, marker)
             )
             or (stops and _stops_itself(limit))
