@@ -1592,6 +1592,50 @@ async def test_a_cancellation_grouped_with_errors_loses_the_swarms_leaves(
         assert all(e is not limit for e in leaves)
 
 
+@agent
+def leaves_work_that_stops_itself() -> Agent:
+    # submits while its background work runs a task group whose child stops itself as
+    # the drain cancels it
+    async def execute(state: AgentState) -> AgentState:
+        async def stops_when_cancelled() -> None:
+            try:
+                await anyio.sleep_forever()
+            finally:
+                raise _self_stop()
+
+        async def work() -> None:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(stops_when_cancelled)
+                await anyio.sleep_forever()
+
+        background(work)
+        state.output = ModelOutput.from_content("mockllm", "answer")
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+async def test_background_work_cancelled_beside_its_stop_of_itself_is_counted(
+    anyio_backend: str,
+) -> None:
+    # the drain cancels the work, and the owner removes the child's stop of itself
+    # from the work's group. Trio keeps the cancellation beside it, which is counted,
+    # so the totals are not complete; asyncio's group holds the stop alone
+    async with sample():
+        await swarm(
+            member(leaves_work_that_stops_itself()),
+            channels=[],
+            budget=Budget(grace=0.01),
+        )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    [line] = ledger.members
+    assert line.status == "submitted"
+    cancelled = 1 if anyio_backend == "trio" else 0
+    assert (line.background_started, line.background_cancelled) == (1, cancelled)
+    assert ledger.total_complete is (cancelled == 0)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("caller", ["controller", "verifier"])
 async def test_a_cancellation_grouped_with_errors_loses_the_caps_leaf(

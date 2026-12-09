@@ -197,7 +197,10 @@ class MemberBackground:
             )
             if rest is None:
                 return
-            if not cancellation(rest):
+            if cancellation(rest):
+                # a cancellation left alone, counted as a bare one is
+                self.cancelled += 1
+            else:
                 # it ends the member and the swarm; the runtime learns of it before the
                 # owner cancels and waits for the other tasks
                 self._member.fatal()
