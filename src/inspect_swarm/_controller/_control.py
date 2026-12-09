@@ -20,6 +20,7 @@ from inspect_ai.util import Limit, current_span_id, sample_limits
 from inspect_ai.util._checkpoint.checkpointer_noop import (
     _NoopCheckpointer,  # pyright: ignore[reportPrivateUsage]
 )
+from inspect_ai.util._limit import limit_scope_marker
 from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
@@ -680,6 +681,10 @@ class SwarmRun:
         self._controller_scope = anyio.CancelScope()
         self._members_tg: TaskGroup | None = None
         self._runtime_tg: TaskGroup | None = None
+        # the scope of the limits entered while the swarm runs, so that a limit error
+        # from the controller or the verifier that also holds a nested swarm's node is
+        # still the swarm's
+        self._marker: object | None = None
         # set when the supervisor returns or is cancelled
         self._supervisor_ended = False
         # set as an error from a member or the controller leaves it, ending the swarm
@@ -895,7 +900,12 @@ class SwarmRun:
             unlisten = _listen(self._report)
             # first: spans inside the swarm, members' included, log no StoreEvent;
             # the swarm's span, entered before, logs the net change
-            with suspend_store_events(), ExitStack() as meter:
+            with (
+                suspend_store_events(),
+                limit_scope_marker() as marker,
+                ExitStack() as meter,
+            ):
+                self._marker = marker
                 for node in self._swarm_meter.nodes:
                     meter.enter_context(node)
                 try:
@@ -938,7 +948,7 @@ class SwarmRun:
                     # reaches the runner as the sample's limit; a cancellation stays,
                     # and skips the final step. Only the swarm's own leaves would leave
                     # nothing to raise.
-                    _, _, error = classify_errors(ex, self._nodes(), [])
+                    _, _, error = classify_errors(ex, self._nodes(), [], self._marker)
                 if error is None and self._isolation is not None:
                     await self._census(self._isolation)
                 if error is None:
@@ -1236,7 +1246,9 @@ class SwarmRun:
                 # the stop is under way
                 return
             # a cap began the swarm's stop when it was reached
-            _, _, foreign = classify_errors(rest, self._caps, self._runtime_lever.nodes)
+            _, _, foreign = classify_errors(
+                rest, self._caps, self._runtime_lever.nodes, self._marker
+            )
             if foreign is not None:
                 raise foreign
             return
@@ -1514,7 +1526,7 @@ class SwarmRun:
         if error is not None:
             # the lever closed by the stop, or a reached cap, refused its model call
             _, _, foreign = classify_errors(
-                error, self._caps, self._runtime_lever.nodes
+                error, self._caps, self._runtime_lever.nodes, self._marker
             )
             if foreign is not None:
                 raise foreign

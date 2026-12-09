@@ -62,6 +62,8 @@ from inspect_swarm import (
     Controller,
     StopReason,
     SwarmControl,
+    Verdict,
+    answer_result,
     leaderless,
     member,
     swarm,
@@ -84,6 +86,7 @@ from .swarm_runtime import (
     scripted_model,
     sleeper,
     statuses,
+    swarm_events,
 )
 from .test_budget import _written_ledger
 
@@ -1063,6 +1066,88 @@ async def test_a_combined_limit_error_holding_a_nested_swarms_cap_is_the_outer_m
     else:
         assert statuses(stop) == {"outer": "submitted"}
         assert log == ["sibling finished", "agent continued"]
+
+
+async def _crosses_the_cap(case: str) -> None:
+    # one 50-token, $1 call that crosses the outer swarm's 25-token cap together with a
+    # nested swarm's $0.50 cap or a token limit the code enters itself, or a call that
+    # reaches the cap and whose error the code combines with a stop of itself, as a
+    # tool call's reduction would
+    model = scripted_model(cost=1.0)
+    match case:
+        case "nested swarm":
+            inner = swarm(
+                member(generator(model), name=f"inner_{uuid4().hex[:8]}"),
+                channels=[],
+                budget=Budget(cost=0.5),
+            )
+            await run(inner, "inner task")
+        case "own limit":
+            with token_limit(1):
+                await model.generate("x")
+        case _:
+            assert case == "stop of itself"
+            try:
+                await model.generate("x")
+            except LimitExceededError as ex:
+                stop = LimitExceededError("custom", value=1, limit=1)
+                # its fields are those of its first limit, the token cap
+                combined = LimitExceededError(
+                    "token",
+                    value=ex.value,
+                    limit=ex.limit,
+                    message=ex.message,
+                    source=ex.source,
+                    limits=[*ex.limits, stop],
+                )
+                raise combined from combined.__cause__
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("caller", ["controller", "verifier"])
+@pytest.mark.parametrize("case", ["nested swarm", "own limit", "stop of itself"])
+async def test_a_controller_or_verifier_owns_a_combined_cap_error_only_with_a_nested_swarm(
+    caller: str, case: str
+) -> None:
+    # the outer cap leads each combined error, with the runtime lever the cap's stop
+    # closed. With a nested swarm's cap, entered inside the swarm, the error is the
+    # swarm's and the swarm stops on its cap; a limit the code entered itself, or its
+    # stop of itself, is no one's in the swarm, so the whole error reaches the sample
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        await _crosses_the_cap(case)
+        return Verdict(passed=True)
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        if caller == "controller":
+            await _crosses_the_cap(case)
+        control.start("submitter")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    outer = swarm(
+        member(generator(scripted_model(), calls=0, answer="42"), name="submitter"),
+        controller=_controller(
+            run_controller, f"limits_test_{caller}_{uuid4().hex[:8]}"
+        ),
+        channels=[],
+        budget=Budget(tokens=TOKENS_PER_CALL // 2),
+        result=answer_result(verifier=verifier) if caller == "verifier" else None,
+    )
+    if case == "nested swarm":
+        async with sample() as transcript:
+            await run(outer, "task")
+        # the final verification, outside the cap, runs the nested swarm again, which
+        # ends first
+        assert swarm_events(transcript, "final")[-1].data["stop_reason"] == "swarm_cap"
+        return
+    with pytest.raises(LimitExceededError) as raised:
+        await run_swarm(outer)
+    cap, lever, other = raised.value.limits
+    assert (cap.type, lever.type) == ("token", "custom")
+    assert isinstance(cap.source, SwarmNode) and isinstance(lever.source, SwarmNode)
+    assert other.type == ("token" if case == "own limit" else "custom")
+    assert other.source is None or not isinstance(other.source, SwarmNode)
 
 
 # ---------------------------------------------------------------------------

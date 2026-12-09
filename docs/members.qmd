@@ -99,7 +99,7 @@ The swarm does not change text you give the member yourself: the sample input, a
 
 ## Limits
 
-`limits` takes token, cost, turn, message and time limits for that member alone. Working limits are refused. A member that reaches one ends with status `member_limit:<type>`, and the others continue. The swarm's own caps are set with `budget=` ([Budgets](budget.qmd)).
+`limits` takes token, cost, turn, message and time limits for that member alone. Working limits are refused. A member that reaches one ends with status `member_limit:<type>`, and the others continue. If the same error also holds a sample limit or a limit entered by the agent's own code, it propagates as a whole. The member ends `errored` and the swarm fails, including when the extra limit belongs to a subagent. The swarm's own caps are set with `budget=` ([Budgets](budget.qmd)).
 
 A member time limit does not run while the member is held at a turn boundary by a controller's callbacks ([Controllers](controllers.qmd#boundary-callbacks)): it counts only the time the member was not held. A member whose time limit ran out before it reached the boundary ends `member_limit:time` there, without being held.
 
