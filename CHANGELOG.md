@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.5](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.4...0.4.5) (2026-12-09)
+
+
+### Features
+
+* automatic message injection ([#250](https://github.com/meridianlabs-ai/inspect_swarm/issues/250)) ([2982e2e](https://github.com/meridianlabs-ai/inspect_swarm/commit/2982e2e47b54a31100824a30a8a1d779dfad9979))
+
+
+### Bug Fixes
+
+* adapt to Inspect's limit ownership in 0.3.296 ([#265](https://github.com/meridianlabs-ai/inspect_swarm/issues/265)) ([cfad44a](https://github.com/meridianlabs-ai/inspect_swarm/commit/cfad44aa880b3ed74d4eef5ca5f4fac2dc047e1a))
+* keep peer messages unread when asyncio cancels a member before injection ([#252](https://github.com/meridianlabs-ai/inspect_swarm/issues/252)) ([e63c51f](https://github.com/meridianlabs-ai/inspect_swarm/commit/e63c51f3acd9b7c8ab7762522899050fd44e89e7))
+* raise the inspect-ai floor to 0.3.295 and drop the sample-first gate ([#249](https://github.com/meridianlabs-ai/inspect_swarm/issues/249)) ([a78d7d5](https://github.com/meridianlabs-ai/inspect_swarm/commit/a78d7d5dac5fb2f8604547a44748523be5fccd9b))
+
 ## [0.4.4](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.3...0.4.4) (2026-12-01)
 
 
