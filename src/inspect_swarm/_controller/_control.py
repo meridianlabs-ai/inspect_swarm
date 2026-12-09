@@ -383,9 +383,9 @@ class _Stopping(RuntimeError):
     pass
 
 
-def _without_refusals(error: Exception) -> Exception | None:
-    if isinstance(error, ExceptionGroup):
-        return cast(ExceptionGroup[Exception], error).split(_Stopping)[1]
+def _without_refusals(error: BaseException) -> BaseException | None:
+    if isinstance(error, BaseExceptionGroup):
+        return cast(BaseExceptionGroup[BaseException], error).split(_Stopping)[1]
     return None if isinstance(error, _Stopping) else error
 
 
@@ -1241,11 +1241,14 @@ class SwarmRun:
             except Exception as ex:
                 error = ex
             except BaseExceptionGroup as ex:
-                # on trio, a cancellation grouped with errors: the runtime's own leaves
-                # leave it here, and the rest is raised inside the controller's scope,
-                # which absorbs its own cancellation
+                # on trio, a cancellation grouped with errors: the stop's refusals and
+                # the runtime's own leaves leave it here, as below, and the rest is
+                # raised inside the controller's scope, which absorbs its own
+                # cancellation
+                rest = _without_refusals(ex)
+                assert rest is not None
                 _, _, grouped = classify_errors(
-                    ex, self._caps, self._runtime_lever.nodes, self._marker
+                    rest, self._caps, self._runtime_lever.nodes, self._marker
                 )
                 assert grouped is not None
             if grouped is not None:

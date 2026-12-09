@@ -1544,7 +1544,9 @@ def limited_cleanup(
         ("limit and stop", True, "background"),
         ("limit and stop", False, "background"),
         ("nested swarm", True, "foreground"),
+        ("nested swarm", True, "background"),
         ("foreign constituent", True, "foreground"),
+        ("foreign constituent", True, "background"),
     ],
 )
 async def test_a_cancellation_grouped_with_errors_loses_the_swarms_leaves(
@@ -1590,6 +1592,55 @@ async def test_a_cancellation_grouped_with_errors_loses_the_swarms_leaves(
         assert [type(e.source) for e in limit.limits] == [SwarmTokenNode, _TokenLimit]
     else:
         assert all(e is not limit for e in leaves)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_error", [False, True])
+async def test_a_controllers_refused_start_grouped_with_the_caps_error_ends_with_the_stop(
+    cleanup_error: bool,
+) -> None:
+    # the controller's call reaches the token cap, whose stop cancels the controller's
+    # task group: one task's cleanup calls start(), refused as the stop has begun, and
+    # another's cleanup fails or not. The refusal and the cap's leaf leave the
+    # controller's error, on trio grouped with the cancellation too; a cleanup error
+    # still reaches the sample
+    model = scripted_model()
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        async def start_when_cancelled() -> None:
+            try:
+                await anyio.sleep_forever()
+            finally:
+                control.start("idle")
+
+        async def cleanup() -> None:
+            try:
+                await anyio.sleep_forever()
+            finally:
+                if cleanup_error:
+                    raise RuntimeError("cleanup failed")
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(start_when_cancelled)
+            tg.start_soon(cleanup)
+            await model.generate("plan")
+        return "all_done"
+
+    outer = swarm(
+        member(generator(scripted_model()), name="idle"),
+        controller=_controller(
+            run_controller, f"limits_test_refused_{uuid4().hex[:8]}"
+        ),
+        channels=[],
+        budget=Budget(tokens=TOKENS_PER_CALL // 2),
+    )
+    if not cleanup_error:
+        stop = await run_swarm(outer)
+        assert stop.reason == "swarm_cap"
+        return
+    with pytest.raises(BaseException) as raised:
+        await run_swarm(outer)
+    assert [str(e) for e in _leaves(raised.value)] == ["cleanup failed"]
 
 
 @agent
