@@ -318,12 +318,10 @@ def _generate_in_task_group(model: Model) -> Agent:
 
 
 @pytest.mark.anyio
-async def test_pinned_grouped_owned_limit_error_escapes_run() -> None:
+async def test_pinned_run_returns_its_own_limit_error_from_a_task_group() -> None:
     owned = token_limit(0)
-    with pytest.raises(ExceptionGroup) as raised:
-        await run(_generate_in_task_group(_model()), "go", limits=[owned])
-    [leaf] = raised.value.exceptions
-    assert isinstance(leaf, LimitExceededError) and leaf.source is owned
+    _, error = await run(_generate_in_task_group(_model()), "go", limits=[owned])
+    assert error is not None and error.source is owned
 
 
 def test_pinned_limit_cannot_be_entered_twice() -> None:
@@ -362,7 +360,7 @@ def _tool_loop(model: Model, tools: list[Tool]) -> Agent:
 
 
 @pytest.mark.anyio
-async def test_pinned_limit_in_tool_becomes_tool_error_then_raises_at_next_generate(
+async def test_pinned_limit_in_tool_leaves_the_tool_call(
     fresh_transcript: Transcript,
 ) -> None:
     member_outputs = _Outputs([ModelOutput.for_tool_call("mockllm", "ask_model", {})])
@@ -377,8 +375,9 @@ async def test_pinned_limit_in_tool_becomes_tool_error_then_raises_at_next_gener
             await member(AgentState(messages=[ChatMessageUser(content="go")]))
     assert raised.value.source is node
     [tool_event] = [e for e in fresh_transcript.events if isinstance(e, ToolEvent)]
-    assert tool_event.error is not None and tool_event.error.type == "limit"
-    # one member call, two tool calls (the second crosses the limit), then a refusal
+    # the limit is not the tool call's, so it leaves the call rather than becoming its
+    # result: one member call and two tool calls (the second crosses the limit)
+    assert tool_event.failed and tool_event.error is None
     assert (member_outputs.calls, tool_outputs.calls) == (1, 2)
     assert node.usage == 3 * TOKENS_PER_CALL
 
@@ -1641,7 +1640,9 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
 ) -> None:
     # one $2 call reaches the $1 cap and the $1.50 sample limit: the sample's error
     # comes first, and is consumed, but the cap still stops the swarm and so its
-    # waiting peer; the sample's limit is checked once, so it records one event
+    # waiting peer. The sample's limit is checked once at the crossing, so it records
+    # one event there; Inspect's exit check records the consumed limit once more when
+    # the solvers return, as it does for any solver that catches it
     gc.collect()
     model = scripted_model(cost=2.0)
     agent_swarm = swarm(
@@ -1651,7 +1652,8 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
     )
     sample = _eval_then_mark(tmp_path, agent_swarm, model, cost_limit=1.5)
     limit_events = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
-    assert [e.type for e in limit_events] == ["cost"]
+    assert [e.type for e in limit_events] == ["cost", "cost"]
+    assert sample.limit is not None and sample.limit.type == "cost"
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.stop_reason == "swarm_cap"
     statuses = {m.name: m.status for m in ledger.members}
@@ -1895,8 +1897,9 @@ async def test_ledger_attributes_native_compaction_to_the_member() -> None:
     model = _native_compaction_model(cost=1.0)
     ledger = await _ledger(swarm(_compacting(model), channels=[]))
     [m] = ledger.members
-    # the compaction has no model event, but the member's lever records it
-    assert m.calls == Calls(calls=1)
+    # Inspect records the compaction as a model event of its own, so the member's line
+    # counts it as a call; its lever records its usage
+    assert m.calls == Calls(calls=2)
     assert m.meter.usage.total_tokens == 2 * TOKENS_PER_CALL
     assert m.meter.cost == pytest.approx(2.0)
     assert ledger.unattributed.total_tokens == 0

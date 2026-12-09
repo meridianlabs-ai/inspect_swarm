@@ -20,6 +20,7 @@ from inspect_ai.util import Limit, current_span_id, sample_limits
 from inspect_ai.util._checkpoint.checkpointer_noop import (
     _NoopCheckpointer,  # pyright: ignore[reportPrivateUsage]
 )
+from inspect_ai.util._limit import limit_scope_marker
 from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
@@ -66,10 +67,12 @@ from .._member import (
     MemberOutcome,
     as_group,
     classify_errors,
+    first_limit,
     member_nodes,
     member_sandbox,
     run_member,
     seam_refusal,
+    unwrap,
 )
 from .._metrics import (
     GateChecks,
@@ -380,9 +383,9 @@ class _Stopping(RuntimeError):
     pass
 
 
-def _without_refusals(error: Exception) -> Exception | None:
-    if isinstance(error, ExceptionGroup):
-        return cast(ExceptionGroup[Exception], error).split(_Stopping)[1]
+def _without_refusals(error: BaseException) -> BaseException | None:
+    if isinstance(error, BaseExceptionGroup):
+        return cast(BaseExceptionGroup[BaseException], error).split(_Stopping)[1]
     return None if isinstance(error, _Stopping) else error
 
 
@@ -679,6 +682,10 @@ class SwarmRun:
         self._controller_scope = anyio.CancelScope()
         self._members_tg: TaskGroup | None = None
         self._runtime_tg: TaskGroup | None = None
+        # the scope of the limits entered while the swarm runs, so that a limit error
+        # from the controller or the verifier that also holds a nested swarm's node is
+        # still the swarm's
+        self._marker: object | None = None
         # set when the supervisor returns or is cancelled
         self._supervisor_ended = False
         # set as an error from a member or the controller leaves it, ending the swarm
@@ -894,7 +901,12 @@ class SwarmRun:
             unlisten = _listen(self._report)
             # first: spans inside the swarm, members' included, log no StoreEvent;
             # the swarm's span, entered before, logs the net change
-            with suspend_store_events(), ExitStack() as meter:
+            with (
+                suspend_store_events(),
+                limit_scope_marker() as marker,
+                ExitStack() as meter,
+            ):
+                self._marker = marker
                 for node in self._swarm_meter.nodes:
                     meter.enter_context(node)
                 try:
@@ -931,13 +943,13 @@ class SwarmRun:
                                 # being cancelled, and nothing more can be scheduled
                                 self._runtime_tg = None
                 except (Exception, BaseExceptionGroup) as ex:
-                    # a foreign error from a member or the controller, or on trio a
-                    # cancellation grouped with errors, which the wrappers do not
-                    # catch. The swarm's own leaves are removed here, so that none
-                    # reaches the runner as the sample's limit; a cancellation stays,
-                    # and skips the final step. Only the swarm's own leaves would leave
-                    # nothing to raise.
-                    _, _, error = classify_errors(ex, self._nodes(), [])
+                    # a foreign error from a member, the controller or the verifier, or
+                    # on trio a cancellation grouped with such errors. Each wrapper has
+                    # removed the limit errors wholly its own, so what is left is
+                    # raised as it is, a single leaf bare: a combined limit error led
+                    # by a member's limit or a cap still holds a limit that is not the
+                    # swarm's. A cancellation skips the final step.
+                    error = unwrap(ex)
                 if error is None and self._isolation is not None:
                     await self._census(self._isolation)
                 if error is None:
@@ -1221,12 +1233,26 @@ class SwarmRun:
         self, controller: Callable[["SwarmControl"], Awaitable[str]]
     ) -> None:
         error: Exception | None = None
+        grouped: BaseException | None = None
         reason: object = None
         with self._controller_scope:
             try:
                 reason = await controller(self)
             except Exception as ex:
                 error = ex
+            except BaseExceptionGroup as ex:
+                # on trio, a cancellation grouped with errors: the stop's refusals and
+                # the runtime's own leaves leave it here, as below, and the rest is
+                # raised inside the controller's scope, which absorbs its own
+                # cancellation
+                rest = _without_refusals(ex)
+                assert rest is not None
+                _, _, grouped = classify_errors(
+                    rest, self._caps, self._runtime_lever.nodes, self._marker
+                )
+                assert grouped is not None
+            if grouped is not None:
+                raise grouped
         if self._controller_scope.cancelled_caught:
             return
         if error is not None:
@@ -1235,7 +1261,9 @@ class SwarmRun:
                 # the stop is under way
                 return
             # a cap began the swarm's stop when it was reached
-            _, _, foreign = classify_errors(rest, self._caps, self._runtime_lever.nodes)
+            _, _, foreign = classify_errors(
+                rest, self._caps, self._runtime_lever.nodes, self._marker
+            )
             if foreign is not None:
                 raise foreign
             return
@@ -1503,6 +1531,7 @@ class SwarmRun:
         metadata = active.metadata if active is not None else {}
         verdict: object = None
         error: Exception | None = None
+        grouped: BaseException | None = None
         try:
             # its whole call counts as working time unless it marks its own waits,
             # also while a held member's wait marks the sample as waiting
@@ -1510,10 +1539,19 @@ class SwarmRun:
                 verdict = await verifier(completion, metadata)
         except Exception as ex:
             error = ex
+        except BaseExceptionGroup as ex:
+            # on trio, a cancellation grouped with errors: the runtime's own leaves
+            # leave it here, and the rest is raised
+            _, _, grouped = classify_errors(
+                ex, self._caps, self._runtime_lever.nodes, self._marker
+            )
+            assert grouped is not None
+        if grouped is not None:
+            raise grouped
         if error is not None:
             # the lever closed by the stop, or a reached cap, refused its model call
             _, _, foreign = classify_errors(
-                error, self._caps, self._runtime_lever.nodes
+                error, self._caps, self._runtime_lever.nodes, self._marker
             )
             if foreign is not None:
                 raise foreign
@@ -1726,15 +1764,6 @@ class SwarmRun:
         return min(self._grace, max(0.0, (time.limit - time.usage) / 2))
 
     # every node this run created, the members' included
-    def _nodes(self) -> list[Limit]:
-        return [
-            *self._swarm_meter.nodes,
-            *self._caps,
-            *self._runtime_lever.nodes,
-            *self._final_meter.nodes,
-            *(node for m in self._members for node in m.nodes),
-        ]
-
     def _lookup(self, name: str) -> MemberRun:
         try:
             return self._by_name[name]
@@ -1842,7 +1871,11 @@ def _exhaustion(error: BaseException | None) -> str | None:
             limits.working,
             limits.time,
         ]
-        _, limit, _ = classify_errors(error, [], roots)
+        # the error's first limit, as Inspect reports a combined error: a sample token,
+        # cost, turn or message limit is entered before any swarm node, so it comes first
+        # in the error that holds it. Time and working limits have no entry order, but
+        # they end the sample by cancellation, which _sample_cause() reads
+        limit = first_limit(error, roots)
         if limit is not None:
             return f"sample_limit:{limit.type}"
         if _errors(error) is not None:
