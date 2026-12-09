@@ -664,7 +664,9 @@ async def _run_member(
                         status = _returned(gate, result, stopped)
                         requested = status == "stopped"
                     except Exception as ex:
-                        cap, owned, foreign = classify_errors(ex, caps, nodes, marker)
+                        cap, owned, foreign = classify_errors(
+                            ex, caps, nodes, marker, stops=True
+                        )
                         if foreign is None and cap:
                             # the cap began the swarm's stop when it was reached
                             status = "swarm_cap"
@@ -812,7 +814,8 @@ def _status_for(error: LimitExceededError) -> str:
 # one of the swarm's caps, the first from the caller's own nodes, and the rest, which is
 # foreign: a single leaf bare, several as a group. A leaf is the swarm's when it is wholly
 # the caller's (`owns()`, over the caps and the caller's nodes, with the caller's limit
-# scope `marker`); a combined error that also holds another limit is foreign as a whole.
+# scope `marker` and, with `stops`, a member's stops of itself); a combined error that
+# also holds another limit is foreign as a whole.
 # The swarm's leaves are told apart by their first limit, the one their `source` and
 # `type` report. A cancellation in the group, as trio keeps one beside errors, stays in
 # the rest.
@@ -821,8 +824,11 @@ def classify_errors(
     caps: Sequence[Limit],
     own: Sequence[Limit],
     marker: object | None = None,
+    stops: bool = False,
 ) -> tuple[bool, LimitExceededError | None, BaseException | None]:
-    ours, foreign = as_group(error).split(lambda e: owns(e, [*caps, *own], marker))
+    ours, foreign = as_group(error).split(
+        lambda e: owns(e, [*caps, *own], marker, stops)
+    )
     cap_errors, owned = (
         ours.split(lambda e: _source_in(e, caps)) if ours is not None else (None, None)
     )

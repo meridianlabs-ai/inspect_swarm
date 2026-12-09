@@ -19,15 +19,25 @@ PosArgsT = TypeVarTuple("PosArgsT")
 # when the error combines several; here so that the member wrapper and the owner share it
 def self_stop(error: BaseException) -> bool:
     return isinstance(error, LimitExceededError) and all(
-        limit.type == "custom" and limit.source is None for limit in error.limits
+        _stops_itself(limit) for limit in error.limits
     )
+
+
+def _stops_itself(limit: LimitExceededError) -> bool:
+    return limit.type == "custom" and limit.source is None
 
 
 # Whether a limit error is wholly its owner's: its first limit, the one its `source`
 # reports, is one of `nodes`, and so is each of its other limits, or was entered inside
-# the owner (the scope with `marker`), as a nested swarm's nodes are. A combined error
-# that also holds any other limit must reach that limit's owner.
-def owns(error: BaseException, nodes: Sequence[Limit], marker: object | None) -> bool:
+# the owner (the scope with `marker`), as a nested swarm's nodes are, or, with `stops`,
+# is a member's stop of itself. A combined error that also holds any other limit must
+# reach that limit's owner.
+def owns(
+    error: BaseException,
+    nodes: Sequence[Limit],
+    marker: object | None,
+    stops: bool = False,
+) -> bool:
     def own(limit: Limit | None) -> bool:
         return any(limit is node for node in nodes)
 
@@ -41,6 +51,7 @@ def owns(error: BaseException, nodes: Sequence[Limit], marker: object | None) ->
                 and limit.source is not None
                 and entered_inside(limit.source, marker)
             )
+            or (stops and _stops_itself(limit))
             for limit in error.limits
         )
     )
@@ -58,8 +69,9 @@ def cancellation(error: BaseException) -> bool:
 # The owner of one member's background work: the target of inspect_ai's
 # background_target while the member runs, entered once. Leaving it cancels the tasks
 # still running and waits for them. A task that raises a bare limit error that is wholly
-# the member's (`owns()`, over `contain`: the member's nodes and the swarm's caps), or a
-# sourceless custom limit error, which the task raised to stop itself, ends alone; any
+# the member's (`owns()`, over `contain`: the member's nodes and the swarm's caps, with
+# any stop of itself combined in it), or a sourceless custom limit error, which the task
+# raised to stop itself, ends alone; any
 # other error from a task cancels the block and the other tasks and is raised from it,
 # as from the sample's task group.
 class MemberBackground:
@@ -166,7 +178,7 @@ class MemberBackground:
             self.cancelled += 1
             raise
         except LimitExceededError as ex:
-            if not (self_stop(ex) or owns(ex, self._contain, self._marker)):
+            if not (self_stop(ex) or owns(ex, self._contain, self._marker, stops=True)):
                 self._member.fatal()
                 raise
         except BaseException as ex:

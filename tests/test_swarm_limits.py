@@ -878,6 +878,75 @@ async def test_a_combined_limit_error_holding_a_limit_the_member_does_not_own_pr
     assert [m.status for m in ledger.members] == ["errored"]
 
 
+@tool
+def ask_and_stop(model: Model) -> Tool:
+    async def execute() -> str:
+        """Ask the model once, stopping the member on the way out."""
+
+        # a task beside the call that stops the member when it is cancelled
+        async def stop_when_cancelled() -> None:
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                raise LimitExceededError("custom", value=1, limit=1) from None
+
+        # the call reaches the member's limit, which cancels the task beside it
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(stop_when_cancelled)
+            await model.generate("question")
+        raise AssertionError("unreachable: the task beside the call never returns")
+
+    return execute
+
+
+@agent
+def asks_and_stops(model: Model, where: str) -> Agent:
+    # one call of the ask_and_stop tool, in the agent's own loop or in background work
+    # it starts and waits for
+    async def execute(state: AgentState) -> AgentState:
+        done = anyio.Event()
+
+        async def call() -> None:
+            try:
+                call = ModelOutput.for_tool_call("mockllm", "ask_and_stop", {})
+                await execute_tools([call.message], [ask_and_stop(model)])
+            finally:
+                done.set()
+
+        if where == "foreground":
+            await call()
+        else:
+            background(call)
+            await done.wait()
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["foreground", "background"])
+async def test_a_members_limit_combined_with_a_stop_of_itself_is_the_members(
+    where: str,
+) -> None:
+    # the tool call reaches the member's token limit, and the task beside it stops the
+    # member as it is cancelled; Inspect's tool reduction combines the two, led by the
+    # member's limit. Both are the member's, so the member ends on its limit, or its
+    # background task ends alone
+    stop = await run_swarm(
+        swarm(
+            member(
+                asks_and_stops(scripted_model(), where),
+                name="asker",
+                limits=[token_limit(TOKENS_PER_CALL // 2)],
+            ),
+            channels=[],
+        )
+    )
+    assert statuses(stop) == {
+        "asker": "member_limit:token" if where == "foreground" else "submitted"
+    }
+
+
 @agent
 def runs_a_swarm(inner: Agent) -> Agent:
     async def execute(state: AgentState) -> AgentState:
