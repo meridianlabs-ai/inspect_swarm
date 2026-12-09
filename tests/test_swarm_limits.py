@@ -35,6 +35,7 @@ from inspect_ai.tool import Tool, ToolInfo, tool
 from inspect_ai.util import (
     Limit,
     LimitExceededError,
+    background,
     cost_limit,
     message_limit,
     sample_limits,
@@ -44,6 +45,7 @@ from inspect_ai.util import (
     turn_limit,
 )
 from inspect_ai.util._limit import (
+    UnmeteredCallError,
     _MessageLimit,
     _TimeLimit,
     _TokenLimit,
@@ -269,6 +271,10 @@ async def test_the_first_stop_wins() -> None:
     # time cap is long enough to cover a slow runner's first model calls, and the grace
     # is twice it, so the sleeper is still running when the time cap fires
     time_cap = 1.0
+    # the first model call in a process loads Inspect's provider modules and model
+    # data, which can take longer than the time cap
+    async with sample():
+        await scripted_model().generate("warm up")
     spender = member(
         generator, args={"model": scripted_model(), "calls": None}, count=2
     )
@@ -804,6 +810,108 @@ async def test_a_limit_error_the_member_does_not_own_still_propagates(
     assert getattr(escaped.value, "type", None) == limit_type
 
 
+@agent
+def combines_its_limit_error(model: Model, where: str, lead: str) -> Agent:
+    # agent code that combines a limit error with a sourceless one, through
+    # LimitExceededError's `limits`, as Inspect's reductions combine the limits of a
+    # group, in its own loop or in background work it starts and waits for. The error
+    # it leads with is the one its call raised, or a stop of itself
+    async def execute(state: AgentState) -> AgentState:
+        done = anyio.Event()
+
+        async def call() -> None:
+            try:
+                if lead == "self stop":
+                    raise LimitExceededError("custom", value=1, limit=1)
+                await model.generate("x")
+            except LimitExceededError as ex:
+                other = LimitExceededError("token", value=1, limit=1)
+                # its fields are those of its first limit
+                combined = LimitExceededError(
+                    "token" if lead == "member limit" else "custom",
+                    value=ex.value,
+                    limit=ex.limit,
+                    message=ex.message,
+                    source=ex.source,
+                    limits=[ex, other],
+                )
+                # the constructor makes the errors it combines its cause
+                raise combined from combined.__cause__
+            finally:
+                done.set()
+
+        if where == "foreground":
+            await call()
+        else:
+            background(call)
+            await done.wait()
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["foreground", "background"])
+@pytest.mark.parametrize("lead", ["member limit", "self stop"])
+async def test_a_combined_limit_error_holding_a_limit_the_member_does_not_own_propagates(
+    where: str, lead: str
+) -> None:
+    # the error is led by the member's own token limit, or by a stop of itself, either
+    # of which alone would be the member's; the sourceless token limit beside it is no
+    # one's, so the error is foreign as a whole and reaches the sample, rather than
+    # ending the member or the background task alone
+    async with sample():
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                member(
+                    combines_its_limit_error(scripted_model(), where, lead),
+                    limits=[token_limit(TOKENS_PER_CALL // 2)],
+                ),
+                channels=[],
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    first, second = raised.value.limits
+    assert (first.type, second.type) == (
+        ("token", "token") if lead == "member limit" else ("custom", "token")
+    )
+    assert second.source is None
+    assert [m.status for m in ledger.members] == ["errored"]
+
+
+@agent
+def runs_a_swarm(inner: Agent) -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        await run(inner, "inner task")
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+async def test_a_combined_limit_error_holding_a_nested_swarms_cap_is_the_outer_members() -> (
+    None
+):
+    # one call crosses the outer member's token limit and the inner swarm's cost cap,
+    # entered inside the outer member. The inner swarm does not own the outer member's
+    # limit, so its member fails; the outer member owns both, and ends on its own limit
+    inner = swarm(
+        member(generator(scripted_model(cost=1.0)), name="inner"),
+        channels=[],
+        budget=Budget(cost=0.5),
+    )
+    stop = await run_swarm(
+        swarm(
+            member(
+                runs_a_swarm(inner),
+                name="outer",
+                limits=[token_limit(TOKENS_PER_CALL // 2)],
+            ),
+            channels=[],
+        )
+    )
+    assert statuses(stop) == {"outer": "member_limit:token"}
+
+
 # ---------------------------------------------------------------------------
 # Exhaustion: foreign errors and limits from outside the swarm
 
@@ -1208,7 +1316,8 @@ def ask(model: Model, suspended: bool = False) -> Tool:
 
 
 async def call_ask(model: Model, suspended: bool) -> ChatMessageTool:
-    # one call of the ask tool, whose errors execute_tools returns as a tool message
+    # one call of the ask tool: a limit the call does not own leaves it, as Inspect
+    # raises it to that limit's owner
     call = ModelOutput.for_tool_call("mockllm", "ask", {})
     result = await execute_tools([call.message], [ask(model, suspended)])
     [reply] = result.messages
@@ -1220,12 +1329,13 @@ async def call_ask(model: Model, suspended: bool) -> ChatMessageTool:
 def asker(
     model: Model, suspended: bool = False, release: anyio.Event | None = None
 ) -> Agent:
-    # its last act is a tool call; it returns normally whatever the tool returned,
-    # setting `release` once the tool has returned
+    # its last act is a tool call; it sets `release` once the call has ended, however
     async def execute(state: AgentState) -> AgentState:
-        state.messages.append(await call_ask(model, suspended))
-        if release is not None:
-            release.set()
+        try:
+            state.messages.append(await call_ask(model, suspended))
+        finally:
+            if release is not None:
+                release.set()
         return state
 
     return execute
@@ -1254,15 +1364,15 @@ def _waiting_sibling() -> tuple[Agent, anyio.Event, Model]:
 @pytest.mark.parametrize(
     "case", [*_CAP_CASES, "member limit"], ids=lambda c: c.replace(" ", "-")
 )
-async def test_a_cap_reached_in_a_members_last_tool_call_stops_the_swarm(
+async def test_a_limit_reached_in_a_members_tool_call_ends_the_member_at_once(
     case: str,
 ) -> None:
-    # the tool returns the cap's error as a message and the member returns normally,
-    # so only the cap itself can begin the stop
+    # the tool call does not own the cap or the member's limit, so Inspect raises it out
+    # of the call and the member ends on it, with no further turn
     budget, suspended = _CAP_CASES.get(case, (Budget(), False))
     capped = case not in ("below the caps", "member limit")
     limits = [token_limit(TOKENS_PER_CALL // 2)] if case == "member limit" else []
-    # uncapped, the sibling is released once the asker's tool has returned
+    # uncapped, the sibling is released once the asker's tool call has ended
     sibling, gate, model = _waiting_sibling()
     stop = await run_swarm(
         swarm(
@@ -1279,12 +1389,18 @@ async def test_a_cap_reached_in_a_members_last_tool_call_stops_the_swarm(
             budget=budget,
         )
     )
-    if not capped:
+    if case == "member limit":
+        assert stop.reason == "all_done"
+        assert statuses(stop) == {
+            "asker": "member_limit:token",
+            "sibling": "submitted",
+        }
+    elif not capped:
         assert stop.reason == "all_done"
         assert statuses(stop) == {"asker": "submitted", "sibling": "submitted"}
     else:
         assert stop.reason == "swarm_cap"
-        assert statuses(stop) == {"asker": "submitted", "sibling": "cancelled"}
+        assert statuses(stop) == {"asker": "swarm_cap", "sibling": "cancelled"}
 
 
 @pytest.mark.anyio
@@ -1381,6 +1497,22 @@ async def test_the_cost_check_refuses_an_unpriced_model(
     with pytest.raises(PrerequisiteError, match="Missing cost data"):
         await run_swarm(swarm(record, channels=[], budget=budget), cost=sample_cost)
     assert script.calls == 0
+
+
+@pytest.mark.anyio
+async def test_an_unpriced_call_under_a_member_cost_limit_fails_the_swarm() -> None:
+    # no swarm cap or sample cost limit, so the start check does not apply; Inspect
+    # refuses the call before dispatch, and the error is not a limit, so it is foreign
+    script = Script()
+    async with sample():
+        with pytest.raises(UnmeteredCallError):
+            await swarm(
+                member(generator(scripted_model(script)), limits=[cost_limit(1.0)]),
+                channels=[],
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    assert script.calls == 0
+    assert [m.status for m in ledger.members] == ["errored"]
 
 
 @agent
@@ -1655,14 +1787,13 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
 @pytest.mark.parametrize(
     "limits,budget,caller,sample_tokens,status,stop_reason,error",
     [
-        # the token cap is in the other tree from the member's cost limit: it stops the
-        # swarm but does not replace the kept limit
+        # a cap in either tree is entered before the member's limits, so it leads
         pytest.param(
             [cost_limit(0.5)],
             Budget(tokens=TOKENS_PER_CALL),
             None,
             None,
-            "member_limit:cost",
+            "swarm_cap",
             "swarm_cap",
             None,
             id="cost-then-token-cap",
@@ -1672,12 +1803,11 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
             Budget(cost=1.0),
             None,
             None,
-            "member_limit:token",
+            "swarm_cap",
             "swarm_cap",
             None,
             id="token-then-cost-cap",
         ),
-        # the cost cap encloses the member's cost limit in the cost tree
         pytest.param(
             [cost_limit(0.5)],
             Budget(cost=1.0),
@@ -1688,20 +1818,19 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
             None,
             id="cost-then-cost-cap",
         ),
-        # the caller's token limit, entered first, is the combined error's primary: it
-        # encloses nothing in the cost tree, so it is lost, and the cost cap it holds
-        # with it, though the cap still stops the swarm
+        # the caller's token limit, entered before the swarm, leads: the error is
+        # foreign, and reaches the caller's run(), while the cap still stops the swarm
         pytest.param(
             [cost_limit(0.5)],
             Budget(cost=1.0),
             TOKENS_PER_CALL,
             None,
-            "member_limit:cost",
+            "errored",
             "swarm_cap",
-            None,
+            "token",
             id="cost-then-caller-token",
         ),
-        # a sample limit replaces any other
+        # so does a sample limit
         pytest.param(
             [cost_limit(0.5)],
             Budget(derive=False),
@@ -1714,7 +1843,7 @@ async def test_overlapping_bridged_calls_keep_a_sample_limit_after_a_cap() -> No
         ),
     ],
 )
-async def test_a_bridged_members_kept_limit_is_replaced_only_within_its_tree(
+async def test_a_bridged_members_kept_limits_combine(
     limits: list[Limit],
     budget: Budget,
     caller: int | None,
@@ -1723,10 +1852,10 @@ async def test_a_bridged_members_kept_limit_is_replaced_only_within_its_tree(
     stop_reason: str,
     error: str | None,
 ) -> None:
-    # Inspect's bridge keeps the first limit a member reaches and replaces it only
-    # with a later limit that encloses it in the same tree, or a sample limit
-    # (design/swarm-limits.md, Bridged members). The member's one $1, 50-token call
-    # crosses its own limit; its retry finds a second limit reached, at equality.
+    # Inspect's bridge keeps every limit a member reaches and raises them as one error,
+    # led by the earliest entered (design/swarm-limits.md, Bridged members). The
+    # member's one $1, 50-token call crosses its own limit; its retry finds a second
+    # limit reached, at equality.
     async def run_controller(control: SwarmControl) -> StopReason:
         control.start("cli")
         async for _ in control.events():
@@ -1774,17 +1903,14 @@ def cost_suspended(inner: Agent) -> Agent:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "suspended,status", [(False, "member_limit:token"), (True, "stopped")]
-)
-async def test_a_stop_replaces_a_bridged_members_kept_token_error_only_under_cost_suspension(
-    suspended: bool, status: str
+@pytest.mark.parametrize("suspended", [False, True])
+async def test_a_stop_leads_a_bridged_members_kept_token_error(
+    suspended: bool,
 ) -> None:
     # the member's first call crosses its token limit, which the bridge keeps; the
-    # controller then closes the member's lever before the CLI retries. The lever's
-    # cost-tree gate encloses nothing in the token tree, but while cost metering is
-    # suspended the lever raises through its token-tree gate, an ancestor of the
-    # member's token limit, which replaces the kept error
+    # controller then closes the member's lever before the CLI retries. The lever,
+    # entered before the member's limits, leads the kept limits through whichever of
+    # its gates raises, so the member ends stopped
     replied = anyio.Event()
     resume = anyio.Event()
     script = Script()
@@ -1815,7 +1941,7 @@ async def test_a_stop_replaces_a_bridged_members_kept_token_error_only_under_cos
             channels=[],
         )
     )
-    assert statuses(stop) == {"cli": status}
+    assert statuses(stop) == {"cli": "stopped"}
     # the retry made no call
     assert script.calls == 1
 

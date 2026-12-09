@@ -986,18 +986,19 @@ async def test_a_deepagent_members_background_children_are_drained_before_it_end
 async def test_a_cap_reached_in_a_childs_tool_call_stops_the_swarm_while_the_parent_waits(
     released: str, tmp_path: Path
 ) -> None:
-    # the parent waits on two children with agent_wait. One child runs two tool calls
-    # in parallel: `nested` reaches the cap through a nested model call (a `limit` tool
-    # result), while its `hold` call is held until the swarm's stop has begun, which
-    # the controller's cancellation shows. A stop begun only when an error left a
-    # child would never come: the held call would hold the child and the parent.
+    # the parent waits on two children with agent_wait. One child's `nested` tool call
+    # reaches the cap through a nested model call; the error leaves the call and ends
+    # that child alone, as the member's background owner contains it. The other child's
+    # `hold` call is held until the swarm's stop has begun, which the controller's
+    # cancellation shows. No error leaves the member, so only the cap itself can begin
+    # the stop: without it the held call would hold the other child and the parent.
     plan = _Deep(
         parent=[
             _dispatch("capper"),
             _dispatch("other"),
             ("agent_wait", {"agent_ids": ["AGENT-1", "AGENT-2"], "mode": "all"}),
         ],
-        children={"capper": [[("nested", {}), ("hold", {"name": "capper"})]]},
+        children={"capper": [[("nested", {})]]},
     )
     stopping = anyio.Event()
     waiting = anyio.Event()
@@ -1064,19 +1065,20 @@ async def test_a_cap_reached_in_a_childs_tool_call_stops_the_swarm_while_the_par
     [nested_event] = [
         e for e in sample.events if isinstance(e, ToolEvent) and e.function == "nested"
     ]
-    assert nested_event.error is not None and nested_event.error.type == "limit"
+    # the cap's error left the tool call rather than becoming its result
+    assert nested_event.failed and nested_event.error is None
     [line] = ledger.members
     if released == "within_grace":
-        # each child was refused its next call and ended alone; the parent then
+        # the other child was refused its next call and ended alone; the parent then
         # ended at its next turn boundary, as the swarm's stop ends a member there
-        assert sorted(log) == ["capper finished", "other finished"]
+        assert log == ["other finished"]
         assert line.status == "stopped"
         assert line.background_cancelled == 0
         assert ledger.calls.errored == 0
     else:
-        assert sorted(log) == ["capper cancelled", "other cancelled"]
+        assert log == ["other cancelled"]
         assert line.status == "cancelled"
-        assert line.background_cancelled == 2
+        assert line.background_cancelled == 1
 
 
 # ---------------------------------------------------------------------------

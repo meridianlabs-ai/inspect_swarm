@@ -66,6 +66,7 @@ from .._member import (
     MemberOutcome,
     as_group,
     classify_errors,
+    first_limit,
     member_nodes,
     member_sandbox,
     run_member,
@@ -1842,7 +1843,9 @@ def _exhaustion(error: BaseException | None) -> str | None:
             limits.working,
             limits.time,
         ]
-        _, limit, _ = classify_errors(error, [], roots)
+        # the error's first limit, as Inspect reports a combined error: a sample limit
+        # is entered before any swarm node, so it comes first in the error that holds it
+        limit = first_limit(error, roots)
         if limit is not None:
             return f"sample_limit:{limit.type}"
         if _errors(error) is not None:

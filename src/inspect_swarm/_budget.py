@@ -396,8 +396,9 @@ class SwarmNode(Limit):
         reason: str | None = None,
     ) -> None:
         if self.stop_swarm is not None:
-            # here rather than where the error is caught: a tool or handoff may turn
-            # it into a message, and its caller go on or return normally
+            # here rather than where the error is caught: a member's background work
+            # ends alone on it, as the member's background owner contains it, and agent
+            # code may catch it and go on or return normally
             self.stop_swarm("swarm_cap")
         raise LimitExceededError(
             type,

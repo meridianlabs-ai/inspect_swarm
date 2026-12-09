@@ -8,19 +8,41 @@ from anyio.abc import TaskGroup
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai.util import Limit, LimitExceededError
 from inspect_ai.util._background import BackgroundTarget, background_target
+from inspect_ai.util._limit import entered_inside
 
 from ._budget import MemberContext
 
 PosArgsT = TypeVarTuple("PosArgsT")
 
 
-# an error an agent raised to stop itself: a sourceless custom limit; here so that the
-# member wrapper and the owner share it
+# an error an agent raised to stop itself: a sourceless custom limit, every one of them
+# when the error combines several; here so that the member wrapper and the owner share it
 def self_stop(error: BaseException) -> bool:
+    return isinstance(error, LimitExceededError) and all(
+        limit.type == "custom" and limit.source is None for limit in error.limits
+    )
+
+
+# Whether a limit error is wholly its owner's: its first limit, the one its `source`
+# reports, is one of `nodes`, and so is each of its other limits, or was entered inside
+# the owner (the scope with `marker`), as a nested swarm's nodes are. A combined error
+# that also holds any other limit must reach that limit's owner.
+def owns(error: BaseException, nodes: Sequence[Limit], marker: object | None) -> bool:
+    def own(limit: Limit | None) -> bool:
+        return any(limit is node for node in nodes)
+
     return (
         isinstance(error, LimitExceededError)
-        and error.type == "custom"
-        and error.source is None
+        and own(error.source)
+        and all(
+            own(limit.source)
+            or (
+                marker is not None
+                and limit.source is not None
+                and entered_inside(limit.source, marker)
+            )
+            for limit in error.limits
+        )
     )
 
 
@@ -35,13 +57,18 @@ def cancellation(error: BaseException) -> bool:
 
 # The owner of one member's background work: the target of inspect_ai's
 # background_target while the member runs, entered once. Leaving it cancels the tasks
-# still running and waits for them. A task that raises a bare limit error from one of
-# `contain` (the member's nodes and the swarm's caps), or a sourceless custom limit
-# error, which the task raised to stop itself, ends alone; any other error from
-# a task cancels the block and the other tasks and is raised from it, as from the
-# sample's task group.
+# still running and waits for them. A task that raises a bare limit error that is wholly
+# the member's (`owns()`, over `contain`: the member's nodes and the swarm's caps), or a
+# sourceless custom limit error, which the task raised to stop itself, ends alone; any
+# other error from a task cancels the block and the other tasks and is raised from it,
+# as from the sample's task group.
 class MemberBackground:
-    def __init__(self, member: MemberContext, contain: Sequence[Limit]) -> None:
+    def __init__(
+        self,
+        member: MemberContext,
+        contain: Sequence[Limit],
+        marker: object | None = None,
+    ) -> None:
         # deferred: the bus imports the runtime, which imports this module
         from ._bus._bus import current_bus
 
@@ -50,6 +77,9 @@ class MemberBackground:
         # when a nested swarm's controller starts it
         self._bus = current_bus.get()
         self._contain = list(contain)
+        # the member's limit scope, which the limits entered inside it record; None
+        # counts none of them as the member's
+        self._marker = marker
         # tasks background() has started in this owner
         self.started = 0
         # of those, not finished
@@ -136,7 +166,7 @@ class MemberBackground:
             self.cancelled += 1
             raise
         except LimitExceededError as ex:
-            if not (self_stop(ex) or any(ex.source is node for node in self._contain)):
+            if not (self_stop(ex) or owns(ex, self._contain, self._marker)):
                 self._member.fatal()
                 raise
         except BaseException as ex:

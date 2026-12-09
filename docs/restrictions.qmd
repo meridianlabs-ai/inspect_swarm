@@ -14,14 +14,12 @@ llms-description: "What the swarm does not support, the limits of bridged member
 
 A bridged member runs a CLI agent in the sandbox through Inspect's agent bridge. `inspect_swe` agents count as bridged by default; pass `member(..., bridged=True)` for other agents that use the bridge. Bridged members are stopped by the same limits as native members, and usually end with the same statuses. A generation limit reaches the member wrapper after the CLI exits, so retries and CLI background work can delay its end. A swarm stop applies grace and a hard stop; a share or member limit alone does not start that timer.
 
-In four rare cases, a bridged member's recorded status and `ended_by` can differ from a native member's:
+In two rare cases, a bridged member's recorded status and `ended_by` can differ from a native member's:
 
-- the bridged agent is cancelled before its CLI exits, after one of its generations reached the sample's limit;
-- a bridge filter makes parallel model calls in one request, and a swarm limit hides the sample's limit;
-- a CLI retry, or another request already in flight, follows the member's own limit, and the bridge replaces that limit with a swarm cap or share of the same kind (token or cost), or with a stop after a cost limit. A stop also replaces a member token limit while cost metering alone is suspended;
-- a later limit is of the other kind. The bridge keeps one limit error, so a later limit in another tree may be lost: after a swarm cost error, a caller's or outer swarm's token limit can disappear, and `run(..., limits=[token_limit(N)])` can return no error; after a member token error, a cost cap or share can leave the original member status. Caps still stop the swarm. Sample limits still replace any other limit.
+- a CLI retry, or another request already in flight, reaches a swarm cap, a share or a stop after the member reached its own limit. The bridge keeps both limits, and the swarm's, entered first, sets the status: `swarm_cap`, `share` or `stopped` instead of `member_limit:<type>`;
+- the bridged agent is cancelled before its CLI exits, after one of its generations exceeded the sample's limit. `ended_by` stays empty. Inspect still records a sample token, cost or turn limit when the solvers return.
 
-In the first two, the sample's limit is caught only at the sample's next model call, or not at all if there is none. In all four, the member's generations and compactions make no further model call once the bridge keeps an error, but calls already dispatched finish and are charged. An approval or review of a tool call that is already pending can still call its model, subject to cost limits. Model calls inside bridged host tools are also refused once the bridge keeps an error. If a host tool's model call was already dispatched when the bridge kept a limit for that member, a sample limit that call reaches can be lost. The [limits design](https://github.com/meridianlabs-ai/inspect_swarm/blob/main/design/swarm-limits.md#interactions) gives the outcome of each path.
+In both, the member's generations and compactions make no further model call once the bridge keeps an error, but calls already dispatched finish and are charged. An approval or review of a tool call that is already pending can still call its model, subject to cost limits. Model calls inside bridged host tools are also refused once the bridge keeps an error. The [limits design](https://github.com/meridianlabs-ai/inspect_swarm/blob/main/design/swarm-limits.md#interactions) gives the outcome of each path.
 
 The CLI's own tool calls do not emit Inspect `ToolEvent`s, so the tool-event evidence described here does not cover them, Inspect Sentinel does not see them, and `longest_identical_tool_run` is `null` for bridged members.
 
