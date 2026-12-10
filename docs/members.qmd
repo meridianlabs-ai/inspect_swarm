@@ -157,9 +157,11 @@ A member's status says how it ended:
 | `member_limit:<type>` | It reached one of its own `limits`. |
 | `member_limit:custom` | Its agent stopped itself by raising `LimitExceededError("custom", ...)` with no `source`, for example from `react(on_continue=...)`. The other members continue. |
 | `swarm_cap` | Its call reached one of the swarm's caps. |
-| `sample_limit:<type>` | Its call, or a call in its background work, met the sample's token, cost, turn or message limit. The swarm stops: no member starts, the others get the grace period, and the final step runs. It then raises the limit, so the sample ends on it and later solvers do not run. Once a token, cost or turn limit is reached, every model call is refused, so members stopped after it usually end with this status too. |
+| `sample_limit:<type>` | Its own synchronous work ended on the sample's token, cost, turn or message limit. The swarm stops: no member starts, the others get the grace period, and the final step runs. It then raises the limit, so the sample ends on it and later solvers do not run. Once a token, cost or turn limit is reached, every model call is refused, so members stopped after it usually end with this status too. |
 | `cancelled` | It was cancelled, after the grace period of a stop or from outside the swarm. |
 | `errored` | It raised any other error. The error ends the sample. |
+
+A background task that reaches a sample limit ends alone and starts the swarm's stop. Its member keeps the status of its own work.
 
 For a member that is not persistent, a normal return counts as a submission for any agent other than `react()`'s two cases above. An agent that gives up in some other way and returns is treated as having answered. To make a normal return mean something stronger, such as a passed check, have the member's builder raise a custom limit when it is not so ([Controllers](controllers.qmd#stopping-on-the-first-proof)).
 

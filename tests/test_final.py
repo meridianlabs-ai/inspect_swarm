@@ -2484,6 +2484,58 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
     assert (ledger.final_cancelled, ledger.interrupted) == (True, True)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["verify", "synthesize"])
+async def test_a_cancellation_caught_by_a_call_that_meets_a_sample_limit_ends_the_final_step(
+    where: str,
+) -> None:
+    # the call catches the cancellation, then returns usage over the sample's limit
+    async def holds(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            pass
+        return output("combined")
+
+    model = get_model(f"mockllm/m-{uuid4().hex}", memoize=False, custom_outputs=holds)
+
+    calls: list[str] = []
+
+    # passes the run's check of the submission at once, and calls the model in the
+    # final step's check of the final environment
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        calls.append(answer)
+        if len(calls) > 1:
+            await model.generate("check")
+        return Verdict(passed=True)
+
+    if where == "verify":
+        agent = swarm(
+            _team(("a", "done", [])),
+            controller=leaderless(stop="end"),
+            channels=[],
+            result=artifact_result(verifier=verifier),
+        )
+    else:
+        agent = _synthesizing(_answers(("a", "7")), model, after_it=["first"])
+    async with sample(tokens=TOKENS_PER_CALL // 2):
+        with anyio.move_on_after(0.5) as scope:
+            await run_agent(agent, "task")
+        assert scope.cancelled_caught
+        record = _record()
+        ledger = SwarmLedger.model_validate(store().get(LEDGER_KEY))
+    assert record.final.provisional
+    assert (ledger.final_cancelled, ledger.interrupted) == (True, True)
+    assert ledger.ended_by == "sample_limit:token"
+    if where == "verify":
+        assert len(calls) == 2
+
+
 def _synthesize_arm(prompt: str) -> str:
     task = Task(
         dataset=[Sample(input="x")],

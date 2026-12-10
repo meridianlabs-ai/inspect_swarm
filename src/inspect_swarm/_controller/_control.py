@@ -1003,6 +1003,9 @@ class SwarmRun:
                             raise
                         if rest is not None:
                             raise unwrap(rest) from None
+                        # a call that caught a cancellation and then met the limit:
+                        # the cancellation still ends the final step
+                        await end_if_cancelled()
         except Exception as ex:
             # from the start event or the final step, under the sample's limits
             error = escaping = ex
