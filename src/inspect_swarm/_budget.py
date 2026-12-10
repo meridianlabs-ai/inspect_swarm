@@ -18,6 +18,7 @@ from inspect_ai.model._model_info import (
 from inspect_ai.util import Limit, LimitExceededError, sample_limits
 from inspect_ai.util._limit import (
     _CostLimit,  # pyright: ignore[reportPrivateUsage]
+    _LimitData,  # pyright: ignore[reportPrivateUsage]
     _MessageLimit,  # pyright: ignore[reportPrivateUsage]
     _TimeLimit,  # pyright: ignore[reportPrivateUsage]
     _TokenLimit,  # pyright: ignore[reportPrivateUsage]
@@ -62,7 +63,7 @@ class Budget(BaseModel):
     """Seconds members have, at most, to finish calls already in flight after a stop. If the sample has a time limit, this period is capped at half its remaining time."""
 
     derive: bool = True
-    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: the sample's own limits then end the run as they end any solver, after the swarm has stopped its members in order and run its final step."""
+    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: sample token, cost, turn and message limits are raised after the swarm stops its members in order and runs its final step. Sample time and working limits still cancel it."""
 
     @model_validator(mode="after")
     def _check_fields(self) -> "Budget":
@@ -583,6 +584,10 @@ class MeterNodes:
     # kind and gives `hold` that limit's error on every check that reaches it.
     def watch(self, hold: Callable[[LimitExceededError], None]) -> None:
         limits = sample_limits()
+        if isinstance(limits.token, _LimitData) and isinstance(limits.cost, _LimitData):
+            # after the solvers (a scorer's swarm), Inspect gives snapshots: no sample
+            # limit applies, so there is nothing to watch
+            return
         assert isinstance(limits.token, _TokenLimit)
         assert isinstance(limits.cost, _CostLimit)
         self.token_node.watched = limits.token

@@ -64,6 +64,7 @@ from inspect_swarm import (
     SwarmControl,
     Verdict,
     answer_result,
+    artifact_result,
     leaderless,
     member,
     swarm,
@@ -2825,6 +2826,136 @@ async def test_a_sample_limit_is_held_where_it_is_met(
         assert record.members[0].verdict is None
 
 
+# A model call refused by the sample's turn limit, raised in a group with an error of
+# the provider's, as overlapping calls raise them.
+async def _refused_with_a_foreign_error(model: Model) -> None:
+    try:
+        await model.generate("x")
+    except LimitExceededError as ex:
+        raise ExceptionGroup(
+            "calls", [ex, RuntimeError("the provider failed")]
+        ) from None
+    raise AssertionError("the call was not refused")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "where", ["background", "controller", "verifier", "final_verifier"]
+)
+async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
+    where: str,
+) -> None:
+    # the member's call reaches the sample's turn limit of 1; the site's next call is
+    # refused, in a group with a foreign error: the limit is held, and the foreign
+    # error alone is raised
+    model = scripted_model()
+    calls: list[str] = []
+
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        calls.append(answer)
+        # the final step's call is the second, after the run checked the submission
+        if where == "verifier" or len(calls) > 1:
+            await _refused_with_a_foreign_error(model)
+        return Verdict(passed=True)
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("member")
+        async for _ in control.events():
+            pass
+        if where == "controller":
+            await _refused_with_a_foreign_error(model)
+        return "all_done"
+
+    @agent
+    def in_background() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            state.output = await model.generate(state.messages)
+            done = anyio.Event()
+
+            async def call() -> None:
+                try:
+                    await _refused_with_a_foreign_error(model)
+                finally:
+                    done.set()
+
+            background(call)
+            await done.wait()
+            return state
+
+        return execute
+
+    agent_swarm = swarm(
+        member(
+            in_background() if where == "background" else generator(model, answer="42"),
+            name="member",
+        ),
+        controller=_controller(run_controller, f"limits_test_group_{uuid4().hex}"),
+        channels=[],
+        result=(
+            artifact_result(verifier=verifier)
+            if where == "final_verifier"
+            else answer_result(verifier=verifier if where == "verifier" else None)
+        ),
+    )
+    async with sample(turns=1):
+        with pytest.raises(BaseException) as raised:
+            await agent_swarm(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    [error] = _leaves(raised.value)
+    assert isinstance(error, RuntimeError) and str(error) == "the provider failed"
+    assert (ledger.ended_by, ledger.interrupted) == ("sample_limit:turn", True)
+
+
+@pytest.mark.anyio
+async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step() -> None:
+    # the final step's verifier is cancelled from outside while its own task group
+    # runs: its body raises the limit its refused call met, and its child task the
+    # cancellation, which a backend may group with it
+    model = scripted_model()
+    calls: list[str] = []
+
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        calls.append(answer)
+        if len(calls) == 1:
+            return Verdict(passed=True)
+        try:
+            await model.generate("check")
+        except LimitExceededError as ex:
+            refused = ex
+        else:
+            raise AssertionError("the call was not refused")
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(anyio.sleep_forever)
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                raise refused from None
+        return Verdict(passed=True)
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("member")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    agent_swarm = swarm(
+        member(generator(model, answer="42"), name="member"),
+        controller=_controller(run_controller, f"limits_test_group_{uuid4().hex}"),
+        channels=[],
+        result=artifact_result(verifier=verifier),
+    )
+    async with sample(turns=1):
+        with anyio.move_on_after(0.5) as scope:
+            await agent_swarm(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    assert scope.cancelled_caught and len(calls) == 2
+    assert (ledger.ended_by, ledger.interrupted, ledger.final_cancelled) == (
+        "sample_limit:turn",
+        True,
+        True,
+    )
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "budget,stop_reason",
@@ -2885,16 +3016,49 @@ def _idles(model: Model, seconds: float) -> Agent:
 
 
 @agent
-def _catches_its_limit(model: Model) -> Agent:
-    # one call, whose limit error the agent drops, as a tool consumes it
+def _catches_its_limit(model: Model, calls: int = 1) -> Agent:
+    # `calls` calls, whose limit errors the agent drops, as a tool consumes them
     async def execute(state: AgentState) -> AgentState:
-        try:
-            state.output = await model.generate(state.messages)
-        except LimitExceededError:
-            pass
+        for _ in range(calls):
+            try:
+                state.output = await model.generate(state.messages)
+            except LimitExceededError:
+                pass
         return state
 
     return execute
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["token", "cost"])
+async def test_the_watch_holds_a_sample_limit_reached_exactly(kind: str) -> None:
+    # the first call spends exactly the sample's limit, which allows it; the second is
+    # refused for reaching it, and the member drops that error. Inspect's exit check
+    # records only an exceeded limit, so only the watch holds this one.
+    async with sample(
+        tokens=TOKENS_PER_CALL if kind == "token" else None,
+        cost=1.0 if kind == "cost" else None,
+    ):
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                member(
+                    _catches_its_limit(scripted_model(cost=1.0), calls=2),
+                    name="spender",
+                ),
+                channels=[],
+                budget=Budget(derive=False),
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        roots = sample_limits()
+        ledger = _ledger()
+    root = roots.token if kind == "token" else roots.cost
+    assert raised.value.source is root
+    assert raised.value.value == raised.value.limit
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        f"sample_limit:{kind}",
+        False,
+    )
+    assert [m.status for m in ledger.members] == ["submitted"]
 
 
 @pytest.mark.anyio
