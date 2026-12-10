@@ -2888,35 +2888,47 @@ async def test_the_first_held_limit_is_raised_over_a_later_one() -> None:
 
 
 # A model call refused by the sample's turn limit, raised in a group with an error of
-# the provider's, caused by another, as overlapping calls raise them.
-async def _refused_with_a_foreign_error(model: Model) -> None:
+# the provider's, as overlapping calls raise them. The provider's error was raised from
+# `underlying` (`chain` "cause") or while handling it ("context").
+async def _refused_with_a_foreign_error(
+    model: Model, chain: str, underlying: ConnectionError
+) -> None:
+    try:
+        try:
+            raise underlying
+        except ConnectionError as ex:
+            if chain == "cause":
+                raise RuntimeError("the provider failed") from ex
+            raise RuntimeError("the provider failed")  # noqa: B904
+    except RuntimeError as ex:
+        foreign = ex
     try:
         await model.generate("x")
     except LimitExceededError as ex:
-        foreign = RuntimeError("the provider failed")
-        foreign.__cause__ = ConnectionError("the connection was reset")
         raise ExceptionGroup("calls", [ex, foreign]) from None
     raise AssertionError("the call was not refused")
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("chain", ["cause", "context"])
 @pytest.mark.parametrize(
     "where", ["background", "controller", "verifier", "final_verifier"]
 )
 async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
-    where: str,
+    where: str, chain: str
 ) -> None:
     # the member's call reaches the sample's turn limit of 1; the site's next call is
     # refused, in a group with a foreign error: the limit is held, and the foreign
-    # error alone is raised
+    # error alone is raised, with its own cause or context
     model = scripted_model()
     calls: list[str] = []
+    underlying = ConnectionError("the connection was reset")
 
     async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
         calls.append(answer)
         # the final step's call is the second, after the run checked the submission
         if where == "verifier" or len(calls) > 1:
-            await _refused_with_a_foreign_error(model)
+            await _refused_with_a_foreign_error(model, chain, underlying)
         return Verdict(passed=True)
 
     async def run_controller(control: SwarmControl) -> StopReason:
@@ -2924,7 +2936,7 @@ async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
         async for _ in control.events():
             pass
         if where == "controller":
-            await _refused_with_a_foreign_error(model)
+            await _refused_with_a_foreign_error(model, chain, underlying)
         return "all_done"
 
     @agent
@@ -2935,7 +2947,7 @@ async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
 
             async def call() -> None:
                 try:
-                    await _refused_with_a_foreign_error(model)
+                    await _refused_with_a_foreign_error(model, chain, underlying)
                 finally:
                     done.set()
 
@@ -2964,8 +2976,12 @@ async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
         ledger = _ledger()
     [error] = _leaves(raised.value)
     assert isinstance(error, RuntimeError) and str(error) == "the provider failed"
-    # with the cause it had
-    assert isinstance(error.__cause__, ConnectionError)
+    # with the chain it had
+    if chain == "cause":
+        assert error.__cause__ is underlying
+    else:
+        assert error.__cause__ is None and not error.__suppress_context__
+        assert error.__context__ is underlying
     assert (ledger.ended_by, ledger.interrupted) == ("sample_limit:turn", True)
 
 
@@ -3143,6 +3159,28 @@ async def test_the_watch_holds_a_sample_limit_reached_exactly(
         False,
     )
     assert [m.status for m in ledger.members] == ["submitted"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["token", "cost"])
+async def test_the_watch_allows_a_call_that_spends_exactly_the_limit(kind: str) -> None:
+    # the member's one call spends exactly the sample's limit, which allows it, and it
+    # makes no other: nothing is held, and the swarm ends as it would have
+    async with sample(
+        tokens=TOKENS_PER_CALL if kind == "token" else None,
+        cost=1.0 if kind == "cost" else None,
+    ):
+        await swarm(
+            member(_catches_its_limit(scripted_model(cost=1.0)), name="spender"),
+            channels=[],
+            budget=Budget(derive=False),
+        )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+        record = _transcript_result(store())
+    assert (ledger.ended_by, ledger.interrupted) == (None, False)
+    assert ledger.stop_reason != "sample_limit"
+    assert [m.status for m in ledger.members] == ["submitted"]
+    assert record is not None and not record.final.provisional
 
 
 @pytest.mark.anyio

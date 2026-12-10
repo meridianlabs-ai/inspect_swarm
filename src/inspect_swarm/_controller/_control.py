@@ -962,6 +962,8 @@ class SwarmRun:
                     await self._census(self._isolation)
                 if error is None:
                     # the final step, outside the caps: only the sample's limits apply
+                    final_held = False
+                    remaining: BaseException | None = None
                     try:
                         with ExitStack() as final:
                             for node in self._final_meter.nodes:
@@ -1001,11 +1003,14 @@ class SwarmRun:
                         held, rest = take_held(ex, self._hold)
                         if held is None:
                             raise
+                        final_held = True
                         if rest is not None:
-                            # without the wrapping group as its context, and with the
-                            # cause it already had
                             remaining = unwrap(rest)
-                            raise remaining from remaining.__cause__
+                    if remaining is not None:
+                        # raised outside the handler, so that it keeps its own cause
+                        # and context
+                        raise remaining
+                    if final_held:
                         # a call that caught a cancellation and then met the limit:
                         # the cancellation still ends the final step
                         await end_if_cancelled()
