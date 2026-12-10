@@ -55,6 +55,7 @@ _STOP_CATEGORIES = frozenset(
         "quiescence",
         "swarm_cap",
         "swarm_time",
+        "sample_limit",
     }
 )
 

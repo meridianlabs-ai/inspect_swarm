@@ -267,6 +267,7 @@ async def sample(
     cost: float | None = None,
     time: float | None = None,
     messages: int | None = None,
+    turns: int | None = None,
 ) -> AsyncGenerator[Transcript]:
     """The limit roots, store and transcript of a running sample."""
     # the registry's limiters are bound to the async backend that created them
@@ -280,7 +281,7 @@ async def sample(
             token_limit(tokens),
             cost_limit(cost),
             message_limit(messages),
-            turn_limit(None),
+            turn_limit(turns),
             working_limit(None),
             time_limit(time),
         ):

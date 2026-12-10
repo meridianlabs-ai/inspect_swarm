@@ -4,11 +4,19 @@ from typing import Literal
 
 import anyio
 import pytest
-from inspect_ai.util import Limit, LimitExceededError, background, token_limit
+from inspect_ai.util import (
+    Limit,
+    LimitExceededError,
+    background,
+    sample_limits,
+    token_limit,
+)
 from inspect_ai.util._background import background_target
 
 from inspect_swarm._background import MemberBackground
 from inspect_swarm._budget import MemberContext
+
+from .swarm_runtime import sample
 
 
 def _member() -> MemberContext:
@@ -69,38 +77,49 @@ async def test_the_owner_runs_background_work_and_cancels_what_is_left() -> None
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "contained,type,raised",
+    "source,type,raised",
     [
-        pytest.param(True, "token", False, id="contained"),
-        # a sample limit
-        pytest.param(False, "token", True, id="outside-contain"),
+        pytest.param("contained", "token", False, id="contained"),
+        pytest.param("outside-contain", "token", True, id="outside-contain"),
         pytest.param(None, "token", True, id="sourceless"),
         # the task stopped itself
         pytest.param(None, "custom", False, id="sourceless-custom"),
+        # the member's hold takes it
+        pytest.param("sample", "token", False, id="sample-limit"),
     ],
 )
 async def test_a_limit_from_a_contained_node_ends_only_its_task(
-    contained: bool | None, type: Literal["token", "custom"], raised: bool
+    source: str | None, type: Literal["token", "custom"], raised: bool
 ) -> None:
-    member_node, sample_node = token_limit(10), token_limit(10)
-    source = None if contained is None else member_node if contained else sample_node
+    member_node, other_node = token_limit(10), token_limit(10)
     sibling_done = anyio.Event()
     block_done = False
+    held: list[LimitExceededError] = []
 
     async def sibling() -> None:
         await anyio.sleep(0.05)
         sibling_done.set()
 
-    owner = MemberBackground(_member(), contain=[member_node])
-    with pytest.raises(LimitExceededError) if raised else nullcontext():
-        async with owner:
-            background(_limit_error(source, type))
-            background(sibling)
-            await anyio.sleep(0.1)
-            block_done = True
+    context = _member()
+    context.hold = held.append
+    async with sample():
+        node = {
+            "contained": member_node,
+            "outside-contain": other_node,
+            "sample": sample_limits().token,
+            None: None,
+        }[source]
+        owner = MemberBackground(context, contain=[member_node])
+        with pytest.raises(LimitExceededError) if raised else nullcontext():
+            async with owner:
+                background(_limit_error(node, type))
+                background(sibling)
+                await anyio.sleep(0.1)
+                block_done = True
     assert sibling_done.is_set() is not raised
     assert block_done is not raised
     assert owner.cancelled == (1 if raised else 0)
+    assert [error.source for error in held] == ([node] if source == "sample" else [])
 
 
 @pytest.mark.anyio

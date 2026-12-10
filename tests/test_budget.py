@@ -90,6 +90,7 @@ from inspect_swarm import (
     leaderless,
     member,
     swarm,
+    swarm_result,
     synthesize,
 )
 from inspect_swarm._budget import (
@@ -1481,20 +1482,59 @@ def test_without_derived_caps_the_sample_limit_ends_the_swarm(
     assert "budget_test:after_swarm" not in sample.store
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.caps == {"cost": None, "tokens": None, "time": None}
-    # the sample's limit error ended the member, not a swarm cap
-    assert ledger.stop_reason != "swarm_cap"
-    assert [m.status for m in ledger.members] == ["errored"]
+    # the swarm held the sample's limit and stopped in order before raising it
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        f"sample_limit:{kind}",
+        False,
+    )
+    assert [m.status for m in ledger.members] == [f"sample_limit:{kind}"]
     assert ledger.calls == Calls(calls=11)
+
+
+def test_a_sample_limit_gives_the_other_members_grace(tmp_path: Path) -> None:
+    # two members under a $10.50 sample cost limit and no derived caps: one makes $1
+    # calls until it is stopped, the other is in a long tool call. The sample's limit
+    # stops the swarm in order: the waiter finishes in its grace, the final step runs,
+    # and the limit is then raised, so the next solver does not run
+    gc.collect()
+    model = scripted_model(cost=1.0)
+    agent_swarm = swarm(
+        [
+            member(generator(model, calls=None), name="spender"),
+            member(sleeper(0.2), name="waiter"),
+        ],
+        channels=[],
+        budget=Budget(derive=False),
+    )
+    sample = _eval_then_mark(tmp_path, agent_swarm, model, cost_limit=10.5)
+    assert sample.limit is not None and sample.limit.type == "cost"
+    assert "budget_test:after_swarm" not in sample.store
+    ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
+    assert {m.name: m.status for m in ledger.members} == {
+        "spender": "sample_limit:cost",
+        "waiter": "submitted",
+    }
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:cost",
+        False,
+    )
+    assert ledger.total_complete
+    record = swarm_result(sample)
+    assert record is not None and not record.final.provisional
 
 
 @pytest.mark.parametrize(
     "cost, member_limit, calls, sample_raises, status, made",
     [
         # one call reaches the member's limit and the sample's at once
-        pytest.param(2.0, 1.0, None, True, "errored", 1, id="lower"),
+        pytest.param(2.0, 1.0, None, True, "sample_limit:cost", 1, id="lower"),
         # one call reaches both exactly; the next call is refused by both
-        pytest.param(1.5, 1.5, None, True, "errored", 1, id="equal-then-retry"),
-        pytest.param(1.5, 2.0, None, True, "errored", 1, id="higher"),
+        pytest.param(
+            1.5, 1.5, None, True, "sample_limit:cost", 1, id="equal-then-retry"
+        ),
+        pytest.param(1.5, 2.0, None, True, "sample_limit:cost", 1, id="higher"),
         pytest.param(1.5, 1.5, 1, False, "submitted", 1, id="equal-no-retry"),
     ],
 )
@@ -1601,7 +1641,7 @@ def test_without_derived_caps_a_stop_between_calls_leaves_the_sample_cost_limit_
 @pytest.mark.parametrize(
     "cost, ends_sample, status",
     [
-        pytest.param(2.0, True, "errored", id="exceeds"),
+        pytest.param(2.0, True, "sample_limit", id="exceeds"),
         pytest.param(1.5, False, "swarm_cap", id="equals"),
     ],
 )
@@ -1610,7 +1650,8 @@ def test_with_derived_caps_a_call_exceeding_the_sample_limit_ends_the_sample(
 ) -> None:
     # one call trips the $1.425 derived cap under a $1.50 sample limit: Inspect checks
     # both after the call, with `>`, so a $2 call ends the sample on its limit while a
-    # $1.50 call trips the cap alone; either way the cap stops the swarm
+    # $1.50 call trips the cap alone. The swarm meter's watch is checked before the
+    # cap, so a call that reaches the sample's limit stops the swarm on it
     gc.collect()
     sample = _swarm_then_mark(tmp_path, Budget(), cost=cost, cost_limit=1.5)
     if ends_sample:
@@ -1620,8 +1661,10 @@ def test_with_derived_caps_a_call_exceeding_the_sample_limit_ends_the_sample(
         assert sample.limit is None
         assert sample.store["budget_test:after_swarm"] is True
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
-    assert ledger.stop_reason == "swarm_cap"
-    assert [m.status for m in ledger.members] == [status]
+    assert ledger.stop_reason == status
+    assert [m.status for m in ledger.members] == [
+        "sample_limit:cost" if ends_sample else "swarm_cap"
+    ]
 
 
 @agent
@@ -1639,10 +1682,10 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
     tmp_path: Path,
 ) -> None:
     # one $2 call reaches the $1 cap and the $1.50 sample limit: the sample's error
-    # comes first, and is consumed, but the cap still stops the swarm and so its
-    # waiting peer. The sample's limit is checked once at the crossing, so it records
-    # one event there; Inspect's exit check records the consumed limit once more when
-    # the solvers return, as it does for any solver that catches it
+    # comes first, and is consumed, but the swarm meter's watch, checked before the
+    # cap, has held it and stopped the swarm and so its waiting peer. The sample's
+    # limit records one event, at the crossing; the swarm raises the held limit, so
+    # Inspect's exit check does not record it again
     gc.collect()
     model = scripted_model(cost=2.0)
     agent_swarm = swarm(
@@ -1652,10 +1695,14 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
     )
     sample = _eval_then_mark(tmp_path, agent_swarm, model, cost_limit=1.5)
     limit_events = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
-    assert [e.type for e in limit_events] == ["cost", "cost"]
+    assert [e.type for e in limit_events] == ["cost"]
     assert sample.limit is not None and sample.limit.type == "cost"
+    assert "budget_test:after_swarm" not in sample.store
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
-    assert ledger.stop_reason == "swarm_cap"
+    assert (ledger.stop_reason, ledger.ended_by) == (
+        "sample_limit",
+        "sample_limit:cost",
+    )
     statuses = {m.name: m.status for m in ledger.members}
     assert statuses == {"spender": "submitted", "waiter": "cancelled"}
 
@@ -1714,8 +1761,8 @@ def test_a_call_in_a_nested_swarm_reaching_the_sample_limit_ends_the_sample(
     tmp_path: Path, outer_derive: bool, inner_derive: bool
 ) -> None:
     # a $2 call inside a nested swarm, under the outer member's $1 cost limit and a
-    # $1.50 sample cost limit: whichever swarm owns the nodes it reaches, the sample's
-    # limit ends the sample, and each reached cap still stops its own swarm
+    # $1.50 sample cost limit: whichever swarm owns the nodes it reaches, each swarm
+    # holds the sample's limit and stops in order, and the limit ends the sample
     gc.collect()
     model = scripted_model(cost=2.0)
     inner = swarm(generator(model), channels=[], budget=Budget(derive=inner_derive))
@@ -1734,13 +1781,11 @@ def test_a_call_in_a_nested_swarm_reaching_the_sample_limit_ends_the_sample(
     assert "budget_test:after_swarm" not in sample.store
     limit_events = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
     assert [e.type for e in limit_events] == ["cost"]
-    # the inner swarm ends first; a swarm with derived caps reached its $1.425 cap
+    # the inner swarm ends first; each swarm's watch stops it ahead of any cap
     assert [
-        (ledger.stop_reason, [m.status for m in ledger.members]) for ledger in ledgers
-    ] == [
-        ("swarm_cap" if inner_derive else "all_done", ["errored"]),
-        ("swarm_cap" if outer_derive else "all_done", ["errored"]),
-    ]
+        (ledger.stop_reason, [m.status for m in ledger.members], ledger.interrupted)
+        for ledger in ledgers
+    ] == [("sample_limit", ["sample_limit:cost"], False)] * 2
 
 
 def test_an_explicit_cap_without_derived_caps_stops_the_swarm(

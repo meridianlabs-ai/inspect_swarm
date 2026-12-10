@@ -16,7 +16,7 @@ from inspect_ai.agent import Agent, AgentState
 from inspect_ai.log._samples import sample_active
 from inspect_ai.model import ChatMessage, ChatMessageUser, ModelOutput
 from inspect_ai.solver._task_state import sample_state
-from inspect_ai.util import Limit, current_span_id, sample_limits
+from inspect_ai.util import Limit, LimitExceededError, current_span_id, sample_limits
 from inspect_ai.util._checkpoint.checkpointer_noop import (
     _NoopCheckpointer,  # pyright: ignore[reportPrivateUsage]
 )
@@ -25,7 +25,7 @@ from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
 
-from .._background import cancellation
+from .._background import cancellation, take_held
 from .._budget import (
     Budget,
     BudgetState,
@@ -146,7 +146,7 @@ class MemberHandle(Protocol):
 
     @property
     def status(self) -> str | None:
-        """How the member ended, once it has: `submitted`, `unsubmitted`, `stopped`, `share`, `member_limit:<type>`, `swarm_cap`, `cancelled` or `errored`."""
+        """How the member ended, once it has: `submitted`, `unsubmitted`, `stopped`, `share`, `member_limit:<type>`, `swarm_cap`, `sample_limit:<type>`, `cancelled` or `errored`."""
         ...
 
     @property
@@ -656,6 +656,7 @@ class SwarmRun:
         for m in self._members:
             m.gate.loop_bound = self.operator.members[m.name].loop_bound
             m.context.fatal = self._fail
+            m.context.hold = self._hold
         self._state = state
         self._input = list(input)
         # the final-answer chain, which check_chain() has checked against the result
@@ -690,6 +691,9 @@ class SwarmRun:
         self._supervisor_ended = False
         # set as an error from a member or the controller leaves it, ending the swarm
         self._failed = False
+        # the first limit error holding a sample limit that the swarm held, raised once
+        # the swarm has ended unless an error or a cancellation ended it
+        self._held: LimitExceededError | None = None
         # the task running the swarm, set by run()
         self._host: TaskInfo | None = None
         self._member_ctx: contextvars.Context | None = None
@@ -907,6 +911,9 @@ class SwarmRun:
                 ExitStack() as meter,
             ):
                 self._marker = marker
+                # the sample-limit watch: the call that reaches the sample's cost or
+                # token limit begins the swarm's stop at once
+                self._swarm_meter.watch(self._hold)
                 for node in self._swarm_meter.nodes:
                     meter.enter_context(node)
                 try:
@@ -945,47 +952,57 @@ class SwarmRun:
                 except (Exception, BaseExceptionGroup) as ex:
                     # a foreign error from a member, the controller or the verifier, or
                     # on trio a cancellation grouped with such errors. Each wrapper has
-                    # removed the limit errors wholly its own, so what is left is
-                    # raised as it is, a single leaf bare: a combined limit error led
-                    # by a member's limit or a cap still holds a limit that is not the
-                    # swarm's. A cancellation skips the final step.
+                    # held the sample limits and removed the limit errors wholly its
+                    # own, so what is left is raised as it is, a single leaf bare: a
+                    # combined limit error led by a member's limit or a cap still holds
+                    # a limit that is not the swarm's. A cancellation skips the final
+                    # step.
                     error = unwrap(ex)
                 if error is None and self._isolation is not None:
                     await self._census(self._isolation)
                 if error is None:
                     # the final step, outside the caps: only the sample's limits apply
-                    with ExitStack() as final:
-                        for node in self._final_meter.nodes:
-                            final.enter_context(node)
-                        self._finalising = True
-                        await self._verify_left()
-                        await self._take_final_verdict()
-                        synthesis = await synthesize_answer(
-                            self._input,
-                            self._results(),
-                            self._outputs(),
-                            self._answers(),
-                            self._chain,
-                            self._pick,
-                        )
-                        # a model call that caught a cancellation returned: its
-                        # answer is discarded, and the cancellation ends the final
-                        # step here
-                        await end_if_cancelled()
-                        self._synthesis = synthesis
-                        finalise(
-                            self._state,
-                            self._input,
-                            self._results(),
-                            self._outputs(),
-                            self._chain,
-                            self._pick,
-                            span_id=self._span_id,
-                            stop_reason=self.stop_reason,
-                            answers=self._answers(),
-                            synthesis=self._synthesis,
-                        )
-                    ended = True
+                    try:
+                        with ExitStack() as final:
+                            for node in self._final_meter.nodes:
+                                final.enter_context(node)
+                            self._finalising = True
+                            await self._verify_left()
+                            await self._take_final_verdict()
+                            synthesis = await synthesize_answer(
+                                self._input,
+                                self._results(),
+                                self._outputs(),
+                                self._answers(),
+                                self._chain,
+                                self._pick,
+                            )
+                            # a model call that caught a cancellation returned: its
+                            # answer is discarded, and the cancellation ends the final
+                            # step here
+                            await end_if_cancelled()
+                            self._synthesis = synthesis
+                            finalise(
+                                self._state,
+                                self._input,
+                                self._results(),
+                                self._outputs(),
+                                self._chain,
+                                self._pick,
+                                span_id=self._span_id,
+                                stop_reason=self.stop_reason,
+                                answers=self._answers(),
+                                synthesis=self._synthesis,
+                            )
+                        ended = True
+                    except (Exception, BaseExceptionGroup) as ex:
+                        # a sample limit the final step meets is held, and ends it
+                        # with the answer provisional; anything else is raised
+                        held, rest = take_held(ex, self._hold)
+                        if held is None:
+                            raise
+                        if rest is not None:
+                            raise unwrap(rest) from None
         except Exception as ex:
             # from the start event or the final step, under the sample's limits
             error = escaping = ex
@@ -1027,27 +1044,34 @@ class SwarmRun:
                         )
                     except Exception as ex:
                         failures.append(ex)
+                    # an error or a cancellation ended the swarm; held limits alone,
+                    # including one that ended the final step, do not
+                    interrupted = error is not None or escaping is not None
                     failures += self._account(
                         interval,
                         timeline,
                         chosen,
                         ended=ended,
+                        interrupted=interrupted,
                         error=error,
                         # the final step awaits the verifier and synthesize's model
                         # call, so a cancellation can end it
                         final_cancelled=self._finalising
                         and not ended
                         and isinstance(escaping, anyio.get_cancelled_exc_class()),
-                        failed=not ended or bool(failures),
+                        failed=interrupted or bool(failures),
                     )
                     # the error or cancellation that ended the swarm stays the one
-                    # raised, else the first failure here; the others become its notes
+                    # raised, else the first limit held, else the first failure here;
+                    # the others become its notes
                     # `is not None`, as an exception's truthiness is its own to define
                     first = (
                         escaping
                         if escaping is not None
                         else error
                         if error is not None
+                        else self._held
+                        if self._held is not None
                         else failures[0]
                         if failures
                         else None
@@ -1075,12 +1099,16 @@ class SwarmRun:
                 timeline.close()
         if error is not None:
             raise error
+        if self._held is not None:
+            # unchanged, so that Inspect records the sample's limit
+            raise self._held
 
     # The ledger and the metrics of a swarm that started, written however it ends, even
     # when its record could not be (`chosen` is the record's final answer, `None` when
     # it could not be made); returns what failed rather than raising it, so that the
-    # error that ended the swarm stays the one raised. `failed` says whether the run
-    # already fails: it did not complete its final step, or its record was not written.
+    # error that ended the swarm stays the one raised. `interrupted` says whether an
+    # error or a cancellation ended the swarm, and `failed` whether the run already
+    # fails: it was interrupted, or its record was not written.
     def _account(
         self,
         interval: LedgerInterval,
@@ -1088,6 +1116,7 @@ class SwarmRun:
         chosen: FinalRecord | None,
         *,
         ended: bool,
+        interrupted: bool,
         error: BaseException | None,
         final_cancelled: bool,
         failed: bool,
@@ -1118,8 +1147,13 @@ class SwarmRun:
                 swarm=self._swarm_meter,
                 # the operator's stop is settled below, once the metrics write is known
                 stop_reason=self.stop_reason,
-                ended_by=None if ended else _exhaustion(error),
-                interrupted=not ended,
+                # the first limit held, whatever followed it
+                ended_by=f"sample_limit:{self._held.type}"
+                if self._held is not None
+                else None
+                if ended
+                else _exhaustion(error),
+                interrupted=interrupted,
                 final_cancelled=final_cancelled,
             )
         except Exception as ex:
@@ -1212,6 +1246,14 @@ class SwarmRun:
         self._effective_grace = grace
         self._stopped.set()
 
+    # A limit error holding a sample limit, from the watch or from where the error left
+    # a member, its background work, the controller, the verifier or the final step:
+    # the first is kept, to be raised once the swarm has ended, and the swarm stops.
+    def _hold(self, error: LimitExceededError) -> None:
+        if self._held is None:
+            self._held = error
+        self.stop("sample_limit")
+
     # The controller's task: an error leaving it ends the swarm, so the stop guard closes
     # as it leaves, before the task group learns of it (on asyncio, a callback later).
     async def _controller_task(
@@ -1247,8 +1289,12 @@ class SwarmRun:
                 # cancellation
                 rest = _without_refusals(ex)
                 assert rest is not None
-                _, _, grouped = classify_errors(
-                    rest, self._caps, self._runtime_lever.nodes, self._marker
+                _, _, _, grouped = classify_errors(
+                    rest,
+                    self._caps,
+                    self._runtime_lever.nodes,
+                    self._hold,
+                    self._marker,
                 )
                 assert grouped is not None
             if grouped is not None:
@@ -1260,9 +1306,10 @@ class SwarmRun:
             if rest is None:
                 # the stop is under way
                 return
-            # a cap began the swarm's stop when it was reached
-            _, _, foreign = classify_errors(
-                rest, self._caps, self._runtime_lever.nodes, self._marker
+            # a cap began the swarm's stop when it was reached, and a sample limit is
+            # held, which begins it
+            _, _, _, foreign = classify_errors(
+                rest, self._caps, self._runtime_lever.nodes, self._hold, self._marker
             )
             if foreign is not None:
                 raise foreign
@@ -1542,19 +1589,23 @@ class SwarmRun:
         except BaseExceptionGroup as ex:
             # on trio, a cancellation grouped with errors: the runtime's own leaves
             # leave it here, and the rest is raised
-            _, _, grouped = classify_errors(
-                ex, self._caps, self._runtime_lever.nodes, self._marker
+            _, _, _, grouped = classify_errors(
+                ex, self._caps, self._runtime_lever.nodes, self._hold, self._marker
             )
             assert grouped is not None
         if grouped is not None:
             raise grouped
         if error is not None:
-            # the lever closed by the stop, or a reached cap, refused its model call
-            _, _, foreign = classify_errors(
-                error, self._caps, self._runtime_lever.nodes, self._marker
+            # the lever closed by the stop, a reached cap, or a sample limit, which is
+            # held, refused its model call
+            _, held, _, foreign = classify_errors(
+                error, self._caps, self._runtime_lever.nodes, self._hold, self._marker
             )
             if foreign is not None:
                 raise foreign
+            if held is not None and self._finalising:
+                # the final step ends on it
+                raise held
             return
         if cancelled():
             # cancelled while the verifier ran, which caught the cancellation and

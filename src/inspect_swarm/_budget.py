@@ -62,7 +62,7 @@ class Budget(BaseModel):
     """Seconds members have, at most, to finish calls already in flight after a stop. If the sample has a time limit, this period is capped at half its remaining time."""
 
     derive: bool = True
-    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: the sample's own limits then end the swarm as they end any solver."""
+    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: the sample's own limits then end the run as they end any solver, after the swarm has stopped its members in order and run its final step."""
 
     @model_validator(mode="after")
     def _check_fields(self) -> "Budget":
@@ -368,6 +368,9 @@ class MemberContext:
     # called, set by the runtime, as soon as an error that ends the member and the swarm
     # is known in the member's work, before any cleanup awaits
     fatal: Callable[[], None] = lambda: None
+    # called, set by the runtime, with each limit error holding a sample limit that the
+    # member's work ends on: the runtime keeps the first and stops the swarm
+    hold: Callable[[LimitExceededError], None] = lambda error: None
 
 
 current_member: ContextVar[MemberContext | None] = ContextVar(
@@ -385,6 +388,9 @@ class SwarmNode(Limit):
     role: NodeRole
     # set by the runtime on the swarm's caps
     stop_swarm: Callable[[str], None] | None = None
+    # set by the runtime on the swarm meter's nodes: the runtime's hold, which the node
+    # gives the sample's limit error of its kind on every check that reaches it
+    hold: Callable[[LimitExceededError], None] | None = None
 
     def exceeded(
         self,
@@ -448,6 +454,8 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         # a lever's stop gate for calls made while cost metering is suspended, when
         # Inspect skips the cost tree and its gate there
         self.reason: str | None = None
+        # with `hold`, the sample's token limit, which the node watches
+        self.watched: _TokenLimit | None = None
 
     @property
     def model_usage(self) -> ModelUsage:
@@ -458,7 +466,35 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         if usage.total_cost is None:
             self.unpriced_calls += 1
 
+    # The sample-limit watch: checked exactly when the sample's node is, after it and
+    # with the same comparison, so it holds the sample's error on every check on which
+    # that node raises. It raises nothing itself.
+    def _watch(self, raise_for_equal: bool) -> None:
+        sample = self.watched
+        assert sample is not None and self.hold is not None
+        limit = sample.limit
+        total = sample.usage
+        if limit is None or not (total > limit or (raise_for_equal and total == limit)):
+            return
+        # the error as the sample's node raises it
+        status = "reached" if total == limit else "exceeded"
+        values = f"value: {total:,}; limit: {limit:,}"
+        match sample.type:
+            case "all":
+                message = f"Token limit {status}. {values}"
+            case "output":
+                message = f"Output token limit {status}. {values}"
+            case _:
+                message = f"Token limit {status} ({sample.type}). {values}"
+        self.hold(
+            LimitExceededError(
+                "token", value=total, limit=limit, message=message, source=sample
+            )
+        )
+
     def _check_self(self, raise_for_equal: bool = False) -> None:
+        if self.hold is not None:
+            self._watch(raise_for_equal)
         total = self._metering.value(self._usage)
         if self.reason is not None and cost_limit_tree.is_suspended():
             self.exceeded("custom", "token", total, total, "", self.reason)
@@ -485,13 +521,37 @@ class SwarmCostNode(SwarmNode, _CostLimit):
         # a lever's stop gate: once closed, the node refuses every call it is checked
         # for, and raises after a call in flight
         self.reason: str | None = None
+        # with `hold`, the sample's cost limit, which the node watches
+        self.watched: _CostLimit | None = None
 
     def record(self, cost: float) -> None:
         super().record(cost)
         if token_limit_tree.is_suspended():
             self.suspended_cost += cost
 
+    # The sample-limit watch, as the token node's.
+    def _watch(self, raise_for_equal: bool) -> None:
+        sample = self.watched
+        assert sample is not None and self.hold is not None
+        limit = sample.limit
+        cost = sample.usage
+        if limit is None or not (cost > limit or (raise_for_equal and cost == limit)):
+            return
+        # the error as the sample's node raises it
+        status = "reached" if cost == limit else "exceeded"
+        self.hold(
+            LimitExceededError(
+                "cost",
+                value=cost,
+                limit=limit,
+                message=f"Cost limit {status}. value: ${cost:,.4f}; limit: ${limit:,.4f}",
+                source=sample,
+            )
+        )
+
     def _check_self(self, raise_for_equal: bool = False) -> None:
+        if self.hold is not None:
+            self._watch(raise_for_equal)
         cost = self.usage
         if self.reason is not None:
             self.exceeded("custom", "cost", cost, cost, "", self.reason)
@@ -518,6 +578,16 @@ class MeterNodes:
     @property
     def nodes(self) -> list[Limit]:
         return [self.token_node, self.cost_node]
+
+    # Makes these nodes the sample-limit watch: each watches the sample's limit of its
+    # kind and gives `hold` that limit's error on every check that reaches it.
+    def watch(self, hold: Callable[[LimitExceededError], None]) -> None:
+        limits = sample_limits()
+        assert isinstance(limits.token, _TokenLimit)
+        assert isinstance(limits.cost, _CostLimit)
+        self.token_node.watched = limits.token
+        self.cost_node.watched = limits.cost
+        self.token_node.hold = self.cost_node.hold = hold
 
 
 # A member's (or the runtime's) meter, with no limit until the runtime stops it.

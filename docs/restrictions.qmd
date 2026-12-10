@@ -16,8 +16,8 @@ A bridged member runs a CLI agent in the sandbox through Inspect's agent bridge.
 
 In two rare cases, a bridged member's recorded status and `ended_by` can differ from a native member's:
 
-- a CLI retry, or another request already in flight, reaches an enclosing limit after the member reached its own. A swarm cap, share or stop changes its status to `swarm_cap`, `share` or `stopped`; a caller's limit makes it `errored` and propagates to that caller;
-- the bridged agent is cancelled before its CLI exits, after one of its generations exceeded the sample's limit. `ended_by` stays empty. Inspect still records a sample token, cost or turn limit when the solvers return.
+- a CLI retry, or another request already in flight, reaches an enclosing limit after the member reached its own. A swarm cap, share or stop changes its status to `swarm_cap`, `share` or `stopped`; a sample limit changes it to `sample_limit:<type>`; a caller's limit makes it `errored` and propagates to that caller;
+- the bridged agent is cancelled before its CLI exits, after one of its generations exceeded the sample's turn or message limit. The swarm does not stop on that limit, and `ended_by` stays empty. Inspect still records an exceeded turn limit when the solvers return, but not a message limit. A sample cost or token limit is not lost this way: the swarm stops on it at the generation that reaches it.
 
 In both, once the bridge keeps an error it refuses the CLI's later requests and new host-tool calls. A request or host tool it admitted earlier goes on: its model calls, compactions included, stop only at a reached token, cost or turn limit, not at a kept message limit. Calls already dispatched finish and are charged. An approval or review of a tool call that is already pending can still call its model, subject to cost limits. The [limits design](https://github.com/meridianlabs-ai/inspect_swarm/blob/main/design/swarm-limits.md#interactions) gives the outcome of each path.
 

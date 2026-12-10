@@ -515,10 +515,20 @@ async def test_a_limit_reached_in_a_child_ends_only_that_child(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("when", ["running", "drain"])
+@pytest.mark.parametrize(
+    "when,status",
+    [
+        # still in its long step when grace runs out
+        ("running", "cancelled"),
+        # its agent's return is kept through the drain
+        ("drain", "submitted"),
+    ],
+)
 async def test_a_sample_limit_reached_in_a_child_ends_the_sample(
-    when: str, tmp_path: Path
+    when: str, status: str, tmp_path: Path
 ) -> None:
+    # the child's call reaches the sample's token limit: the swarm holds it, the
+    # child's task ends alone, the swarm stops, and the limit is raised once it ends
     log: list[str] = []
     child = _Child("child", ["call"], model=scripted_model(Script(delay=0.2)))
     sample = await _eval(
@@ -552,7 +562,7 @@ async def test_a_sample_limit_reached_in_a_child_ends_the_sample(
     assert sample.output.completion == "early answer"
     assert {m.name: m.status for m in _record(sample).members} == {
         "early": "submitted",
-        "busy": "errored",
+        "busy": status,
     }
 
 

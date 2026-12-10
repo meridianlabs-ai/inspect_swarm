@@ -186,13 +186,13 @@ class SwarmLedger(BaseModel):
     """How far usage at the end went past each cap, keyed by `cost`, `tokens` and `time`. Only kinds over their cap appear."""
 
     stop_reason: str | None
-    """The reason the swarm stopped its members, from the first stop begun. `None` when no stop began, and in place of `operator` when the swarm failed or was cancelled."""
+    """The reason the swarm stopped its members, from the first stop begun: `sample_limit` when a sample token, cost, turn or message limit began it. `None` when no stop began, and in place of `operator` when the swarm failed or was cancelled."""
 
     ended_by: str | None
-    """The sample limit (`sample_limit:<type>`) or operator interrupt (`operator`) that ended the swarm, even during its own stop. `unknown` when an outside cause may have ended it but cannot be named. `None` when nothing from outside ended it."""
+    """The sample limit (`sample_limit:<type>`) or operator interrupt (`operator`) that ended the swarm, even during its own stop. A sample limit the swarm stopped on is named however the swarm then ended. `unknown` when an outside cause may have ended it but cannot be named. `None` when nothing from outside ended it."""
 
     interrupted: bool
-    """The swarm did not finish: an error, a limit or a cancellation ended it before or during its final step."""
+    """An error or a cancellation ended the swarm before or during its final step. A sample limit the swarm stopped on does not, even when it ended the final step."""
 
     final_cancelled: bool
     """The final step was cancelled."""
