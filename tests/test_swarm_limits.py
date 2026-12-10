@@ -2826,15 +2826,76 @@ async def test_a_sample_limit_is_held_where_it_is_met(
         assert record.members[0].verdict is None
 
 
+@pytest.mark.anyio
+async def test_the_first_held_limit_is_raised_over_a_later_one() -> None:
+    # a call in the member's background work reaches the sample's turn limit and the
+    # member's together, in one error; the member then answers, and the final step
+    # meets the sample's message limit, which is held too, but the first error is the
+    # one raised, as it was raised
+    model = scripted_model()
+    first: list[LimitExceededError] = []
+
+    @agent
+    def records_its_limit() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            state.output = await model.generate(state.messages)
+            done = anyio.Event()
+
+            async def call() -> None:
+                try:
+                    await model.generate("x")
+                except LimitExceededError as ex:
+                    first.append(ex)
+                    raise
+                finally:
+                    done.set()
+
+            background(call)
+            await done.wait()
+            return state
+
+        return execute
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("member")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    async with sample(turns=1, messages=1):
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                member(
+                    records_its_limit(),
+                    name="member",
+                    # its own message limit replaces the sample's for its conversation
+                    limits=[turn_limit(1), message_limit(10)],
+                ),
+                controller=_controller(run_controller, f"limits_test_{uuid4().hex}"),
+                channels=[],
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        roots = sample_limits()
+        ledger = _ledger()
+        record = _transcript_result(store())
+    [held] = first
+    assert raised.value is held
+    assert [limit.type for limit in held.limits] == ["turn", "turn"]
+    assert held.limits[0].source is roots.turn
+    assert getattr(held, "__notes__", None) is None
+    assert (ledger.ended_by, ledger.interrupted) == ("sample_limit:turn", False)
+    # the final step met the message limit, which left the answer provisional
+    assert record is not None and record.final.provisional
+
+
 # A model call refused by the sample's turn limit, raised in a group with an error of
-# the provider's, as overlapping calls raise them.
+# the provider's, caused by another, as overlapping calls raise them.
 async def _refused_with_a_foreign_error(model: Model) -> None:
     try:
         await model.generate("x")
     except LimitExceededError as ex:
-        raise ExceptionGroup(
-            "calls", [ex, RuntimeError("the provider failed")]
-        ) from None
+        foreign = RuntimeError("the provider failed")
+        foreign.__cause__ = ConnectionError("the connection was reset")
+        raise ExceptionGroup("calls", [ex, foreign]) from None
     raise AssertionError("the call was not refused")
 
 
@@ -2903,6 +2964,8 @@ async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
         ledger = _ledger()
     [error] = _leaves(raised.value)
     assert isinstance(error, RuntimeError) and str(error) == "the provider failed"
+    # with the cause it had
+    assert isinstance(error.__cause__, ConnectionError)
     assert (ledger.ended_by, ledger.interrupted) == ("sample_limit:turn", True)
 
 
@@ -3047,21 +3110,25 @@ def _catches_its_limit(model: Model, calls: int = 1) -> Agent:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("prior", [0, 1], ids=["fresh", "prior-spend"])
 @pytest.mark.parametrize("kind", ["token", "cost"])
-async def test_the_watch_holds_a_sample_limit_reached_exactly(kind: str) -> None:
-    # the first call spends exactly the sample's limit, which allows it; the second is
-    # refused for reaching it, and the member drops that error. Inspect's exit check
-    # records only an exceeded limit, so only the watch holds this one.
+async def test_the_watch_holds_a_sample_limit_reached_exactly(
+    kind: str, prior: int
+) -> None:
+    # `prior` calls before the swarm, then the member's first call, spend exactly the
+    # sample's limit, which allows it; the second is refused for reaching it, and the
+    # member drops that error. Inspect's exit check records only an exceeded limit, so
+    # only the watch holds this one, from the sample's usage, not the swarm's.
+    model = scripted_model(cost=1.0)
     async with sample(
-        tokens=TOKENS_PER_CALL if kind == "token" else None,
-        cost=1.0 if kind == "cost" else None,
+        tokens=TOKENS_PER_CALL * (prior + 1) if kind == "token" else None,
+        cost=1.0 * (prior + 1) if kind == "cost" else None,
     ):
+        for _ in range(prior):
+            await model.generate("before the swarm")
         with pytest.raises(LimitExceededError) as raised:
             await swarm(
-                member(
-                    _catches_its_limit(scripted_model(cost=1.0), calls=2),
-                    name="spender",
-                ),
+                member(_catches_its_limit(model, calls=2), name="spender"),
                 channels=[],
                 budget=Budget(derive=False),
             )(AgentState(messages=[ChatMessageUser(content="task")]))
@@ -3069,7 +3136,7 @@ async def test_the_watch_holds_a_sample_limit_reached_exactly(kind: str) -> None
         ledger = _ledger()
     root = roots.token if kind == "token" else roots.cost
     assert raised.value.source is root
-    assert raised.value.value == raised.value.limit
+    assert raised.value.value == raised.value.limit == root.limit
     assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
         "sample_limit",
         f"sample_limit:{kind}",

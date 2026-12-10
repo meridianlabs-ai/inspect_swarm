@@ -1002,7 +1002,10 @@ class SwarmRun:
                         if held is None:
                             raise
                         if rest is not None:
-                            raise unwrap(rest) from None
+                            # without the wrapping group as its context, and with the
+                            # cause it already had
+                            remaining = unwrap(rest)
+                            raise remaining from remaining.__cause__
                         # a call that caught a cancellation and then met the limit:
                         # the cancellation still ends the final step
                         await end_if_cancelled()
