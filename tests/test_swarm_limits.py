@@ -2426,6 +2426,41 @@ COMPACTION_TOKENS = 30
 
 
 @pytest.mark.anyio
+async def test_a_bridged_cli_cancelled_before_it_delivers_its_limit_keeps_it_held() -> (
+    None
+):
+    async def run(control: SwarmControl) -> StopReason:
+        control.start("cli")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    async with sample(tokens=TOKENS_PER_CALL // 2):
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                # after the limit's error reply, the CLI never exits, so the bridge
+                # never raises the limit it kept
+                member(
+                    cli(scripted_model(), calls=None, before_retry=anyio.sleep_forever),
+                    name="cli",
+                    bridged=True,
+                ),
+                controller=_controller(run, "limits_test_bridged_never_exits"),
+                channels=[],
+                budget=Budget(grace=0.05),
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    assert (raised.value.type, raised.value.limit) == ("token", TOKENS_PER_CALL // 2)
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:token",
+        False,
+    )
+    [line] = ledger.members
+    assert line.bridged and line.status == "cancelled"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "limits,budget,expected,generations",
     [
