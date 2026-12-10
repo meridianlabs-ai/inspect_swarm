@@ -1061,7 +1061,8 @@ class SwarmRun:
                         # call, so a cancellation can end it
                         final_cancelled=self._finalising
                         and not ended
-                        and isinstance(escaping, anyio.get_cancelled_exc_class()),
+                        and escaping is not None
+                        and cancellation(escaping),
                         failed=interrupted or bool(failures),
                     )
                     # the error or cancellation that ended the swarm stays the one

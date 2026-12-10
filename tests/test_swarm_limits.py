@@ -2907,12 +2907,17 @@ async def test_a_group_holding_a_sample_limit_raises_its_other_errors(
 
 
 @pytest.mark.anyio
-async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step() -> None:
+@pytest.mark.parametrize("children", [1, 2])
+async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step(
+    children: int,
+) -> None:
     # the final step's verifier is cancelled from outside while its own task group
-    # runs: its body raises the limit its refused call met, and its child task the
-    # cancellation, which a backend may group with it
+    # runs: its body raises the limit its refused call met, and its `children` child
+    # tasks the cancellation, which a backend may group with it; with the limit held,
+    # what is left can still be a group of cancellations
     model = scripted_model()
     calls: list[str] = []
+    waiting = anyio.Event()
 
     async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
         calls.append(answer)
@@ -2925,7 +2930,9 @@ async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step() ->
         else:
             raise AssertionError("the call was not refused")
         async with anyio.create_task_group() as tg:
-            tg.start_soon(anyio.sleep_forever)
+            for _ in range(children):
+                tg.start_soon(anyio.sleep_forever)
+            waiting.set()
             try:
                 await anyio.sleep_forever()
             except anyio.get_cancelled_exc_class():
@@ -2945,8 +2952,18 @@ async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step() ->
         result=artifact_result(verifier=verifier),
     )
     async with sample(turns=1):
-        with anyio.move_on_after(0.5) as scope:
-            await agent_swarm(AgentState(messages=[ChatMessageUser(content="task")]))
+        # cancelled from outside once the verifier waits in its task group
+        with anyio.CancelScope() as scope:
+            async with anyio.create_task_group() as tg:
+
+                async def cancel_once_waiting() -> None:
+                    await waiting.wait()
+                    scope.cancel()
+
+                tg.start_soon(cancel_once_waiting)
+                await agent_swarm(
+                    AgentState(messages=[ChatMessageUser(content="task")])
+                )
         ledger = _ledger()
     assert scope.cancelled_caught and len(calls) == 2
     assert (ledger.ended_by, ledger.interrupted, ledger.final_cancelled) == (
