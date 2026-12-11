@@ -2837,22 +2837,28 @@ async def test_a_sample_limit_is_held_where_it_is_met(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("raised", ["bare", "grouped", "mixed"])
+@pytest.mark.parametrize("raised", ["bare", "grouped", "mixed", "cancelled"])
 @pytest.mark.parametrize("persistent", [False, True], ids=["one-shot", "persistent"])
 async def test_a_sample_limit_the_answer_key_reaches_is_held(
     persistent: bool, raised: str
 ) -> None:
     # the key builds a state of more messages than the sample's limit, which the
     # member's conversation stays under, and raises the limit's error alone, in a group,
-    # or in a group with an error of its own: the swarm holds the limit, and stops in
-    # order, runs its final step and raises it once its record and ledger are written,
-    # unless the key's own error fails the sample
+    # or in a group with an error of its own or a cancellation: the swarm holds the
+    # limit, and stops in order, runs its final step and raises it once its record and
+    # ledger are written, unless the key's own error fails the sample. The cancellation
+    # is raised alone: it ends a persistent member, whose loop runs the key, `cancelled`,
+    # and is a cancellation like any other in a one-shot member's task
+    cancellation: list[BaseException] = []
+
     def key(completion: str) -> str | None:
         try:
             AgentState(messages=[ChatMessageUser(content="m")] * 9)
         except LimitExceededError as ex:
             if raised == "bare":
                 raise
+            if raised == "cancelled":
+                raise BaseExceptionGroup("key", [ex, *cancellation]) from None
             others: list[Exception] = []
             if raised == "mixed":
                 own = ValueError("no key")
@@ -2864,6 +2870,14 @@ async def test_a_sample_limit_the_answer_key_reaches_is_held(
         return completion
 
     async def run_controller(control: SwarmControl) -> StopReason:
+        # a real cancellation, for the key to raise
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            try:
+                await anyio.sleep(0)
+            except anyio.get_cancelled_exc_class() as ex:
+                cancellation.append(ex)
+                raise
         control.start("member")
         async for _ in control.events():
             pass
@@ -2907,7 +2921,9 @@ async def test_a_sample_limit_the_answer_key_reaches_is_held(
         "sample_limit:message",
         False,
     )
-    assert [m.status for m in ledger.members] == ["submitted"]
+    assert [m.status for m in ledger.members] == [
+        "cancelled" if persistent and raised == "cancelled" else "submitted"
+    ]
     # the final step ran: with no key, vote found nothing and first chose the answer
     assert (ran.record.final.chain, ran.record.final.mode) == (
         ["vote", "first"],

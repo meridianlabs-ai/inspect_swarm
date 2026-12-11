@@ -1416,14 +1416,14 @@ class SwarmRun:
 
     # A completion's key. A sample limit the key reaches, alone or in a group, is held,
     # as wherever else it is met, and leaves the completion with no key; any other error
-    # is raised, what a group holds besides the limit included.
+    # is raised, what a group holds besides the limit included, a cancellation too.
     def _key(
         self, key: Callable[[str], str | None], completion: str, member: str
     ) -> str | None:
         remaining: BaseException | None = None
         try:
             return key_answer(key, completion, member)
-        except Exception as ex:
+        except (Exception, BaseExceptionGroup) as ex:
             held, rest = take_held(ex, self._hold)
             if held is None:
                 raise
