@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.6](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.5...0.4.6) (2026-12-11)
+
+
+### Features
+
+* hold sample limits in the swarm runtime ([#269](https://github.com/meridianlabs-ai/inspect_swarm/issues/269)) ([d18fe18](https://github.com/meridianlabs-ai/inspect_swarm/commit/d18fe180ae308838c665bcbf04e0c64eb94a2ae8))
+
 ## [0.4.5](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.4...0.4.5) (2026-12-09)
 
 
