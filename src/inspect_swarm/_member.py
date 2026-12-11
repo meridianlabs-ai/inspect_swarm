@@ -698,7 +698,8 @@ async def _run_member(
                         _, _, _, grouped = classify_errors(
                             ex, caps, nodes, context.hold, marker, stops=True
                         )
-                        assert grouped is not None
+                        if grouped is None:
+                            raise group_refusal(ex, f"member {name!r}") from ex
                     if grouped is not None:
                         raise grouped
                     if called and gate.unsupervised() and (returned or own is not None):
@@ -827,6 +828,16 @@ def _status_for(error: LimitExceededError) -> str:
     if isinstance(error.source, SwarmNode):
         return error.source.stop_cause(error.type)
     return f"member_limit:{error.type}"
+
+
+# A group that held only the swarm's limit errors, such as a sample limit, and is not an
+# `ExceptionGroup`: only task code builds one, by subclassing `BaseExceptionGroup`, since
+# a group of exceptions is otherwise an `ExceptionGroup`. Refused, not supported
+# (decision: Ransom, 2026-12-11).
+def group_refusal(error: BaseExceptionGroup[BaseException], where: str) -> TypeError:
+    return TypeError(
+        f"The {where} raised a {type(error).__name__} holding only limit errors, such as a sample limit, that is not an ExceptionGroup. Raise a limit error as it is, or in an ExceptionGroup."
+    )
 
 
 # Splits an error from a member or the controller into its leaves: whether any is from

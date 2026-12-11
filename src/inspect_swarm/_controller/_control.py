@@ -67,6 +67,7 @@ from .._member import (
     MemberOutcome,
     as_group,
     classify_errors,
+    group_refusal,
     member_nodes,
     member_sandbox,
     run_member,
@@ -1306,7 +1307,8 @@ class SwarmRun:
                     self._hold,
                     self._marker,
                 )
-                assert grouped is not None
+                if grouped is None:
+                    raise group_refusal(ex, "controller") from ex
             if grouped is not None:
                 raise grouped
         if self._controller_scope.cancelled_caught:
@@ -1622,7 +1624,8 @@ class SwarmRun:
             _, _, _, grouped = classify_errors(
                 ex, self._caps, self._runtime_lever.nodes, self._hold, self._marker
             )
-            assert grouped is not None
+            if grouped is None:
+                raise group_refusal(ex, "verifier") from ex
         if grouped is not None:
             raise grouped
         if error is not None:

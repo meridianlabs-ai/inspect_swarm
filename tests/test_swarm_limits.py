@@ -2836,6 +2836,61 @@ async def test_a_sample_limit_is_held_where_it_is_met(
         assert record.members[0].verdict is None
 
 
+class _TaskGroup(BaseExceptionGroup[BaseException]):
+    # a group of exceptions that is not an ExceptionGroup, as only task code builds
+    pass
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["member", "controller", "verifier"])
+async def test_a_task_built_group_of_only_a_sample_limit_is_refused(where: str) -> None:
+    # the sample's turn limit of 0 refuses the call, and task code raises the error in
+    # a group of its own class: the swarm holds the limit and fails with a clear error
+    model = scripted_model()
+
+    async def call() -> None:
+        try:
+            await model.generate("x")
+        except LimitExceededError as ex:
+            raise _TaskGroup("task", [ex]) from None
+
+    @agent
+    def regroups() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await call()
+            return state
+
+        return execute
+
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        await call()
+        return Verdict(passed=True)
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("member")
+        async for _ in control.events():
+            pass
+        if where == "controller":
+            await call()
+        return "all_done"
+
+    async with sample(turns=0):
+        with pytest.raises(TypeError, match="_TaskGroup holding only limit errors"):
+            await swarm(
+                member(
+                    regroups() if where == "member" else generator(model, calls=0),
+                    name="member",
+                ),
+                controller=_controller(run_controller, f"limits_test_{uuid4().hex}"),
+                channels=[],
+                result=answer_result(
+                    verifier=verifier if where == "verifier" else None
+                ),
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        ledger = _ledger()
+    assert ledger.ended_by == "sample_limit:turn"
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("raised", ["bare", "grouped", "mixed", "cancelled"])
 @pytest.mark.parametrize("persistent", [False, True], ids=["one-shot", "persistent"])
