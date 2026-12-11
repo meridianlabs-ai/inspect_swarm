@@ -32,7 +32,7 @@ solver = swarm(
 | `grace` | `120.0` | Seconds members have, at most, to finish calls in flight after a stop. |
 | `derive` | `True` | Whether a cap left `None` is derived from the sample's limit ([No derived caps](#no-derived-caps)). |
 
-Every field is a plain value, so each can be a task parameter. A member that a cap you set ends has status `swarm_cap`, and one that the sample's limit ends has `sample_limit:<type>`. The swarm then stops the others ([Members](members.qmd#how-a-member-ends)). The ledger records the caps, each member's usage and what stopped the swarm ([Analysis](analysis.qmd#the-ledger)).
+Every field is a plain value, so each can be a task parameter. A member ended by a cost or token cap you set has status `swarm_cap`, and one ended by the sample's limit has `sample_limit:<type>`. The swarm then stops the others ([Members](members.qmd#how-a-member-ends)). The ledger records the caps, each member's usage and what stopped the swarm ([Analysis](analysis.qmd#the-ledger)).
 
 ## The sample's limits
 
@@ -64,7 +64,7 @@ A cost cap needs cost data for every member's model, and so does a sample cost l
 - `"equal"`: each member gets an equal share.
 - A tuple of weights, one per member in roster order: `(1, 1, 2)` gives the third member half.
 
-A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. A share stops only its member. The first swarm-wide stop sets the ledger's `stop_reason`, and each member's own ending is its status in the ledger.
+A member ended by its share has status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. A share stops only its member. The first swarm-wide stop sets the ledger's `stop_reason`, and each member's own ending is its status in the ledger.
 
 ## What members see
 
