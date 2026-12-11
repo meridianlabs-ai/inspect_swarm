@@ -99,7 +99,7 @@ The swarm does not change text you give the member yourself: the sample input, a
 
 ## Limits
 
-`limits` takes token, cost, turn, message and time limits for that member alone. Working limits are refused. A member that reaches one ends with status `member_limit:<type>`, and the others continue. If the same error also holds a sample limit or a limit entered by the agent's own code, it propagates as a whole. The member ends `errored` and the swarm fails, including when the extra limit belongs to a subagent. Inspect records that error by its first limit, which can be the member's limit or a swarm cap, so the sample can show that limit and no error while the member ended `errored`. The swarm's own caps are set with `budget=` ([Budgets](budget.qmd)).
+`limits` takes token, cost, turn, message and time limits for that member alone. Working limits are refused. A member that reaches one ends with status `member_limit:<type>`, and the others continue. If the same error also holds a sample limit, the member ends `sample_limit:<type>` and the swarm stops on the sample's limit ([How a member ends](#how-a-member-ends)). If it holds a limit entered by the agent's own code, it propagates as a whole. The member ends `errored` and the swarm fails, including when the extra limit belongs to a subagent. Inspect records that error by its first limit, which can be the member's limit or a swarm cap, so the sample can show that limit and no error while the member ended `errored`. The swarm's own caps are set with `budget=` ([Budgets](budget.qmd)).
 
 A member time limit does not run while the member is held at a turn boundary by a controller's callbacks ([Controllers](controllers.qmd#boundary-callbacks)): it counts only the time the member was not held. A member whose time limit ran out before it reached the boundary ends `member_limit:time` there, without being held.
 
@@ -157,8 +157,11 @@ A member's status says how it ended:
 | `member_limit:<type>` | It reached one of its own `limits`. |
 | `member_limit:custom` | Its agent stopped itself by raising `LimitExceededError("custom", ...)` with no `source`, for example from `react(on_continue=...)`. The other members continue. |
 | `swarm_cap` | Its call reached one of the swarm's caps. |
+| `sample_limit:<type>` | Its own synchronous work ended on the sample's token, cost, turn or message limit. The swarm stops: no member starts, the others get the grace period, and the final step runs. It then raises the limit, so the sample ends on it and later solvers do not run. Once a token, cost or turn limit is reached, every model call is refused, so members stopped after it usually end with this status too. |
 | `cancelled` | It was cancelled, after the grace period of a stop or from outside the swarm. |
 | `errored` | It raised any other error. The error ends the sample. |
+
+A background task that reaches a sample limit ends alone and starts the swarm's stop. Its member keeps the status of its own work.
 
 For a member that is not persistent, a normal return counts as a submission for any agent other than `react()`'s two cases above. An agent that gives up in some other way and returns is treated as having answered. To make a normal return mean something stronger, such as a passed check, have the member's builder raise a custom limit when it is not so ([Controllers](controllers.qmd#stopping-on-the-first-proof)).
 

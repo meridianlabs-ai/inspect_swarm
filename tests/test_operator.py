@@ -61,6 +61,7 @@ from inspect_swarm import (
     swarm_tools,
 )
 from inspect_swarm._ledger import SwarmLedger
+from inspect_swarm._operator import SwarmOperator
 from inspect_swarm._record import SwarmResultRecord
 
 from .swarm_runtime import (
@@ -1876,6 +1877,25 @@ async def test_the_list_shows_roster_names_and_what_each_member_is_doing() -> No
         ),
         drive,
     )
+
+
+@pytest.mark.parametrize(
+    "reason,shown",
+    [
+        ("sample_limit", "sample_limit"),
+        ("swarm_cap", "swarm_cap"),
+        ("controller:enough", "controller"),
+    ],
+)
+def test_the_list_shows_the_stop_reason_by_its_category(
+    reason: str, shown: str
+) -> None:
+    group = SwarmOperator(
+        [], lambda: reason, lambda _: None, lambda _: False, lambda: True
+    )
+    group.context = contextvars.copy_context()
+    info = group.info()
+    assert (info.state, info.stop) == ("stopping", shown)
 
 
 @pytest.mark.anyio

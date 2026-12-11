@@ -1015,7 +1015,8 @@ def test_a_solver_reads_the_record_once_the_swarm_has_returned(
     assert not completed
     record = _record(read)
     assert record.final.member == "early"
-    assert record.final.provisional is (ending != "normal")
+    # a message limit is held, so the swarm's final step still runs
+    assert record.final.provisional is (ending == "cancel")
 
 
 @pytest.mark.parametrize("writer", ["write_record", "write_ledger", "write_metrics"])

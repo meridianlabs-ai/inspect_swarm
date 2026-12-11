@@ -373,7 +373,9 @@ def test_an_outer_limit_leaves_the_provisional_answer(
     [sample] = log.samples
     assert sample.limit is not None and sample.limit.type == "message"
     record = _logged(swarm_result(sample))
-    assert record.final.provisional
+    # the swarm holds the message limit and stops in order, so its final step, which
+    # makes no model call, makes the answer so far final
+    assert not record.final.provisional
     if early_submission:
         assert sample.output.completion == "early answer"
         assert record.final.member == "early"
@@ -412,12 +414,13 @@ def test_an_answer_finalisation_cannot_fit_ends_the_sample_on_its_message_limit(
     [a] = record.members
     assert (a.state, a.status) == ("ended", "submitted")
     assert (record.final.member, record.final.provisional) == ("a", True)
-    # the ledger is written after the final step, which the sample's limit ended
+    # the ledger is written after the final step, which the sample's limit ended; the
+    # swarm held that limit, so the run was not interrupted
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
         "submitted",
         "sample_limit:message",
-        True,
+        False,
     )
     assert not [
         e for e in sample.events if isinstance(e, SwarmEvent) and e.kind == "final"
@@ -854,10 +857,11 @@ def test_an_outer_limit_leaves_the_latest_submission_under_last(
     [sample] = log.samples
     assert sample.limit is not None and sample.limit.type == "message"
     record = _logged(swarm_result(sample))
+    # the swarm holds the limit, so its final step makes the answer final
     assert (record.final.mode, record.final.member, record.final.provisional) == (
         "last",
         "b",
-        True,
+        False,
     )
     assert sample.output.completion == "b"
 
@@ -1042,14 +1046,14 @@ async def test_a_controllers_choice_is_the_provisional_answer_at_once() -> None:
         "mode": "controller",
         "member": "a",
         "reason": "earlier",
-        "provisional": True,
+        # the swarm holds the sample's limit, so its final step runs
+        "provisional": False,
         "answer": None,
         "chain": ["last"],
         "tie": False,
         "synthesize_error": None,
     }
     assert seen == {"chosen": "a", "later": "a"}
-    # the sample's limit ended the swarm before finalisation
     assert state.output.completion == "a"
     assert record.final.model_dump() == expected
 
@@ -2478,6 +2482,58 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
         True,
     )
     assert (ledger.final_cancelled, ledger.interrupted) == (True, True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["verify", "synthesize"])
+async def test_a_cancellation_caught_by_a_call_that_meets_a_sample_limit_ends_the_final_step(
+    where: str,
+) -> None:
+    # the call catches the cancellation, then returns usage over the sample's limit
+    async def holds(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            pass
+        return output("combined")
+
+    model = get_model(f"mockllm/m-{uuid4().hex}", memoize=False, custom_outputs=holds)
+
+    calls: list[str] = []
+
+    # passes the run's check of the submission at once, and calls the model in the
+    # final step's check of the final environment
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        calls.append(answer)
+        if len(calls) > 1:
+            await model.generate("check")
+        return Verdict(passed=True)
+
+    if where == "verify":
+        agent = swarm(
+            _team(("a", "done", [])),
+            controller=leaderless(stop="end"),
+            channels=[],
+            result=artifact_result(verifier=verifier),
+        )
+    else:
+        agent = _synthesizing(_answers(("a", "7")), model, after_it=["first"])
+    async with sample(tokens=TOKENS_PER_CALL // 2):
+        with anyio.move_on_after(0.5) as scope:
+            await run_agent(agent, "task")
+        assert scope.cancelled_caught
+        record = _record()
+        ledger = SwarmLedger.model_validate(store().get(LEDGER_KEY))
+    assert record.final.provisional
+    assert (ledger.final_cancelled, ledger.interrupted) == (True, True)
+    assert ledger.ended_by == "sample_limit:token"
+    if where == "verify":
+        assert len(calls) == 2
 
 
 def _synthesize_arm(prompt: str) -> str:

@@ -56,7 +56,7 @@ from pydantic import (
     model_validator,
 )
 
-from ._background import MemberBackground, owns, self_stop
+from ._background import MemberBackground, leaves, owns, self_stop, take_held
 from ._budget import (
     Lever,
     MemberContext,
@@ -497,12 +497,14 @@ class MemberOutcome:
 # background work drains unless the agent returned a submission, which is kept; a
 # member ended while pending ends `stopped` as soon as it is started, before any setup.
 # A member whose callbacks never ran because its loop never reached the gate ends
-# `errored` when it produced its ending itself. No limit error that is wholly the
-# swarm's (`owns()`) leaves it: a cap becomes a stop of the swarm, and the member's own
-# nodes a status, as does a sourceless custom limit error, which the agent raised to stop
-# itself. Anything else (a foreign error, a combined limit error holding a sample limit
-# among them) is raised, without the swarm's leaves, after `end` with `errored`; a
-# cancellation from outside ends the member as `cancelled`. Under users isolation, `reap` stops the processes the member left
+# `errored` when it produced its ending itself. No limit error that holds a sample limit
+# or is wholly the swarm's (`owns()`) leaves it: a sample limit is held, which stops the
+# swarm, and gives the status `sample_limit:<type>`, a cap becomes a stop of the swarm,
+# and the member's own nodes a status, as does a sourceless custom limit error, which
+# the agent raised to stop itself. Anything else (a foreign error, a combined limit error
+# holding a limit agent code entered among them) is raised, without the swarm's leaves,
+# after `end` with `errored`; a cancellation from outside ends the member as
+# `cancelled`. Under users isolation, `reap` stops the processes the member left
 # running, before `end`: it never raises and is shielded from cancellation, so the
 # member's status and error stand.
 async def run_member(
@@ -667,10 +669,13 @@ async def _run_member(
                         status = _returned(gate, result, stopped)
                         requested = status == "stopped"
                     except Exception as ex:
-                        cap, owned, foreign = classify_errors(
-                            ex, caps, nodes, marker, stops=True
+                        cap, held, owned, foreign = classify_errors(
+                            ex, caps, nodes, context.hold, marker, stops=True
                         )
-                        if foreign is None and cap:
+                        if foreign is None and held is not None:
+                            # the runtime holds it and has begun the swarm's stop
+                            status = f"sample_limit:{held.type}"
+                        elif foreign is None and cap:
                             # the cap began the swarm's stop when it was reached
                             status = "swarm_cap"
                         elif foreign is None:
@@ -690,10 +695,11 @@ async def _run_member(
                         # the agent: the member's own leaves leave it here, as above,
                         # and the rest, the cancellation with any foreign error, is
                         # raised; the runtime passes it on as it is
-                        _, _, grouped = classify_errors(
-                            ex, caps, nodes, marker, stops=True
+                        _, _, _, grouped = classify_errors(
+                            ex, caps, nodes, context.hold, marker, stops=True
                         )
-                        assert grouped is not None
+                        if grouped is None:
+                            raise group_refusal(ex, f"member {name!r}") from ex
                     if grouped is not None:
                         raise grouped
                     if called and gate.unsupervised() and (returned or own is not None):
@@ -824,12 +830,24 @@ def _status_for(error: LimitExceededError) -> str:
     return f"member_limit:{error.type}"
 
 
+# A group that held only the swarm's limit errors, such as a sample limit, and is not an
+# `ExceptionGroup`: only task code builds one, by subclassing `BaseExceptionGroup`, since
+# a group of exceptions is otherwise an `ExceptionGroup`. Refused, not supported
+# (decision: Ransom, 2026-12-11).
+def group_refusal(error: BaseExceptionGroup[BaseException], where: str) -> TypeError:
+    return TypeError(
+        f"The {where} raised a {type(error).__name__} holding only limit errors, such as a sample limit, that is not an ExceptionGroup. Raise a limit error as it is, or in an ExceptionGroup."
+    )
+
+
 # Splits an error from a member or the controller into its leaves: whether any is from
-# one of the swarm's caps, the first from the caller's own nodes, and the rest, which is
-# foreign: a single leaf bare, several as a group. A leaf is the swarm's when it is wholly
-# the caller's (`owns()`, over the caps and the caller's nodes, with the caller's limit
-# scope `marker` and, with `stops`, a member's stops of itself); a combined error that
-# also holds another limit is foreign as a whole.
+# one of the swarm's caps, the first that holds a sample limit, the first from the
+# caller's own nodes, and the rest, which is foreign: a single leaf bare, several as a
+# group. A leaf that holds a sample limit, whatever else it holds, is given to `hold`
+# (`take_held()`). Of the others, a leaf is the swarm's when it is wholly the caller's
+# (`owns()`, over the caps and the caller's nodes, with the caller's limit scope `marker`
+# and, with `stops`, a member's stops of itself); a combined error that also holds
+# another limit is foreign as a whole.
 # The swarm's leaves are told apart by their first limit, the one their `source` and
 # `type` report. A cancellation in the group, as trio keeps one beside errors, stays in
 # the rest.
@@ -837,33 +855,29 @@ def classify_errors(
     error: BaseException,
     caps: Sequence[Limit],
     own: Sequence[Limit],
+    hold: Callable[[LimitExceededError], None],
     marker: object | None = None,
     stops: bool = False,
-) -> tuple[bool, LimitExceededError | None, BaseException | None]:
-    ours, foreign = as_group(error).split(
+) -> tuple[
+    bool, LimitExceededError | None, LimitExceededError | None, BaseException | None
+]:
+    held, rest = take_held(error, hold)
+    if rest is None:
+        return False, held, None, None
+    ours, foreign = as_group(rest).split(
         lambda e: owns(e, [*caps, *own], marker, stops)
     )
     cap_errors, owned = (
         ours.split(lambda e: _source_in(e, caps)) if ours is not None else (None, None)
     )
-    owned_leaf = _leaves(owned)[0] if owned is not None else None
+    owned_leaf = leaves(owned)[0] if owned is not None else None
     assert owned_leaf is None or isinstance(owned_leaf, LimitExceededError)
     return (
         cap_errors is not None,
+        held,
         owned_leaf,
         unwrap(foreign) if foreign is not None else None,
     )
-
-
-# The first limit error among an error's leaves whose first limit, the one its `source`
-# and `type` report, is from one of `nodes`, whatever other limits it combines.
-def first_limit(
-    error: BaseException, nodes: Sequence[Limit]
-) -> LimitExceededError | None:
-    for leaf in _leaves(as_group(error)):
-        if isinstance(leaf, LimitExceededError) and _source_in(leaf, nodes):
-            return leaf
-    return None
 
 
 # An error as a group to split: a group as it is, any other error in a group of its own.
@@ -876,9 +890,9 @@ def as_group(error: BaseException) -> BaseExceptionGroup[BaseException]:
 # A group with a single leaf as that leaf, as collect() raises it; others unchanged.
 def unwrap(error: BaseException) -> BaseException:
     if isinstance(error, BaseExceptionGroup):
-        leaves = _leaves(cast(BaseExceptionGroup[BaseException], error))
-        if len(leaves) == 1:
-            return leaves[0]
+        found = leaves(cast(BaseExceptionGroup[BaseException], error))
+        if len(found) == 1:
+            return found[0]
     return cast(BaseException, error)
 
 
@@ -886,16 +900,6 @@ def _source_in(error: BaseException, nodes: Sequence[Limit]) -> bool:
     return isinstance(error, LimitExceededError) and any(
         error.source is node for node in nodes
     )
-
-
-def _leaves(group: BaseExceptionGroup[BaseException]) -> list[BaseException]:
-    leaves: list[BaseException] = []
-    for ex in group.exceptions:
-        if isinstance(ex, BaseExceptionGroup):
-            leaves.extend(_leaves(cast(BaseExceptionGroup[BaseException], ex)))
-        else:
-            leaves.append(ex)
-    return leaves
 
 
 def _check_not_acp(agent: object) -> None:

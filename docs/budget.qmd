@@ -36,9 +36,9 @@ Every field is a plain value, so each can be a task parameter. A member whose ca
 
 ## No derived caps
 
-With `Budget(derive=False)`, the swarm derives no caps. The sample's own cost, token and time limits then end the swarm as they end any solver: the limit's error propagates out of the swarm, and later solvers do not run. A cap you set explicitly still applies, and `reserve` has no effect.
+With `Budget(derive=False)`, the swarm derives no caps. A cap you set explicitly still applies, and `reserve` has no effect. The sample's own token, cost, turn and message limits stop the swarm as a cap does: no member starts, the members get the grace period to finish calls in flight, and the final step runs. Model calls the final step makes after a token, cost or turn limit is reached are refused, so the answer stays the one the swarm had. The swarm then raises the limit, so the sample ends on it and later solvers do not run, as for any solver. The ledger's `stop_reason` is `sample_limit` when the sample's limit began the stop ([Analysis](analysis.qmd#the-ledger)). The sample's time limit still cancels the swarm where it is.
 
-A sample token, cost or turn limit reached by a model call inside a tool or handoff leaves the call and ends the run unless agent code catches it. Inspect checks these three sample limits again when the solvers return, recording any that are exceeded. Message limits measure each calling conversation; inside a tool or handoff, they can become a tool error or handoff message and let the member continue. A swarm cap stops the swarm even when agent code catches its error.
+A sample cost or token limit stops the swarm at the model call that reaches it, even when agent code catches the error. A turn or message limit stops it when its error leaves a member's agent or background work, the controller, the verifier or the final step. Once a turn limit is reached, every later model call is refused, so the next call stops the swarm. Message limits measure each calling conversation; inside a tool or handoff, they can become a tool error or handoff message and let the member continue. A swarm cap stops the swarm even when agent code catches its error.
 
 A split needs a cost or token cap, so with no explicit cap use `split="pool"`.
 

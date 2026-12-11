@@ -6,7 +6,7 @@ from typing import Any, TypeVarTuple, Unpack, cast
 import anyio
 from anyio.abc import TaskGroup
 from inspect_ai._util._async import unwrap_exception_group
-from inspect_ai.util import Limit, LimitExceededError
+from inspect_ai.util import Limit, LimitExceededError, sample_limits
 from inspect_ai.util._background import BackgroundTarget, background_target
 from inspect_ai.util._limit import entered_inside
 
@@ -57,6 +57,47 @@ def owns(
     )
 
 
+# Whether a limit error holds one of the sample's own token, cost, turn or message
+# limits, by the identity of its node, whatever else it holds. The runtime holds such an
+# error: no owner outside the swarm could take it.
+def holds_sample_limit(error: BaseException) -> bool:
+    if not isinstance(error, LimitExceededError):
+        return False
+    limits = sample_limits()
+    roots = (limits.token, limits.cost, limits.turn, limits.message)
+    return any(any(limit.source is root for root in roots) for limit in error.limits)
+
+
+# Takes the leaves that hold a sample limit out of an error, giving each to `hold`:
+# returns the first of them, and what is left (None when nothing is), a group still a
+# group.
+def take_held(
+    error: BaseException, hold: Callable[[LimitExceededError], None]
+) -> tuple[LimitExceededError | None, BaseException | None]:
+    if not isinstance(error, BaseExceptionGroup):
+        if not holds_sample_limit(error):
+            return None, error
+        assert isinstance(error, LimitExceededError)
+        hold(error)
+        return error, None
+    held, rest = cast(BaseExceptionGroup[BaseException], error).split(
+        holds_sample_limit
+    )
+    found = leaves(held) if held is not None else []
+    for leaf in found:
+        assert isinstance(leaf, LimitExceededError)
+        hold(leaf)
+    return cast(LimitExceededError, found[0]) if found else None, rest
+
+
+# An error's leaves: a group's at any depth, in order; any other error alone.
+def leaves(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        group = cast(BaseExceptionGroup[BaseException], error)
+        return [leaf for e in group.exceptions for leaf in leaves(e)]
+    return [error]
+
+
 # A cancellation, bare or grouped with nothing else.
 def cancellation(error: BaseException) -> bool:
     cancelled = anyio.get_cancelled_exc_class()
@@ -68,7 +109,8 @@ def cancellation(error: BaseException) -> bool:
 
 # The owner of one member's background work: the target of inspect_ai's
 # background_target while the member runs, entered once. Leaving it cancels the tasks
-# still running and waits for them. A task that raises a limit error that is wholly the
+# still running and waits for them. A task that raises a limit error holding a sample
+# limit, which the runtime holds (the member's `hold`), a limit error that is wholly the
 # member's (`owns()`, over `contain`: the member's nodes and the swarm's caps, with any
 # stop of itself combined in it), or a sourceless custom limit error, which the task
 # raised to stop itself, ends alone; a group loses such leaves first. Any other error
@@ -180,7 +222,12 @@ class MemberBackground:
             self.cancelled += 1
             raise
         except LimitExceededError as ex:
-            if not (self_stop(ex) or owns(ex, self._contain, self._marker, stops=True)):
+            if holds_sample_limit(ex):
+                # the runtime holds it and stops the swarm; the task ends alone
+                self._member.hold(ex)
+            elif not (
+                self_stop(ex) or owns(ex, self._contain, self._marker, stops=True)
+            ):
                 self._member.fatal()
                 raise
         except BaseException as ex:
@@ -188,9 +235,15 @@ class MemberBackground:
                 if not cancellation(ex):
                     self._member.fatal()
                 raise
-            # grouped errors, with a cancellation on trio: the member's own leaves end
-            # here, as a bare one does, and the rest is raised
-            _, rest = cast(BaseExceptionGroup[BaseException], ex).split(
+            # grouped errors, with a cancellation on trio: the sample limits are held,
+            # the member's own leaves end here, as a bare one does, and the rest is
+            # raised
+            _, rest = take_held(
+                cast(BaseExceptionGroup[BaseException], ex), self._member.hold
+            )
+            if rest is None:
+                return
+            _, rest = cast(BaseExceptionGroup[BaseException], rest).split(
                 lambda e: (
                     self_stop(e) or owns(e, self._contain, self._marker, stops=True)
                 )

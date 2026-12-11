@@ -4,7 +4,7 @@ import pytest
 from inspect_ai import Task, eval, task  # pyright: ignore[reportUnknownVariableType]
 from inspect_ai._eval.evalset import EvalSetArgsInTaskIdentifier, task_identifier
 from inspect_ai._eval.loader import resolve_tasks
-from inspect_ai.agent import react
+from inspect_ai.agent import react, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ScoreEvent
 from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
@@ -20,10 +20,10 @@ from inspect_ai.scorer import (
 )
 from inspect_ai.solver import TaskState
 
-from inspect_swarm import answer_result, member, swarm
+from inspect_swarm import Budget, answer_result, member, swarm
 from inspect_swarm.scorer import MEMBER_METRICS, member_scores
 
-from .swarm_runtime import Script, scripted_model
+from .swarm_runtime import Script, generator, scripted_model
 
 
 @scorer(metrics=[accuracy()])
@@ -159,3 +159,43 @@ def test_member_scores_leaves_the_attempt_loop_unchanged(
     assert _attempt_loop(tmp_path / "with", passing, completed) == without
     # its scorer grades the members only after the solve
     assert completed and all(completed)
+
+
+@scorer(metrics=[accuracy()])
+def swarm_judge(budget: Budget) -> Scorer:
+    # runs a swarm of its own after the solvers, when the sample's limits are snapshots
+    async def score(state: TaskState, target: Target) -> Score:
+        judged = await run(
+            swarm(
+                member(generator(scripted_model(), calls=1), name="judge"),
+                channels=[],
+                budget=budget,
+            ),
+            "Judge the answer.",
+        )
+        return Score(value=CORRECT if judged.output.completion else INCORRECT)
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "budget", [Budget(), Budget(derive=False)], ids=["derive", "no-derive"]
+)
+def test_a_scorer_runs_a_swarm_after_the_solvers(
+    tmp_path: Path, budget: Budget
+) -> None:
+    [log] = eval(
+        Task(
+            dataset=[Sample(input="What is the answer?", target="42")],
+            scorer=swarm_judge(budget),
+            name="swarm_judge",
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        token_limit=1000,
+    )
+    assert log.status == "success"
+    [sample] = log.samples or []
+    assert sample.scores is not None
+    assert sample.scores["swarm_judge"].value == CORRECT
