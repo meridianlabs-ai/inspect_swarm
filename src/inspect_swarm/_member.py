@@ -869,17 +869,6 @@ def classify_errors(
     )
 
 
-# The first limit error among an error's leaves whose first limit, the one its `source`
-# and `type` report, is from one of `nodes`, whatever other limits it combines.
-def first_limit(
-    error: BaseException, nodes: Sequence[Limit]
-) -> LimitExceededError | None:
-    for leaf in leaves(as_group(error)):
-        if isinstance(leaf, LimitExceededError) and _source_in(leaf, nodes):
-            return leaf
-    return None
-
-
 # An error as a group to split: a group as it is, any other error in a group of its own.
 def as_group(error: BaseException) -> BaseExceptionGroup[BaseException]:
     if isinstance(error, BaseExceptionGroup):

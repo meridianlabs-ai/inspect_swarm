@@ -67,7 +67,6 @@ from .._member import (
     MemberOutcome,
     as_group,
     classify_errors,
-    first_limit,
     member_nodes,
     member_sandbox,
     run_member,
@@ -1062,7 +1061,6 @@ class SwarmRun:
                         interval,
                         timeline,
                         chosen,
-                        ended=ended,
                         interrupted=interrupted,
                         error=error,
                         # the final step awaits the verifier and synthesize's model
@@ -1127,7 +1125,6 @@ class SwarmRun:
         timeline: SwarmTimeline,
         chosen: FinalRecord | None,
         *,
-        ended: bool,
         interrupted: bool,
         error: BaseException | None,
         final_cancelled: bool,
@@ -1162,9 +1159,9 @@ class SwarmRun:
                 # the first limit held, whatever followed it
                 ended_by=f"sample_limit:{self._held.type}"
                 if self._held is not None
-                else None
-                if ended
-                else _exhaustion(error),
+                else _exhaustion(error)
+                if interrupted
+                else None,
                 interrupted=interrupted,
                 final_cancelled=final_cancelled,
             )
@@ -1918,31 +1915,13 @@ def _not_idle(m: MemberRun) -> str:
             return f"the member is {m.state}."
 
 
-# How a sample limit or the operator ended the swarm, from direct evidence only: the
-# raised error's sample-limit leaf, or for a cancellation what the sample shows.
-# "unknown" for a cancellation the sample does not explain, and for a foreign error
-# while the sample shows an outside cause, since which came first is not known. None
-# for a foreign error with no outside cause.
+# What ended the swarm from outside when no sample limit was held: for a cancellation,
+# what the sample shows, or "unknown" when the sample does not explain it; for a
+# foreign error, "unknown" only while the sample shows an outside cause, since which
+# came first is not known, and None otherwise.
 def _exhaustion(error: BaseException | None) -> str | None:
-    if error is not None:
-        limits = sample_limits()
-        roots = [
-            limits.token,
-            limits.cost,
-            limits.message,
-            limits.turn,
-            limits.working,
-            limits.time,
-        ]
-        # the error's first limit, as Inspect reports a combined error: a sample token,
-        # cost, turn or message limit is entered before any swarm node, so it comes first
-        # in the error that holds it. Time and working limits have no entry order, but
-        # they end the sample by cancellation, which _sample_cause() reads
-        limit = first_limit(error, roots)
-        if limit is not None:
-            return f"sample_limit:{limit.type}"
-        if _errors(error) is not None:
-            return None if _sample_cause() is None else "unknown"
+    if error is not None and _errors(error) is not None:
+        return None if _sample_cause() is None else "unknown"
     # a cancellation leaving the run is never the swarm's own: its scopes catch those
     return _sample_cause() or "unknown"
 
