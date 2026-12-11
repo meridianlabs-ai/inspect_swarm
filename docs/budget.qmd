@@ -64,7 +64,7 @@ A cost cap needs cost data for every member's model, and so does a sample cost l
 - `"equal"`: each member gets an equal share.
 - A tuple of weights, one per member in roster order: `(1, 1, 2)` gives the third member half.
 
-A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. When one call reaches a share together with a swarm cap or the sample's limit, the first limit checked starts the stop and sets `stop_reason`. Token limits are checked before cost limits, and for each kind the sample's limit comes before a cap you set, which comes before the share.
+A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. A share stops only its member. The first swarm-wide stop, by a swarm cap or the sample's limit, sets the ledger's `stop_reason`, and each member's own ending is its status in the ledger.
 
 ## What members see
 

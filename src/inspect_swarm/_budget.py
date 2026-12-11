@@ -255,23 +255,14 @@ def _check_explicit(kind: str, cap: float, sample: Limit) -> None:
         return
     remaining = sample.limit - sample.usage
     if cap > remaining:
-        # the sample's time limit cancels the swarm; its cost and token limits stop it
-        # in order, but then refuse the final step's calls before they reach a provider.
-        # A token formula need not add up: the sample's usage and the swarm's can
-        # meter differently, so which limit stops the swarm first is not known.
-        if kind == "time":
-            end = "The sample's limit will end the swarm first, without a final step."
-        else:
-            formula = isinstance(sample, _TokenLimit) and sample.type not in (
-                "all",
-                "output",
-            )
-            first = (
-                "can stop the swarm first: its formula can meter the sample's usage and the swarm's differently"
-                if formula
-                else "will stop the swarm first"
-            )
-            end = f"The sample's limit {first}. Once it is reached, the final step's calls to the model provider are refused."
+        # the sample's time limit cancels the swarm. Its cost and token limits stop it
+        # in order, but which limit is reached first depends on prior spend and
+        # metering, so the warning states only what can happen.
+        end = (
+            "The sample's limit will end the swarm first, without a final step."
+            if kind == "time"
+            else "The sample's limit can stop the swarm first. Once it is reached, further calls to the model provider are refused, including the final step's."
+        )
         logger.warning(
             f"The swarm's {kind} cap ({cap:,}) is above the sample's remaining {kind} limit ({remaining:,}). {end}"
         )
