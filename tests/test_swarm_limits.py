@@ -91,6 +91,11 @@ from .swarm_runtime import (
     swarm_events,
 )
 from .test_budget import _written_ledger
+from .test_turn_seam import (
+    _eval,  # pyright: ignore[reportPrivateUsage]
+    _Ran,  # pyright: ignore[reportPrivateUsage]
+    _swarm_events,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 def _controller(run: Any, name: str) -> Controller:
@@ -2824,6 +2829,69 @@ async def test_a_sample_limit_is_held_where_it_is_met(
     assert record is not None and record.final.provisional == provisional
     if where == "verifier":
         assert record.members[0].verdict is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_a_sample_limit_an_answer_key_meets_is_held(persistent: bool) -> None:
+    # the answer key builds a conversation one message over the sample's message limit.
+    # A member's ending is keyed outside its limits, where its own message limit no
+    # longer replaces the sample's; a persistent member's answer is keyed in its loop,
+    # so it has no message limit of its own
+    model = scripted_model(
+        Script([ModelOutput.for_tool_call("mockllm", "submit", {"answer": "42"})])
+    )
+    sample_messages = 10 if persistent else 1
+    met: list[LimitExceededError] = []
+
+    def key(text: str) -> str | None:
+        try:
+            AgentState(messages=[ChatMessageUser(content=text)] * (sample_messages + 1))
+        except LimitExceededError as ex:
+            met.append(ex)
+            raise
+        return text
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("member")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    ran = _Ran(
+        await _eval(
+            swarm(
+                member(react(model=model), name="member", persistent=True)
+                if persistent
+                else member(
+                    generator(model, answer="42"),
+                    name="member",
+                    limits=[message_limit(10)],
+                ),
+                controller=_controller(run_controller, f"limits_test_{uuid4().hex}"),
+                channels=[],
+                result=answer_result(answer_key=key),
+            ),
+            message_limit=sample_messages,
+        )
+    )
+    # the key's error is held, the swarm stops and runs its final step, and Inspect
+    # records the sample's limit
+    assert len(met) == 1
+    limit = ran.sample.limit
+    assert ran.sample.error is None, ran.sample.error.traceback
+    assert limit is not None and limit.type == "message"
+    [event] = _swarm_events(ran, "ledger")
+    ledger = SwarmLedger.model_validate(event.data)
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:message",
+        False,
+    )
+    assert [m.status for m in ledger.members] == ["submitted"]
+    [m] = ran.record.members
+    assert m.answer_key is None
+    assert [r.answer_key for r in m.answer_results] == ([None] if persistent else [])
 
 
 @pytest.mark.anyio

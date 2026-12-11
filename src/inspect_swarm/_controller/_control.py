@@ -391,7 +391,8 @@ def _without_refusals(error: BaseException) -> BaseException | None:
 # The result contract's answer_key failed on a persistent member's answer: raised from
 # the key's error in the member's loop, where a key's own sourceless custom limit would
 # otherwise read as the member stopping itself. No classifier consumes it, so the
-# member ends `errored` and the sample fails.
+# member ends `errored` and the sample fails. A sample limit the key meets is held
+# instead (`SwarmRun._key()`), and only the key's other errors are wrapped.
 class AnswerKeyError(RuntimeError):
     pass
 
@@ -1400,7 +1401,7 @@ class SwarmRun:
             # task code, after the answer is recorded and settled, so that an error,
             # which fails the sample, leaves the answer and the record agreeing
             try:
-                answer.key = key_answer(key, answer.output.completion, m.name)
+                answer.key = self._key(key, answer.output.completion, m.name)
             except Exception as ex:
                 raise AnswerKeyError(
                     f"The result contract's answer_key failed on answer {index} of member {m.name!r}."
@@ -1522,7 +1523,7 @@ class SwarmRun:
             # task code, after the member's end is recorded and its output settled, so
             # that an error, which fails the sample, leaves the answer and the record
             # agreeing
-            m.answer_key = key_answer(key, m.agent_state.output.completion, m.name)
+            m.answer_key = self._key(key, m.agent_state.output.completion, m.name)
             # the key may change the answer under vote
             self._settle()
         if (
@@ -1536,6 +1537,27 @@ class SwarmRun:
         else:
             self._queue.append(MemberEnded(m.name, status, m.submitted))
         self._notify()
+
+    # A completion's key from the result contract's `answer_key`, for a persistent
+    # member's answer or a member's submission. A sample limit the key meets is held, as
+    # wherever else it is met: the swarm stops, and the completion has no key. Any other
+    # error from the key, or what is left of a group, is raised, a single leaf bare.
+    def _key(
+        self, key: Callable[[str], str | None], completion: str, member: str
+    ) -> str | None:
+        remaining: BaseException | None = None
+        try:
+            return key_answer(key, completion, member)
+        except Exception as ex:
+            held, rest = take_held(ex, self._hold)
+            if held is None:
+                raise
+            if rest is not None:
+                remaining = unwrap(rest)
+        if remaining is not None:
+            # raised outside the handler, so that it keeps its own cause and context
+            raise remaining
+        return None
 
     # An output from a member, checked before the runtime settles or records it (by
     # `_answer()` for a persistent member's answer, and `_end()` for its ending
