@@ -23,6 +23,7 @@ from inspect_ai.util._limit import (
     _TimeLimit,  # pyright: ignore[reportPrivateUsage]
     _TokenLimit,  # pyright: ignore[reportPrivateUsage]
     _TurnLimit,  # pyright: ignore[reportPrivateUsage]
+    check_limits,
     cost_limit_tree,
     token_limit_fields,
     token_limit_tree,
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 class Budget(BaseModel):
     """The swarm-wide budget.
 
-    By default the swarm derives its caps from the sample's cost, token and time limits when it starts, holding back `reserve` of each. The caps are stopping rules: when one is reached the swarm stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time.
+    By default the swarm derives its caps from the sample's limits when it starts. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
 
     Every field is a plain value, so each can be a task parameter, and two budgets that differ in any field are logged as different arguments.
     """
@@ -54,7 +55,7 @@ class Budget(BaseModel):
     """Seconds after which the swarm stops its members. `None` derives it from the sample's time limit when `derive` is `True`, and sets no cap when it is `False`."""
 
     reserve: float = 0.05
-    """Fraction of each sample limit held back when a cap is derived."""
+    """Fraction of the sample's time limit held back when the time cap is derived, so that the swarm stops, gives its members grace and runs its final step before the sample's time limit cancels it."""
 
     split: Literal["pool", "equal"] | tuple[float, ...] = "pool"
     """How the cost and token caps are divided between members: one shared pool, equal shares, or one weight per member in roster order. A member that uses up its share stops, and its unused share is not given to the others."""
@@ -142,12 +143,9 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
             _check_explicit("token", tokens, sample_tokens)
     else:
         token_type = sample_token_type
-        derived = (
-            _derived("token", sample_tokens, budget.reserve) if budget.derive else None
-        )
+        # whole tokens: the sample's limit and its metered usage are both whole
+        derived = _remaining("token", sample_tokens) if budget.derive else None
         tokens = None if derived is None else math.floor(derived)
-        if tokens is not None and tokens <= 0:
-            raise _not_positive("token", sample_tokens, tokens)
 
     return Caps(
         cost=_cap("cost", budget.cost, limits.cost, budget),
@@ -176,21 +174,42 @@ def _cap(
         if check:
             _check_explicit(kind, explicit, sample)
         return explicit
-    return _derived(kind, sample, budget.reserve) if budget.derive else None
+    if not budget.derive:
+        return None
+    if kind == "time":
+        return _derived_time(sample, budget.reserve)
+    return _remaining(kind, sample)
 
 
-def _derived(kind: str, sample: Limit, reserve: float) -> float | None:
+def _remaining(kind: str, sample: Limit) -> float | None:
+    # a derived cost or token cap: what the sample has left of its limit, with no
+    # reserve, since the sample-limit watch stops the swarm in order at the limit
+    if sample.limit is None:
+        return None
+    cap = sample.limit - sample.usage
+    if cap <= 0:
+        # the sample's limit is already reached: refused with the error a model call's
+        # pre-dispatch check raises, so an enclosing swarm holds it and the runner
+        # records the sample's limit
+        check_limits(raise_for_equal=True)
+        # not raised where the sample's limit no longer applies (after the solvers) or
+        # its kind is suspended here
+        raise _not_positive(kind, sample, cap, "")
+    return cap
+
+
+def _derived_time(sample: Limit, reserve: float) -> float | None:
     if sample.limit is None:
         return None
     cap = sample.limit * (1 - reserve) - sample.usage
     if cap <= 0:
-        raise _not_positive(kind, sample, cap)
+        raise _not_positive("time", sample, cap, " or lower Budget.reserve")
     return cap
 
 
-def _not_positive(kind: str, sample: Limit, cap: float) -> ValueError:
+def _not_positive(kind: str, sample: Limit, cap: float, remedy: str) -> ValueError:
     return ValueError(
-        f"The swarm's {kind} cap, derived from the sample's {kind} limit of {sample.limit:,}, would be {cap:,}: the sample has already used {sample.usage:,}. Raise the sample's {kind} limit or lower Budget.reserve."
+        f"The swarm's {kind} cap, derived from the sample's {kind} limit of {sample.limit:,}, would be {cap:,}: the sample has already used {sample.usage:,}. Raise the sample's {kind} limit{remedy}."
     )
 
 
@@ -199,8 +218,15 @@ def _check_explicit(kind: str, cap: float, sample: Limit) -> None:
         return
     remaining = sample.limit - sample.usage
     if cap > remaining:
+        # the sample's time limit cancels the swarm; its cost and token limits stop it
+        # in order, but then refuse the final step's model calls
+        end = (
+            "end the swarm first, without a final step"
+            if kind == "time"
+            else "stop the swarm first and refuse the final step's model calls"
+        )
         logger.warning(
-            f"The swarm's {kind} cap ({cap:,}) is above the sample's remaining {kind} limit ({remaining:,}). The sample's limit will end the swarm first, without a final step."
+            f"The swarm's {kind} cap ({cap:,}) is above the sample's remaining {kind} limit ({remaining:,}). The sample's limit will {end}."
         )
 
 
@@ -447,10 +473,14 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         *,
         owner: str | None,
         role: NodeRole,
+        testing: bool = True,
     ) -> None:
         super().__init__(limit, type)
         self.owner = owner
         self.role = role
+        # False for a derived cap: it reports and divides its limit but never raises,
+        # since the sample-limit watch stops the swarm at the same budget
+        self.testing = testing
         self.unpriced_calls = 0
         # a lever's stop gate for calls made while cost metering is suspended, when
         # Inspect skips the cost tree and its gate there
@@ -501,8 +531,10 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
             self.exceeded("custom", "token", total, total, "", self.reason)
             return
         limit = self.limit
-        if limit is not None and (
-            total > limit or (raise_for_equal and total == limit)
+        if (
+            self.testing
+            and limit is not None
+            and (total > limit or (raise_for_equal and total == limit))
         ):
             kind = "token" if self.type == "all" else f"token ({self.type})"
             self.exceeded(
@@ -512,11 +544,18 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
 
 class SwarmCostNode(SwarmNode, _CostLimit):
     def __init__(
-        self, limit: float | None = None, *, owner: str | None, role: NodeRole
+        self,
+        limit: float | None = None,
+        *,
+        owner: str | None,
+        role: NodeRole,
+        testing: bool = True,
     ) -> None:
         super().__init__(limit)
         self.owner = owner
         self.role = role
+        # as the token node's
+        self.testing = testing
         # the part of the cost recorded while token metering was suspended
         self.suspended_cost = 0.0
         # a lever's stop gate: once closed, the node refuses every call it is checked
@@ -558,7 +597,11 @@ class SwarmCostNode(SwarmNode, _CostLimit):
             self.exceeded("custom", "cost", cost, cost, "", self.reason)
             return
         limit = self.limit
-        if limit is not None and (cost > limit or (raise_for_equal and cost == limit)):
+        if (
+            self.testing
+            and limit is not None
+            and (cost > limit or (raise_for_equal and cost == limit))
+        ):
             self.exceeded(
                 "cost",
                 "cost",
@@ -777,7 +820,7 @@ current_budget: ContextVar[BudgetState | None] = ContextVar(
 def swarm_budget() -> SwarmBudget:
     """The budget of the swarm the caller runs in.
 
-    Reports the swarm's cap per kind and how much of it the whole swarm has used, and, when the budget is split and the caller is a member, the member's share and its usage. The caps are the ones that stop the swarm, which `sample_limits()` does not show: by default the swarm holds back part of each sample limit. Under `Budget(derive=False)` the swarm has only the caps given explicitly, and the sample's limits, which `sample_limits()` reports, can still end the run.
+    Reports the swarm's cap per kind and how much of it the whole swarm has used, and, when the budget is split and the caller is a member, the member's share and its usage. By default the cost and token caps are what the sample had left of its limits when the swarm started, and the time cap holds back part of the sample's time limit, which `sample_limits()` does not show. Under `Budget(derive=False)` the swarm has only the caps given explicitly, and the sample's limits, which `sample_limits()` reports, can still end the run.
 
     Returns:
         The budget as the caller sees it.

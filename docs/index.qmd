@@ -98,7 +98,7 @@ inspect eval examples/getting_started.py --model openai/gpt-5-mini -T k=4
 ```
 
 - `channels=[]` gives the members no channel. The default, `filesystem`, tells members to share files in the sample's sandbox, and these questions have none. See [Channels](channels.qmd).
-- The swarm takes its budget from the sample's limits: here it stops its members at 95% of the token limit. See [Budgets](budget.qmd).
+- The swarm takes its budget from the sample's limits: here it stops its members when the sample's token limit is reached, and the sample ends on that limit, as for a single agent. See [Budgets](budget.qmd).
 - `-T k=1` is a swarm of one, the single-agent arm to compare with. See [Scoring](scoring.qmd#comparisons).
 
 ## What the log shows

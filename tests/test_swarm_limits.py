@@ -13,7 +13,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import Agent, AgentState, agent, react, run
 from inspect_ai.dataset import Sample
-from inspect_ai.event import SwarmEvent
+from inspect_ai.event import ModelEvent, SwarmEvent
 from inspect_ai.log import EvalSample
 from inspect_ai.log._samples import sample_active
 from inspect_ai.model import (
@@ -3370,3 +3370,98 @@ async def test_a_held_limit_is_raised_with_a_write_failure_as_its_note() -> None
     assert any("cannot be written" in note for note in raised.value.__notes__)
     # the swarm stopped in order on the held limit
     assert (ledger.stop_reason, ledger.interrupted) == ("sample_limit", False)
+
+
+# ---------------------------------------------------------------------------
+# Derived cost and token caps without a reserve
+
+
+@pytest.mark.anyio
+async def test_a_derived_cap_does_not_stop_the_swarm_before_the_sample_limit() -> None:
+    # $0.15 spent before the swarm under a $1.15 sample cost limit derives a cap of
+    # just under $1, which a $1 call is over by rounding while the sample's node is
+    # exactly at its limit. The cap tests nothing, so it does not stop the swarm
+    # there: the member's next call is refused for reaching the sample's limit, which
+    # the swarm holds and raises
+    async with sample(cost=1.15):
+        await scripted_model(cost=0.15).generate("before the swarm")
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                member(generator(scripted_model(cost=1.0), calls=2), name="spender"),
+                channels=[],
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        roots = sample_limits()
+        ledger = _ledger()
+    # the rounding this case rests on
+    cap = ledger.caps["cost"]
+    assert cap is not None and cap < 1.0 and roots.cost.usage == roots.cost.limit
+    assert raised.value.source is roots.cost
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:cost",
+        False,
+    )
+    assert [m.status for m in ledger.members] == ["sample_limit:cost"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["token", "cost"])
+async def test_a_swarm_started_after_the_sample_limit_is_reached_raises_it(
+    kind: str,
+) -> None:
+    # a call before the swarm spends exactly the sample's limit, which allows it. The
+    # swarm would derive a cap of zero, so its start raises the sample's own limit
+    # error, as the member's first call would be refused, before any member runs and
+    # without writing a record or a ledger
+    model = scripted_model(cost=1.0)
+    async with sample(
+        tokens=TOKENS_PER_CALL if kind == "token" else None,
+        cost=1.0 if kind == "cost" else None,
+    ) as t:
+        await model.generate("before the swarm")
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(member(generator(model), name="a"), channels=[])(
+                AgentState(messages=[ChatMessageUser(content="task")])
+            )
+        roots = sample_limits()
+        assert store().get(LEDGER_KEY) is None
+        assert _transcript_result(store()) is None
+    assert raised.value.source is (roots.token if kind == "token" else roots.cost)
+    assert raised.value.limits == [raised.value]
+    assert [e.model for e in t.events if isinstance(e, ModelEvent)] == [str(model)]
+
+
+@agent
+def _spends_then_nests(model: Model, inner: Agent) -> Agent:
+    # spends exactly the sample's limit, then runs a swarm of its own
+    async def execute(state: AgentState) -> AgentState:
+        state.output = await model.generate(state.messages)
+        return await inner(state)
+
+    return execute
+
+
+@pytest.mark.anyio
+async def test_a_nested_swarm_started_after_the_sample_limit_is_reached_is_held() -> (
+    None
+):
+    # the outer member's call spends exactly the sample's $1 cost limit; the swarm it
+    # then starts raises the sample's limit at start, which the outer member holds:
+    # the outer swarm stops in order and raises it
+    model = scripted_model(cost=1.0)
+    inner = swarm(member(generator(model), name="inner"), channels=[])
+    async with sample(cost=1.0):
+        with pytest.raises(LimitExceededError) as raised:
+            await swarm(
+                member(_spends_then_nests(model, inner), name="outer"), channels=[]
+            )(AgentState(messages=[ChatMessageUser(content="task")]))
+        roots = sample_limits()
+        ledger = _ledger()
+    assert raised.value.source is roots.cost
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:cost",
+        False,
+    )
+    assert [m.status for m in ledger.members] == ["sample_limit:cost"]
+    assert ledger.calls.calls == 1

@@ -203,7 +203,8 @@ def test_budget_sweep(tmp_path: Path) -> None:
         ledger = swarm_ledger(sample)
         assert ledger is not None
         assert ledger.budget.split == "equal"
-        assert ledger.caps["cost"] == pytest.approx(1.9)
+        # the whole sample cost limit, with no reserve
+        assert ledger.caps["cost"] == 2.0
         assert [m.name for m in ledger.members] == ["react-1", "react-2"]
 
 

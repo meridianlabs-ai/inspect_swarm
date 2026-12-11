@@ -54,6 +54,7 @@ from inspect_ai.util import (
     LimitExceededError,
     cost_limit,
     message_limit,
+    sample_limits,
     span_id_provider,
     store,
     time_limit,
@@ -538,20 +539,22 @@ def _sample(
     "sample, budget, expected",
     [
         ({}, Budget(), Caps(cost=None, tokens=None, token_type="all", time=None)),
+        # the reserve applies to the time cap only: cost and token caps are what the
+        # sample has left
         (
             {"cost": 10.0, "used_cost": 2.0},
             Budget(reserve=0.5),
-            Caps(cost=3.0, tokens=None, token_type="all", time=None),
+            Caps(cost=8.0, tokens=None, token_type="all", time=None),
         ),
         (
             {"tokens": 1001},
             Budget(),
-            Caps(cost=None, tokens=950, token_type="all", time=None),
+            Caps(cost=None, tokens=1001, token_type="all", time=None),
         ),
         (
             {"tokens": 1000, "token_type": "output", "used_tokens": 100},
             Budget(reserve=0.5),
-            Caps(cost=None, tokens=400, token_type="output", time=None),
+            Caps(cost=None, tokens=900, token_type="output", time=None),
         ),
         (
             {"cost": 10.0, "tokens": 1000, "time": 600.0},
@@ -586,30 +589,62 @@ async def test_derive_time_cap_from_a_short_sample_time_limit() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "sample, budget, match",
+    "sample, kind",
     [
-        ({"cost": 10.0, "used_cost": 9.6}, Budget(), "cost cap.*already used 9.6"),
-        ({"tokens": 100, "used_tokens": 100}, Budget(), "token cap"),
-        ({"tokens": 10}, Budget(reserve=0.95), "token cap"),
+        ({"cost": 10.0, "used_cost": 10.0}, "cost"),
+        ({"cost": 10.0, "used_cost": 12.0}, "cost"),
+        ({"tokens": 100, "used_tokens": 100}, "token"),
+        ({"tokens": 100, "token_type": "output", "used_tokens": 150}, "token"),
     ],
 )
-async def test_derive_caps_rejects_a_cap_that_is_not_positive(
-    sample: dict[str, Any], budget: Budget, match: str
+async def test_derive_caps_raises_a_sample_limit_already_reached(
+    sample: dict[str, Any], kind: str
 ) -> None:
-    with _sample(**sample), pytest.raises(ValueError, match=match):
-        derive_caps(budget, member_count=1)
+    # the error a model call's pre-dispatch check raises, from the sample's own node
+    with _sample(**sample):
+        roots = sample_limits()
+        with pytest.raises(LimitExceededError) as raised:
+            derive_caps(Budget(), member_count=1)
+    assert raised.value.source is (roots.cost if kind == "cost" else roots.token)
+    assert raised.value.limits == [raised.value]
+
+
+@pytest.mark.anyio
+async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check() -> (
+    None
+):
+    # with cost metering suspended, Inspect's check skips the sample's cost limit
+    with (
+        _sample(cost=10.0, used_cost=10.0),
+        suspend_cost_limit(),
+        pytest.raises(
+            ValueError,
+            match=r"cost cap.*already used 10\.0\. Raise the sample's cost limit\.$",
+        ),
+    ):
+        derive_caps(Budget(), member_count=1)
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "sample, budget, warning",
     [
-        ({"cost": 10.0}, Budget(cost=20.0), "cost cap"),
-        ({"time": 60.0}, Budget(time=100.0), "time cap"),
+        # the sample's cost and token limits stop the swarm in order, but then refuse
+        # the final step's calls; its time limit cancels the swarm
+        (
+            {"cost": 10.0},
+            Budget(cost=20.0),
+            "cost cap (20.0) is above the sample's remaining cost limit (10.0). The sample's limit will stop the swarm first and refuse the final step's model calls.",
+        ),
+        (
+            {"time": 60.0},
+            Budget(time=100.0),
+            "will end the swarm first, without a final step",
+        ),
         (
             {"tokens": 1000, "token_type": "output"},
             Budget(tokens="output:2000"),
-            "token cap",
+            "token cap (2,000) is above the sample's remaining token limit (1,000). The sample's limit will stop the swarm first and refuse",
         ),
         ({"tokens": 1000}, Budget(tokens="output:2000"), None),
         ({"cost": 10.0}, Budget(cost=5.0), None),
@@ -1311,7 +1346,7 @@ async def test_ledger_meters_sum_to_the_swarm_meter_and_reconcile() -> None:
     assert ledger.sample_delta.total_cost == pytest.approx(24.0)
     assert ledger.unattributed.total_tokens == 0
     assert ledger.unattributed.total_cost == pytest.approx(0.0, abs=1e-9)
-    assert ledger.caps == {"cost": pytest.approx(95.0), "tokens": None, "time": None}
+    assert ledger.caps == {"cost": pytest.approx(100.0), "tokens": None, "time": None}
     assert ledger.sample_limits["cost"] == 100.0
     assert ledger.overshoot == {}
     assert ledger.native_compaction_classes == []
@@ -1639,32 +1674,27 @@ def test_without_derived_caps_a_stop_between_calls_leaves_the_sample_cost_limit_
 
 
 @pytest.mark.parametrize(
-    "cost, ends_sample, status",
-    [
-        pytest.param(2.0, True, "sample_limit", id="exceeds"),
-        pytest.param(1.5, False, "swarm_cap", id="equals"),
-    ],
+    "cost", [pytest.param(2.0, id="exceeds"), pytest.param(1.5, id="equals")]
 )
-def test_with_derived_caps_a_call_exceeding_the_sample_limit_ends_the_sample(
-    tmp_path: Path, cost: float, ends_sample: bool, status: str
+def test_with_derived_caps_the_sample_limit_ends_the_swarm(
+    tmp_path: Path, cost: float
 ) -> None:
-    # one call trips the $1.425 derived cap under a $1.50 sample limit: Inspect checks
-    # both after the call, with `>`, so a $2 call ends the sample on its limit while a
-    # $1.50 call trips the cap alone. The swarm meter's watch is checked before the
-    # cap, so a call that reaches the sample's limit stops the swarm on it
+    # the derived cap is the sample's whole $1.50 limit. A $2 call exceeds it, and
+    # the sample's node raises after the call; a $1.50 call reaches it, and the
+    # member's next call is refused. Either way the swarm stops on the sample's
+    # limit, which it raises, so the next solver does not run
     gc.collect()
     sample = _swarm_then_mark(tmp_path, Budget(), cost=cost, cost_limit=1.5)
-    if ends_sample:
-        assert sample.limit is not None and sample.limit.type == "cost"
-        assert "budget_test:after_swarm" not in sample.store
-    else:
-        assert sample.limit is None
-        assert sample.store["budget_test:after_swarm"] is True
+    assert sample.limit is not None and sample.limit.type == "cost"
+    assert "budget_test:after_swarm" not in sample.store
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
-    assert ledger.stop_reason == status
-    assert [m.status for m in ledger.members] == [
-        "sample_limit:cost" if ends_sample else "swarm_cap"
-    ]
+    assert ledger.caps == {"cost": 1.5, "tokens": None, "time": None}
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:cost",
+        False,
+    )
+    assert [m.status for m in ledger.members] == ["sample_limit:cost"]
 
 
 @agent

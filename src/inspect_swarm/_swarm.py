@@ -149,12 +149,27 @@ def swarm(
                 [model for model, _ in models],
                 built={str(model) for model, logged in models if logged},
             )
+        # a derived cost or token cap tests nothing: the sample-limit watch stops the
+        # swarm at the sample's limit, where the cap is set
         cap_nodes: list[Limit] = []
         if caps.cost is not None:
-            cap_nodes.append(SwarmCostNode(caps.cost, owner=None, role="cap"))
+            cap_nodes.append(
+                SwarmCostNode(
+                    caps.cost,
+                    owner=None,
+                    role="cap",
+                    testing=resolved_budget.cost is not None,
+                )
+            )
         if caps.tokens is not None:
             cap_nodes.append(
-                SwarmTokenNode(caps.tokens, caps.token_type, owner=None, role="cap")
+                SwarmTokenNode(
+                    caps.tokens,
+                    caps.token_type,
+                    owner=None,
+                    role="cap",
+                    testing=resolved_budget.tokens is not None,
+                )
             )
         shares = share_nodes(resolved_budget, caps, [info.name for info in roster])
         # here rather than at construction: the split is stated only under a cap
