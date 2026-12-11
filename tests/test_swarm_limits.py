@@ -91,6 +91,16 @@ from .swarm_runtime import (
     swarm_events,
 )
 from .test_budget import _written_ledger
+from .test_turn_seam import (
+    _eval,  # pyright: ignore[reportPrivateUsage]
+    _Ran,  # pyright: ignore[reportPrivateUsage]
+    _react,  # pyright: ignore[reportPrivateUsage]
+    _Recording,  # pyright: ignore[reportPrivateUsage]
+    _submit,  # pyright: ignore[reportPrivateUsage]
+)
+from .test_turn_seam import (
+    _ledger as _turn_seam_ledger,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 def _controller(run: Any, name: str) -> Controller:
@@ -2824,6 +2834,54 @@ async def test_a_sample_limit_is_held_where_it_is_met(
     assert record is not None and record.final.provisional == provisional
     if where == "verifier":
         assert record.members[0].verdict is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("persistent", [False, True], ids=["one-shot", "persistent"])
+async def test_a_sample_limit_the_answer_key_reaches_is_held(persistent: bool) -> None:
+    # the key builds a state of more messages than the sample's limit, which the
+    # member's conversation stays under: the swarm holds the limit, stops in order, runs
+    # its final step and raises it once its record and ledger are written
+    def key(completion: str) -> str | None:
+        AgentState(messages=[ChatMessageUser(content="m")] * 9)
+        return completion
+
+    async def run_controller(control: SwarmControl) -> StopReason:
+        control.start("member")
+        async for _ in control.events():
+            pass
+        return "all_done"
+
+    agent_ = (
+        _react(_Recording([_submit("42")]))
+        if persistent
+        else generator(scripted_model(), answer="42")
+    )
+    ran = _Ran(
+        await _eval(
+            swarm(
+                member(agent_, name="member", persistent=persistent),
+                controller=_controller(run_controller, f"limits_test_{uuid4().hex}"),
+                channels=[],
+                result=answer_result(answer_key=key),
+            ),
+            message_limit=8,
+        )
+    )
+    assert ran.sample.error is None, ran.sample.error.traceback
+    assert ran.sample.limit is not None and ran.sample.limit.type == "message"
+    ledger = _turn_seam_ledger(ran)
+    assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
+        "sample_limit",
+        "sample_limit:message",
+        False,
+    )
+    assert [m.status for m in ledger.members] == ["submitted"]
+    # the final step ran: with no key, vote found nothing and first chose the answer
+    assert (ran.record.final.chain, ran.record.final.mode) == (
+        ["vote", "first"],
+        "first",
+    )
 
 
 @pytest.mark.anyio

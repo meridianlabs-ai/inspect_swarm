@@ -25,7 +25,7 @@ from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
 
-from .._background import cancellation, take_held
+from .._background import cancellation, holds_sample_limit, take_held
 from .._budget import (
     Budget,
     BudgetState,
@@ -391,7 +391,8 @@ def _without_refusals(error: BaseException) -> BaseException | None:
 # The result contract's answer_key failed on a persistent member's answer: raised from
 # the key's error in the member's loop, where a key's own sourceless custom limit would
 # otherwise read as the member stopping itself. No classifier consumes it, so the
-# member ends `errored` and the sample fails.
+# member ends `errored` and the sample fails. A sample limit the key reaches is held
+# instead (`SwarmRun._key()`).
 class AnswerKeyError(RuntimeError):
     pass
 
@@ -1400,7 +1401,7 @@ class SwarmRun:
             # task code, after the answer is recorded and settled, so that an error,
             # which fails the sample, leaves the answer and the record agreeing
             try:
-                answer.key = key_answer(key, answer.output.completion, m.name)
+                answer.key = self._key(key, answer.output.completion, m.name)
             except Exception as ex:
                 raise AnswerKeyError(
                     f"The result contract's answer_key failed on answer {index} of member {m.name!r}."
@@ -1412,6 +1413,19 @@ class SwarmRun:
             m.checking = True
             self._unverified.append((m, index))
             self._notify()
+
+    # A completion's key. A sample limit the key reaches is held, as wherever else it is
+    # met, and leaves the completion with no key; any other error is raised.
+    def _key(
+        self, key: Callable[[str], str | None], completion: str, member: str
+    ) -> str | None:
+        try:
+            return key_answer(key, completion, member)
+        except LimitExceededError as ex:
+            if not holds_sample_limit(ex):
+                raise
+            self._hold(ex)
+            return None
 
     # A persistent member's hold after its answer was admitted: published idle at once,
     # or, while its answer is checking, once the verification queue settles it.
@@ -1522,7 +1536,7 @@ class SwarmRun:
             # task code, after the member's end is recorded and its output settled, so
             # that an error, which fails the sample, leaves the answer and the record
             # agreeing
-            m.answer_key = key_answer(key, m.agent_state.output.completion, m.name)
+            m.answer_key = self._key(key, m.agent_state.output.completion, m.name)
             # the key may change the answer under vote
             self._settle()
         if (
