@@ -5,7 +5,7 @@ llms-description: "The swarm's cost, token and time caps with `Budget`: defaults
 
 ## Overview
 
-A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts. Its cost and token caps are what the sample has left of those limits, so a swarm can spend what a single agent can. When a call goes over the sample's limit, or a call is made after the limit is reached exactly, the swarm stops its members, runs its final step and then raises the limit, so the sample ends on it ([The sample's limits](#the-samples-limits)). A member whose call spends exactly the last of the limit and then submits finishes as usual. Its time cap holds back 5% of the sample's time limit (`reserve`), so the swarm can stop and run its final step before the sample's time limit cancels it.
+A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts. Its cost and token caps are what the sample has left of those limits, so a swarm can spend what a single agent can. When a call goes over the sample's limit, or a call to the provider is made after the limit is reached exactly, the swarm stops its members, runs its final step and then raises the limit, so the sample ends on it ([The sample's limits](#the-samples-limits)). A member whose call spends exactly the last of the limit and then submits finishes as usual. Its time cap holds back 5% of the sample's time limit (`reserve`), so the swarm can stop and run its final step before the sample's time limit cancels it.
 
 After a stop, members have up to `grace` seconds (default 120) to finish calls already in flight. If the sample has a time limit, this period is capped at half its remaining time. Members still running are then cancelled.
 
@@ -36,15 +36,15 @@ Every field is a plain value, so each can be a task parameter. A member whose ca
 
 ## The sample's limits
 
-Under every budget, the sample's own token, cost, turn and message limits stop the swarm as a cap does: no member starts, the members get the grace period to finish calls in flight, and the final step runs. After a token, cost or turn limit is reached, the final step's model calls are refused before they reach the provider, so the answer stays the one the swarm had. A call answered from the cache, or made with that limit suspended, is not refused. The swarm then raises the limit, so the sample ends on it and later solvers do not run, as for any solver. The ledger's `stop_reason` is `sample_limit` when the sample's limit began the stop ([Analysis](analysis.qmd#the-ledger)). The sample's time limit cancels the swarm where it is, which is why the derived time cap holds back `reserve`.
+Under every budget, the sample's own token, cost, turn and message limits stop the swarm as a cap does: no member starts, the members get the grace period to finish calls in flight, and the final step runs. After a token, cost or turn limit is reached, the final step's model calls are refused before they reach the provider, so the answer stays the one the swarm had. A call answered from the cache skips that refusal, but it still counts a turn, and it raises the limit if usage is already past it. A call made with that limit suspended is not refused. The swarm then raises the limit, so the sample ends on it and later solvers do not run, as for any solver. The ledger's `stop_reason` is `sample_limit` when the sample's limit began the stop ([Analysis](analysis.qmd#the-ledger)). The sample's time limit cancels the swarm where it is, which is why the derived time cap holds back `reserve`.
 
-A sample cost or token limit stops the swarm at the model call that goes over it, or at the next call once usage is exactly at the limit, even when agent code catches the error. A turn or message limit stops it when its error leaves a member's agent or background work, the controller, the verifier or the final step. Once a turn limit is reached, every later model call is refused, so the next call stops the swarm. Message limits measure each calling conversation; inside a tool or handoff, they can become a tool error or handoff message and let the member continue. A swarm cap stops the swarm even when agent code catches its error.
+A sample cost or token limit stops the swarm at the model call that goes over it, or at the next call to the provider once usage is exactly at the limit, even when agent code catches the error. A turn or message limit stops it when its error leaves a member's agent or background work, the controller, the verifier or the final step. Once a turn limit is reached, every later model call is refused, so the next call stops the swarm. Message limits measure each calling conversation; inside a tool or handoff, they can become a tool error or handoff message and let the member continue. A swarm cap stops the swarm even when agent code catches its error.
 
 For a final step that calls a model, such as `synthesize`, to run after the budget is spent, set a cap below the sample's limit, such as `Budget(cost=0.9 * B)` under `cost_limit=B`. Calls in flight at the stop spend from that margin too, and the final step's calls are refused once the sample's limit is reached.
 
-A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts.
+A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If that limit is suspended, or the swarm runs in a scorer, it raises a `ValueError` instead.
 
-A swarm that a scorer runs starts after the solvers, when the sample's limits no longer apply. Its derived cost and token caps are what the sample had left, and they stop it with `swarm_cap`, as caps you set do.
+A swarm that a scorer runs starts after the solvers, when the sample's limits no longer apply. Its derived cost and token caps are what the sample had left, and they stop it with `swarm_cap`, as caps you set do. Its derived token cap counts all tokens, even under an output-only or weighted token limit, since the sample's limits there carry no metering type. Set a typed cap, such as `Budget(tokens="output:125")`, to meter otherwise.
 
 ## No derived caps
 
@@ -64,13 +64,13 @@ A cost cap needs cost data for every member's model, and so does a sample cost l
 - `"equal"`: each member gets an equal share.
 - A tuple of weights, one per member in roster order: `(1, 1, 2)` gives the third member half.
 
-A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps still apply above the shares: when a call reaches a cap you set and a share at once, the cap wins, and the swarm stops with `swarm_cap`. Under derived caps, a call that reaches the sample's limit and a share at once stops the swarm with `sample_limit`, and the member ends `sample_limit:<type>`.
+A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. When a call reaches a share together with the sample's limit, the swarm stops with `sample_limit` and the member ends `sample_limit:<type>`. When it reaches a share together with a cap you set, and not the sample's limit, the swarm stops with `swarm_cap`.
 
 ## What members see
 
 When the swarm has a cap, each member's preamble says how the budget is split. The `swarm_resources()` tool, as in the example above, lets a member check the swarm's caps, how much all members have used, and its own share. Code inside a member can read the same with `swarm_budget()`.
 
-A tool that reads `sample_limits()` shows the sample's limits and its usage since the sample started. `swarm_budget()` shows the swarm's caps, usage since the swarm started and each member's share, and its time cap holds back `reserve`. Under `derive=False`, the sample's limits can still end the run, and `swarm_resources()` shows only the caps given explicitly.
+A tool that reads `sample_limits()` shows the sample's limits and its usage since the sample started. `swarm_budget()` shows the swarm's caps, usage since the swarm started and each member's share. A derived time cap holds back `reserve`. Under `derive=False`, the sample's limits can still end the run, and `swarm_resources()` shows only the caps given explicitly.
 
 ## Sweeps
 

@@ -611,6 +611,17 @@ async def test_derive_caps_raises_a_sample_limit_already_reached(
     assert raised.value.limits == [raised.value]
 
 
+@pytest.mark.anyio
+async def test_derive_caps_raises_a_live_limit_beside_a_suspended_one() -> None:
+    # both limits are reached; token metering is suspended, so a model call would skip
+    # the token limit but still be refused on cost
+    with _sample(tokens=100, used_tokens=100, cost=10.0, used_cost=10.0):
+        roots = sample_limits()
+        with suspend_token_limit(), pytest.raises(LimitExceededError) as raised:
+            derive_caps(Budget(), member_count=1)
+    assert raised.value.source is roots.cost
+
+
 @contextmanager
 def _snapshot() -> Generator[None, None, None]:
     # the sample's limits as Inspect gives them after the solvers, to a scorer
@@ -683,6 +694,32 @@ async def test_derive_caps_warnings(
     else:
         [message] = messages
         assert warning in message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "unchecked, sample, budget",
+    [
+        (suspend_cost_limit, {"cost": 10.0}, Budget(cost=20.0)),
+        (_snapshot, {"cost": 10.0, "time": 60.0}, Budget(cost=20.0, time=100.0)),
+    ],
+    ids=["suspended", "snapshot"],
+)
+async def test_derive_caps_does_not_warn_where_the_sample_limit_cannot_apply(
+    caplog: pytest.LogCaptureFixture,
+    unchecked: Callable[[], AbstractContextManager[None]],
+    sample: dict[str, Any],
+    budget: Budget,
+) -> None:
+    # explicit caps above the sample's remaining limits, which a model call under
+    # suspension, or a scorer's swarm after the solvers, would not find
+    with (
+        caplog.at_level(logging.WARNING, logger="inspect_swarm"),
+        _sample(**sample),
+        unchecked(),
+    ):
+        derive_caps(budget, member_count=1)
+    assert [r.getMessage() for r in caplog.records] == []
 
 
 @pytest.mark.anyio

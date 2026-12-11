@@ -146,11 +146,14 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
     else:
         token_type = sample_token_type
         # whole tokens: the sample's limit and its metered usage are both whole
-        derived = _remaining("token", sample_tokens) if budget.derive else None
+        derived = _remaining(sample_tokens) if budget.derive else None
         tokens = None if derived is None else math.floor(derived)
 
+    cost = _cap("cost", budget.cost, limits.cost, budget)
+    # an explicit cap is always above zero, so only a derived cap can be refused here
+    _refuse_reached([("token", sample_tokens, tokens), ("cost", limits.cost, cost)])
     return Caps(
-        cost=_cap("cost", budget.cost, limits.cost, budget),
+        cost=cost,
         tokens=tokens,
         token_type=token_type,
         time=_cap("time", budget.time, limits.time, budget, check_time),
@@ -189,26 +192,46 @@ def _cap(
         return None
     if kind == "time":
         return _derived_time(sample, budget.reserve)
-    return _remaining(kind, sample)
+    return _remaining(sample)
 
 
-def _remaining(kind: str, sample: Limit) -> float | None:
+def _remaining(sample: Limit) -> float | None:
     # a derived cost or token cap: what the sample has left of its limit, with no
-    # reserve, since the sample-limit watch stops the swarm in order at the limit
+    # reserve, since the sample-limit watch stops the swarm in order at the limit;
+    # zero or less is refused by _refuse_reached()
     if sample.limit is None:
         return None
-    cap = sample.limit - sample.usage
-    if cap <= 0:
-        # the sample's limit is already reached: refused with the error its node raises
-        # before a model call, so an enclosing swarm holds it and the runner records
-        # the sample's limit; only where that limit is live and its kind is not
-        # suspended, as a model call would find it
-        if isinstance(sample, _CostLimit) and not cost_limit_tree.is_suspended():
+    return sample.limit - sample.usage
+
+
+def _refuse_reached(caps: Sequence[tuple[str, Limit, float | None]]) -> None:
+    # a cost or token cap of zero or less: the sample's limit is already reached.
+    # Refused with the error the sample's node raises before a model call, so an
+    # enclosing swarm holds it and the runner records the sample's limit; only where
+    # that limit is live and its kind is not suspended, as a model call would find it.
+    # Every reached kind is tried first, so one a model call would skip does not hide
+    # one it would refuse.
+    reached = [
+        (kind, sample, cap)
+        for kind, sample, cap in caps
+        if cap is not None and cap <= 0
+    ]
+    for _, sample, _ in reached:
+        if isinstance(sample, (_CostLimit, _TokenLimit)) and _applies(sample):
             sample.check(raise_for_equal=True)
-        if isinstance(sample, _TokenLimit) and not token_limit_tree.is_suspended():
-            sample.check(raise_for_equal=True)
+    if reached:
+        kind, sample, cap = reached[0]
         raise _not_positive(kind, sample, cap, "")
-    return cap
+
+
+def _applies(sample: Limit) -> bool:
+    # the sample's limit is live and its kind is not suspended, so a model call would
+    # find it: not a scorer's snapshot (a `_LimitData`), not under suspend_*_limit()
+    if isinstance(sample, _CostLimit):
+        return not cost_limit_tree.is_suspended()
+    if isinstance(sample, _TokenLimit):
+        return not token_limit_tree.is_suspended()
+    return not isinstance(sample, _LimitData)
 
 
 def _derived_time(sample: Limit, reserve: float) -> float | None:
@@ -227,7 +250,8 @@ def _not_positive(kind: str, sample: Limit, cap: float, remedy: str) -> ValueErr
 
 
 def _check_explicit(kind: str, cap: float, sample: Limit) -> None:
-    if sample.limit is None:
+    # no warning where the sample's limit cannot end the swarm
+    if sample.limit is None or not _applies(sample):
         return
     remaining = sample.limit - sample.usage
     if cap > remaining:
