@@ -32,7 +32,7 @@ solver = swarm(
 | `grace` | `120.0` | Seconds members have, at most, to finish calls in flight after a stop. |
 | `derive` | `True` | Whether a cap left `None` is derived from the sample's limit ([No derived caps](#no-derived-caps)). |
 
-Every field is a plain value, so each can be a task parameter. A member whose call reached a cap you set ends `swarm_cap`, and one whose call reached the sample's limit ends `sample_limit:<type>`. The swarm then stops the others ([Members](members.qmd#how-a-member-ends)). The ledger records the caps, each member's usage and what stopped the swarm ([Analysis](analysis.qmd#the-ledger)).
+Every field is a plain value, so each can be a task parameter. A member that a cap you set ends has status `swarm_cap`, and one that the sample's limit ends has `sample_limit:<type>`. The swarm then stops the others ([Members](members.qmd#how-a-member-ends)). The ledger records the caps, each member's usage and what stopped the swarm ([Analysis](analysis.qmd#the-ledger)).
 
 ## The sample's limits
 
@@ -40,11 +40,11 @@ Under every budget, the sample's own token, cost, turn and message limits stop t
 
 A sample cost or token limit stops the swarm at the model call that goes over it, or at the next call to the provider once usage is exactly at the limit, even when agent code catches the error. A turn or message limit stops it when its error leaves a member's agent or background work, the controller, the verifier or the final step. Once a turn limit is reached, every later model call is refused, so the next call stops the swarm. Message limits measure each calling conversation; inside a tool or handoff, they can become a tool error or handoff message and let the member continue. A swarm cap stops the swarm even when agent code catches its error.
 
-For a final step that calls a model, such as `synthesize`, to run after the budget is spent, set a cap below the sample's limit, such as `Budget(cost=0.9 * B)` under `cost_limit=B`. Calls in flight at the stop spend from that margin too, and the final step's calls are refused once the sample's limit is reached.
+For a final step that calls a model, such as `synthesize`, to run after the budget is spent, set a cap below what the sample has left when the swarm starts, such as `Budget(cost=0.9 * R)` when `R` is left of the sample's cost limit. Calls in flight at the stop spend from that margin too, and the final step's calls are refused once the sample's limit is reached.
 
-A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If that limit is suspended, or the swarm runs in a scorer, it raises a `ValueError` instead.
+A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If none of the reached limits is live, because each is suspended or the swarm runs in a scorer after the solvers, it raises a `ValueError` instead.
 
-A swarm that a scorer runs starts after the solvers, when the sample's limits no longer apply. Its derived cost and token caps are what the sample had left, and they stop it with `swarm_cap`, as caps you set do. Its derived token cap counts all tokens, even under an output-only or weighted token limit, since the sample's limits there carry no metering type. Set a typed cap, such as `Budget(tokens="output:125")`, to meter otherwise.
+A swarm that a scorer runs after the solvers starts when the sample's limits no longer apply. Its derived cost and token caps are what the sample had left, and they stop it with `swarm_cap`, as caps you set do. A scorer called during solving, through `score(state)`, sees the sample's limits as a solver does. After the solvers, a derived token cap counts all tokens, even under an output-only or weighted token limit, since the sample's limits there carry no metering type. Set a typed cap, such as `Budget(tokens="output:125")`, to meter otherwise.
 
 ## No derived caps
 
@@ -64,7 +64,7 @@ A cost cap needs cost data for every member's model, and so does a sample cost l
 - `"equal"`: each member gets an equal share.
 - A tuple of weights, one per member in roster order: `(1, 1, 2)` gives the third member half.
 
-A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. A share stops only its member. The first swarm-wide stop, by a swarm cap or the sample's limit, sets the ledger's `stop_reason`, and each member's own ending is its status in the ledger.
+A member that uses up its share stops with status `share`. Its unused share is not given to the others, so the split stays a fixed condition of the experiment. The swarm's caps and the sample's limits still apply above the shares. A share stops only its member. The first swarm-wide stop sets the ledger's `stop_reason`, and each member's own ending is its status in the ledger.
 
 ## What members see
 
