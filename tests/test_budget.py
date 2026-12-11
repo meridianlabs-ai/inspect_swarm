@@ -75,7 +75,9 @@ from inspect_ai.util._limit import (
     check_turn_limit,
     record_model_cost,
     record_model_usage,
+    record_sample_limit_data,
     record_turn,
+    reset_sample_limit_data,
     suspend_cost_limit,
     suspend_token_limit,
 )
@@ -609,14 +611,30 @@ async def test_derive_caps_raises_a_sample_limit_already_reached(
     assert raised.value.limits == [raised.value]
 
 
+@contextmanager
+def _snapshot() -> Generator[None, None, None]:
+    # the sample's limits as Inspect gives them after the solvers, to a scorer
+    record_sample_limit_data(0)
+    try:
+        yield
+    finally:
+        reset_sample_limit_data()
+
+
 @pytest.mark.anyio
-async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check() -> (
-    None
-):
-    # with cost metering suspended, Inspect's check skips the sample's cost limit
+@pytest.mark.parametrize(
+    "unchecked", [suspend_cost_limit, _snapshot], ids=["suspended", "snapshot"]
+)
+async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
+    unchecked: Callable[[], AbstractContextManager[None]],
+) -> None:
+    # with cost metering suspended, or after the solvers, a model call would not find
+    # the sample's cost limit: the start refuses the cap with its own error, not with
+    # the caller's token limit, which is also reached
     with (
         _sample(cost=10.0, used_cost=10.0),
-        suspend_cost_limit(),
+        unchecked(),
+        token_limit(0),
         pytest.raises(
             ValueError,
             match=r"cost cap.*already used 10\.0\. Raise the sample's cost limit\.$",
@@ -634,7 +652,7 @@ async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check()
         (
             {"cost": 10.0},
             Budget(cost=20.0),
-            "cost cap (20.0) is above the sample's remaining cost limit (10.0). The sample's limit will stop the swarm first and refuse the final step's model calls.",
+            "cost cap (20.0) is above the sample's remaining cost limit (10.0). The sample's limit will stop the swarm first and refuse the final step's calls to the model provider.",
         ),
         (
             {"time": 60.0},

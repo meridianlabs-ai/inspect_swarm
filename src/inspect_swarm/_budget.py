@@ -15,7 +15,7 @@ from inspect_ai.model import Model, ModelUsage
 from inspect_ai.model._model_info import (
     _get_model_info_direct,  # pyright: ignore[reportPrivateUsage]
 )
-from inspect_ai.util import Limit, LimitExceededError, sample_limits
+from inspect_ai.util import Limit, LimitExceededError, SampleLimits, sample_limits
 from inspect_ai.util._limit import (
     _CostLimit,  # pyright: ignore[reportPrivateUsage]
     _LimitData,  # pyright: ignore[reportPrivateUsage]
@@ -23,7 +23,6 @@ from inspect_ai.util._limit import (
     _TimeLimit,  # pyright: ignore[reportPrivateUsage]
     _TokenLimit,  # pyright: ignore[reportPrivateUsage]
     _TurnLimit,  # pyright: ignore[reportPrivateUsage]
-    check_limits,
     cost_limit_tree,
     token_limit_fields,
     token_limit_tree,
@@ -116,6 +115,9 @@ class Caps:
     tokens: int | None
     token_type: str
     time: float | None
+    # the sample's limits are live, so the sample-limit watch stops the swarm at them;
+    # False after the solvers (a scorer's swarm), where a derived cap must test itself
+    watched: bool = True
 
 
 def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> Caps:
@@ -152,6 +154,15 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
         tokens=tokens,
         token_type=token_type,
         time=_cap("time", budget.time, limits.time, budget, check_time),
+        watched=_watchable(limits),
+    )
+
+
+def _watchable(limits: SampleLimits) -> bool:
+    # after the solvers (a scorer's swarm), Inspect gives snapshots: no sample limit
+    # applies, so there is nothing to watch
+    return not (
+        isinstance(limits.token, _LimitData) and isinstance(limits.cost, _LimitData)
     )
 
 
@@ -188,12 +199,14 @@ def _remaining(kind: str, sample: Limit) -> float | None:
         return None
     cap = sample.limit - sample.usage
     if cap <= 0:
-        # the sample's limit is already reached: refused with the error a model call's
-        # pre-dispatch check raises, so an enclosing swarm holds it and the runner
-        # records the sample's limit
-        check_limits(raise_for_equal=True)
-        # not raised where the sample's limit no longer applies (after the solvers) or
-        # its kind is suspended here
+        # the sample's limit is already reached: refused with the error its node raises
+        # before a model call, so an enclosing swarm holds it and the runner records
+        # the sample's limit; only where that limit is live and its kind is not
+        # suspended, as a model call would find it
+        if isinstance(sample, _CostLimit) and not cost_limit_tree.is_suspended():
+            sample.check(raise_for_equal=True)
+        if isinstance(sample, _TokenLimit) and not token_limit_tree.is_suspended():
+            sample.check(raise_for_equal=True)
         raise _not_positive(kind, sample, cap, "")
     return cap
 
@@ -219,11 +232,11 @@ def _check_explicit(kind: str, cap: float, sample: Limit) -> None:
     remaining = sample.limit - sample.usage
     if cap > remaining:
         # the sample's time limit cancels the swarm; its cost and token limits stop it
-        # in order, but then refuse the final step's model calls
+        # in order, but then refuse the final step's calls before they reach a provider
         end = (
             "end the swarm first, without a final step"
             if kind == "time"
-            else "stop the swarm first and refuse the final step's model calls"
+            else "stop the swarm first and refuse the final step's calls to the model provider"
         )
         logger.warning(
             f"The swarm's {kind} cap ({cap:,}) is above the sample's remaining {kind} limit ({remaining:,}). The sample's limit will {end}."
@@ -627,9 +640,7 @@ class MeterNodes:
     # kind and gives `hold` that limit's error on every check that reaches it.
     def watch(self, hold: Callable[[LimitExceededError], None]) -> None:
         limits = sample_limits()
-        if isinstance(limits.token, _LimitData) and isinstance(limits.cost, _LimitData):
-            # after the solvers (a scorer's swarm), Inspect gives snapshots: no sample
-            # limit applies, so there is nothing to watch
+        if not _watchable(limits):
             return
         assert isinstance(limits.token, _TokenLimit)
         assert isinstance(limits.cost, _CostLimit)

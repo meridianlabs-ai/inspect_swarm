@@ -31,6 +31,8 @@ from inspect_ai.model import (
     get_model,
     set_model_info,
 )
+from inspect_ai.scorer import CORRECT, Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import Tool, ToolInfo, tool
 from inspect_ai.util import (
     Limit,
@@ -3465,3 +3467,54 @@ async def test_a_nested_swarm_started_after_the_sample_limit_is_reached_is_held(
     )
     assert [m.status for m in ledger.members] == ["sample_limit:cost"]
     assert ledger.calls.calls == 1
+
+
+@solver
+def _idle() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize(
+    "kind, limits, cap",
+    [
+        ("tokens", {"token_limit": 5 * TOKENS_PER_CALL // 2}, 5 * TOKENS_PER_CALL // 2),
+        ("cost", {"cost_limit": 2.5}, 2.5),
+    ],
+)
+def test_a_scorers_swarm_stops_on_its_derived_cap(
+    tmp_path: Path, kind: str, limits: dict[str, Any], cap: float
+) -> None:
+    # after the solvers the sample's limits are snapshots that nothing watches, so the
+    # derived cap tests itself: the member's third call crosses what the sample had
+    # left, and the swarm stops on its cap with two of the five calls unmade
+    script = Script()
+    judge = swarm(
+        member(generator(scripted_model(script, cost=1.0), calls=5), name="judge"),
+        channels=[],
+    )
+    ledgers: list[SwarmLedger] = []
+
+    @scorer(metrics=[accuracy()])
+    def judged() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            await run(judge, "Judge the answer.")
+            ledgers.append(_ledger())
+            return Score(value=CORRECT)
+
+        return score
+
+    [log] = eval(
+        Task(dataset=[Sample(input="task")], solver=_idle(), scorer=judged(), **limits),
+        # priced, as a cost limit requires; the idle solver never calls it
+        model=scripted_model(cost=1.0),
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    assert log.status == "success"
+    [ledger] = ledgers
+    assert script.calls == 3
+    assert ledger.caps[kind] == cap
+    assert ledger.stop_reason == "swarm_cap"
