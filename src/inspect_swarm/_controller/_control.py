@@ -25,7 +25,7 @@ from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
 
-from .._background import cancellation, holds_sample_limit, take_held
+from .._background import cancellation, take_held
 from .._budget import (
     Budget,
     BudgetState,
@@ -1414,18 +1414,25 @@ class SwarmRun:
             self._unverified.append((m, index))
             self._notify()
 
-    # A completion's key. A sample limit the key reaches is held, as wherever else it is
-    # met, and leaves the completion with no key; any other error is raised.
+    # A completion's key. A sample limit the key reaches, alone or in a group, is held,
+    # as wherever else it is met, and leaves the completion with no key; any other error
+    # is raised, what a group holds besides the limit included.
     def _key(
         self, key: Callable[[str], str | None], completion: str, member: str
     ) -> str | None:
+        remaining: BaseException | None = None
         try:
             return key_answer(key, completion, member)
-        except LimitExceededError as ex:
-            if not holds_sample_limit(ex):
+        except Exception as ex:
+            held, rest = take_held(ex, self._hold)
+            if held is None:
                 raise
-            self._hold(ex)
-            return None
+            if rest is not None:
+                remaining = unwrap(rest)
+        if remaining is not None:
+            # raised outside the handler, so that it keeps its own cause and context
+            raise remaining
+        return None
 
     # A persistent member's hold after its answer was admitted: published idle at once,
     # or, while its answer is checking, once the verification queue settles it.
