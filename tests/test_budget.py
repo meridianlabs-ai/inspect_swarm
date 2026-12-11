@@ -663,7 +663,7 @@ async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
         (
             {"cost": 10.0},
             Budget(cost=20.0),
-            "cost cap (20.0) is above the sample's remaining cost limit (10.0). The sample's limit will stop the swarm first and refuse the final step's calls to the model provider.",
+            "cost cap (20.0) is above the sample's remaining cost limit (10.0). The sample's limit will stop the swarm first. Once it is reached, the final step's calls to the model provider are refused.",
         ),
         (
             {"time": 60.0},
@@ -673,7 +673,13 @@ async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
         (
             {"tokens": 1000, "token_type": "output"},
             Budget(tokens="output:2000"),
-            "token cap (2,000) is above the sample's remaining token limit (1,000). The sample's limit will stop the swarm first and refuse",
+            "token cap (2,000) is above the sample's remaining token limit (1,000). The sample's limit will stop the swarm first.",
+        ),
+        # a formula's metering of the sample's usage and the swarm's need not agree
+        (
+            {"tokens": 1000, "token_type": "input + output"},
+            Budget(tokens="input + output:2000"),
+            "The sample's limit can stop the swarm first: its formula can meter the sample's usage and the swarm's differently.",
         ),
         ({"tokens": 1000}, Budget(tokens="output:2000"), None),
         ({"cost": 10.0}, Budget(cost=5.0), None),
