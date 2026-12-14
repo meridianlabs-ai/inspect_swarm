@@ -49,6 +49,9 @@ ORIGIN_URL = "/inspect-swarm-shared-repository/use-the-git_fetch-and-git_push-to
 # a commit id: the hub and every repository the channel uses hold SHA-1 objects
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 
+# a clone's `origin/*` ref, as git names it: no ASCII space or control character
+_ORIGIN_REF = re.compile(r"refs/remotes/origin/[^\x00-\x20\x7f]+")
+
 # the exit status with which a sandbox script refuses, its refusal on its last line
 _REFUSED = 3
 
@@ -78,8 +81,8 @@ class GitTarget:
 
 # A push that passed the intake: the branch, the tip it was checked against (None for
 # a new branch) and the member's tip. `update`: the tip fast-forwards the branch or
-# creates it; `up_to_date`: the branch already holds the tip; `diverged`: the tip does
-# not fast-forward the branch.
+# creates it; `up_to_date`: the tip is the branch's; `diverged`: the tip does not
+# fast-forward the branch (it is behind the branch or has diverged from it).
 @dataclass(frozen=True)
 class PushCheck:
     branch: str
@@ -182,6 +185,23 @@ def _check_version(text: str, where: str) -> None:
         )
 
 
+# A shell function for the scripts that make or remove a temporary directory: prints
+# ${TMPDIR:-/tmp}, or else /tmp, resolved, whichever does not lie inside the directory
+# $1 (empty for none), so that the seed never stages, and the final write never writes,
+# its own temporary files.
+_SCRATCH_ROOT = r"""
+scratch_root() {
+  p=
+  if [ -n "$1" ]; then p=$(cd "$1" 2>/dev/null && pwd -P) || p=; fi
+  for d in "${TMPDIR:-/tmp}" /tmp; do
+    r=$(cd "$d" 2>/dev/null && pwd -P) || continue
+    if [ -n "$p" ]; then case $r/ in "${p%/}"/*) continue ;; esac; fi
+    echo "$r"; return 0
+  done
+  return 1
+}
+"""
+
 # Seeding
 
 # Reads `path` and makes the seed, as the sandbox's default user, writing nothing in
@@ -189,15 +209,18 @@ def _check_version(text: str, where: str) -> None:
 # a repository's top level and lies inside a repository; with a commit checked out in
 # `path`'s repository, the base is that commit, and the working tree is staged as
 # `git add -A` stages it (ignore rules, the index's tracked paths and `path`'s own
-# configuration honoured) into a copy of the index and a temporary object directory that
-# borrows the repository's objects; otherwise the files are staged as in a new
-# repository. Packs the base and its whole tree, without its ancestors, and the seed's
-# own objects. Prints `absent`, or the temporary directory, the base (empty without one),
-# the seed and the pack's size.
+# configuration honoured, its hooks and fsmonitor not run) from a temporary git directory
+# outside `path` that holds copies of the index, the shallow boundary and the
+# repository's own ignore and attribute files, and reads its objects; otherwise the
+# files are staged as in a new repository. Packs the base and its whole tree, without
+# its ancestors, and the seed's own objects. Prints `absent`, or the temporary
+# directory, the base (empty without one), the seed and the pack's size.
 # $1 path, $2 the seed commit's message, $3 the temporary directory's name.
-_SEED = r"""
+_SEED = (
+    _SCRATCH_ROOT
+    + r"""
 set -u
-path=$1 tmp=${TMPDIR:-/tmp}/$3
+path=$1
 refuse() { echo "$1"; exit 3; }
 if [ -e "$path" ] || [ -L "$path" ]; then
   [ -d "$path" ] || refuse "is not a directory"
@@ -218,6 +241,7 @@ elif top=$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null); then
   refuse "lies inside the git repository at $top but is not its top level"
 fi
 [ "$probe" = "$path" ] || { echo absent; exit 0; }
+root=$(scratch_root "$path") || refuse "has no temporary directory outside it: TMPDIR and /tmp lie inside it"
 cd "$path" || exit 1
 here=$(pwd -P) || exit 1
 base=
@@ -226,24 +250,36 @@ if [ $repo = 1 ]; then
   [ "$format" = sha1 ] || refuse "holds a repository whose object format is $format, and the git channel supports only SHA-1"
   base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}') || base=
 fi
+tmp=$root/$3
 mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
-mkdir -p "$tmp/objects/info" || exit 1
-# no shared index written beside the task's own
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.splitIndex GIT_CONFIG_VALUE_0=false
+git init -q --bare --template= --object-format=sha1 "$tmp/git" || exit 1
+mkdir -p "$tmp/git/info" || exit 1
+config=/dev/null
 if [ -n "$base" ]; then
-  printf '%s\n' "$here/.git/objects" > "$tmp/objects/info/alternates" || exit 1
-  export GIT_DIR="$here/.git" GIT_OBJECT_DIRECTORY="$tmp/objects"
-  index=$(git rev-parse --git-path index) || exit 1
-  if [ -f "$index" ]; then cp "$index" "$tmp/index" || exit 1; fi
-else
-  git init -q --bare --object-format=sha1 "$tmp/new" || exit 1
-  export GIT_DIR="$tmp/new"
+  task=$here/.git config=$here/.git/config objects=$here/.git/objects
+  # a split index's shared part is read, and refreshed, beside the index's copy
+  for f in "$task/index" "$task"/sharedindex.* "$task/shallow" "$task/info/exclude" \
+    "$task/info/attributes"; do
+    if [ -f "$f" ]; then cp "$f" "$tmp/git/${f#"$task/"}" || exit 1; fi
+  done
 fi
-export GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE="$here"
-if [ -n "$base" ] && [ ! -f "$tmp/index" ]; then git read-tree "$base" || exit 1; fi
+# the repository's configuration, then no hook, no fsmonitor and no split index
+export GIT_DIR="$tmp/git" GIT_INDEX_FILE="$tmp/git/index" GIT_WORK_TREE="$here" \
+  GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0="$config" \
+  GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null \
+  GIT_CONFIG_KEY_2=core.fsmonitor GIT_CONFIG_VALUE_2=false \
+  GIT_CONFIG_KEY_3=core.splitIndex GIT_CONFIG_VALUE_3=false
+alternates=$tmp/git/objects/info/alternates
+mkdir -p "$tmp/git/objects/info" || exit 1
+if [ -n "$base" ] && [ ! -f "$GIT_INDEX_FILE" ]; then
+  printf '%s\n' "$objects" > "$alternates" && git read-tree "$base" && rm "$alternates" || exit 1
+fi
+# Staged without the repository's objects: git refreshes the timestamp of an object it
+# would write and finds there. The tree's other objects are the repository's.
 git add -A || exit 1
-tree=$(git write-tree) || exit 1
+tree=$(git write-tree --missing-ok) || exit 1
+if [ -n "$base" ]; then printf '%s\n' "$objects" > "$alternates" || exit 1; fi
 if [ -n "$base" ] && [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
   seed=$base
 elif [ -n "$base" ]; then
@@ -260,8 +296,9 @@ fi
 git pack-objects -q --stdout < "$tmp/list" > "$tmp/seed.pack" || exit 1
 echo "base $base"
 echo "seed $seed"
-echo "size $(wc -c < "$tmp/seed.pack")"
+echo "size $(($(wc -c < "$tmp/seed.pack")))"
 """
+)
 
 _SEED_MESSAGE = "Seed the swarm's shared repository from the task's working tree"
 
@@ -329,12 +366,15 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
                 raise RuntimeError(f"{where} could not seed the hub: {result.stdout}")
             pack = await sandbox.read_file(f"{tmp}/seed.pack", text=False)
         finally:
-            await _remove(sandbox, None, name)
+            await _remove(sandbox, None, name, outside=_shell_path(path))
         if base is not None:
             (hub_dir / "shallow").write_text(f"{base}\n")
         quarantine = await _quarantine(root, pack, strict=False)
         if quarantine is not None:
-            _admit(root, quarantine)
+            try:
+                _admit(root, quarantine / "pack")
+            finally:
+                shutil.rmtree(quarantine, ignore_errors=True)
         for commit in (base, seed):
             if commit is not None and not await _has_commit(hub_dir, commit):
                 raise RuntimeError(
@@ -368,19 +408,36 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 # clone of `path`'s repository sharing its objects when there is a base, and otherwise a
 # new repository; in a member's own sandbox it is the repository already at the clone's
 # directory, which must use SHA-1 and hold the base, or a new one where there is neither
-# base nor repository. Then sets the member's committer identity and `origin`, whose URL
-# does not exist, and refuses a clone whose configuration sends `origin` anywhere else.
+# base nor repository. Then sets the member's identity as author and committer, and
+# `origin`, whose URL does not exist, as where a plain `git push` goes; refuses a clone
+# whose configuration sends `origin` anywhere else.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
-# (empty without one), $4 the committer name, $5 the committer email, $6 origin's URL.
-_CLONE = r"""
+# (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 the
+# temporary directory's name.
+_CLONE = (
+    _SCRATCH_ROOT
+    + r"""
 set -u
 dir=$1 source=$2 base=$3
 refuse() { echo "$1"; exit 3; }
 if [ -n "$source" ]; then
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
-    git -c safe.directory="$src" -c safe.directory="$src/.git" \
-      clone -q --shared --no-checkout -- "$src" "$dir" || exit 1
+    root=$(scratch_root "") || { echo "no temporary directory: neither TMPDIR nor /tmp exists"; exit 1; }
+    tmp=$root/$7
+    mkdir -m 700 "$tmp" || exit 1
+    # The task's repository may belong to another user. Trust it for this clone alone,
+    # beside the member's own global configuration: git 2.34's ownership check reads
+    # safe.directory from global or system configuration only.
+    if [ -n "${GIT_CONFIG_GLOBAL:-}" ]; then
+      git config --file "$tmp/config" --add include.path "$GIT_CONFIG_GLOBAL" || exit 1
+    else
+      git config --file "$tmp/config" --add include.path "${XDG_CONFIG_HOME:-${HOME:-/}/.config}/git/config" || exit 1
+      git config --file "$tmp/config" --add include.path "${HOME:-/}/.gitconfig" || exit 1
+    fi
+    git config --file "$tmp/config" --add safe.directory "$src" || exit 1
+    git config --file "$tmp/config" --add safe.directory "$src/.git" || exit 1
+    GIT_CONFIG_GLOBAL=$tmp/config git clone -q --shared --no-checkout -- "$src" "$dir" || exit 1
   else
     git init -q --object-format=sha1 "$dir" || exit 1
   fi
@@ -397,22 +454,29 @@ else
   git init -q --object-format=sha1 "$dir" || exit 1
 fi
 cd "$dir" || exit 1
-git config user.name "$4" || exit 1
-git config user.email "$5" || exit 1
+for who in user author committer; do
+  git config --replace-all "$who.name" "$4" || exit 1
+  git config --replace-all "$who.email" "$5" || exit 1
+done
 git config --replace-all remote.origin.url "$6" || exit 1
 git config --unset-all remote.origin.pushurl 2>/dev/null
 git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
+git config --replace-all remote.pushDefault origin || exit 1
 [ "$(git remote get-url --all origin)" = "$6" ] && [ "$(git remote get-url --push --all origin)" = "$6" ] \
   || refuse "has git configuration that sends origin elsewhere (remote.origin.url or remote.origin.pushurl set outside the clone, or a url.*.insteadOf or pushInsteadOf rule)"
 """
+)
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
-# `origin/<branch>` as its upstream.
+# `refs/remotes/origin/<branch>` as its upstream and `origin` as where it is pushed,
+# whatever other refs or configuration the clone has.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
 git checkout -q -f -B "$1" "$2" || exit 1
-git branch -q --set-upstream-to="origin/$1" "$1" || exit 1
+git config --replace-all "branch.$1.remote" origin || exit 1
+git config --replace-all "branch.$1.merge" "refs/heads/$1" || exit 1
+git config --replace-all "branch.$1.pushRemote" origin || exit 1
 """
 
 
@@ -431,17 +495,23 @@ async def make_clone(
     sandbox_name: str,
 ) -> None:
     where = f"git channel: the clone {target.dir!r} in sandbox {sandbox_name!r}"
-    result = await _sh(
-        target.sandbox,
-        _CLONE,
-        _shell_path(target.dir),
-        _shell_path(source) if source else "",
-        hub.base or "",
-        member,
-        f"{member}@inspect-swarm.invalid",
-        ORIGIN_URL,
-        user=target.user,
-    )
+    name = _scratch_name()
+    try:
+        result = await _sh(
+            target.sandbox,
+            _CLONE,
+            _shell_path(target.dir),
+            _shell_path(source) if source else "",
+            hub.base or "",
+            member,
+            f"{member}@inspect-swarm.invalid",
+            ORIGIN_URL,
+            name,
+            user=target.user,
+        )
+    finally:
+        if source and hub.base:
+            await _remove(target.sandbox, target.user, name)
     if not result.success:
         raise RuntimeError(f"{where} {_message(result)}")
     try:
@@ -532,11 +602,7 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     for kind, rest in _pairs(probe.stdout):
         if kind == "have" and _SHA1.fullmatch(rest):
             whole.add(rest)
-        elif (
-            kind == "ref"
-            and rest.startswith("refs/remotes/origin/")
-            and not any(c.isspace() for c in rest)
-        ):
+        elif kind == "ref" and _ORIGIN_REF.fullmatch(rest):
             origin.add(rest)
     try:
         haves = await _commits_in(
@@ -556,7 +622,7 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
             if need
             else b""
         )
-    except (_GitError, TimeoutError) as ex:
+    except (_GitError, TimeoutError, OSError) as ex:
         raise ToolError(f"git_fetch failed: {ex}") from ex
     wanted = {f"refs/remotes/origin/{branch}" for branch in tips}
     refs = "".join(
@@ -632,23 +698,29 @@ printf '%s\n' "$out" | sed -n 's/^-/boundary /p'
 # Packs the commits from the tip that the given hub commits do not reach, with their
 # objects, into a new temporary directory. Prints the directory and the pack's size.
 # $1 the temporary directory's name, $2 the tip, then the hub commits the clone has.
-_PUSH_PACK = r"""
+_PUSH_PACK = (
+    _SCRATCH_ROOT
+    + r"""
 set -u
-tmp=${TMPDIR:-/tmp}/$1 tip=$2; shift 2
+root=$(scratch_root "") || { echo "no temporary directory: neither TMPDIR nor /tmp exists"; exit 1; }
+tmp=$root/$1 tip=$2; shift 2
 mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
 { echo "$tip"; for c in "$@"; do echo "^$c"; done; } \
   | git pack-objects -q --revs --stdout > "$tmp/push.pack" || exit 1
-echo "size $(wc -c < "$tmp/push.pack")"
+echo "size $(($(wc -c < "$tmp/push.pack")))"
 """
+)
 
 
 # Brings a member's branch (None for the one checked out in its clone) into the hub's
 # object store and checks it, without moving any branch. What the push transfers stays
-# in a quarantine object directory until every check has passed. The caller commits the
-# push: it moves the branch to the check's `new` only if the branch is still at `old`
-# and the name still coexists with every hub branch. Raises ToolError naming the check
-# the push failed, or the transfer's failure.
+# in a quarantine object directory until every check has passed; then the history the
+# checks covered, and nothing else the transfer held, enters the store, unless the push
+# cannot fast-forward the branch. The caller commits the push: it moves the branch to
+# the check's `new` only if the branch is still at `old` and the name still coexists
+# with every hub branch. Raises ToolError naming the check the push failed, or the
+# transfer's failure.
 async def receive_push(
     hub: Hub, target: GitTarget, branch: str | None, tips: Mapping[str, str]
 ) -> PushCheck:
@@ -713,15 +785,15 @@ async def receive_push(
         old = tips.get(name)
         if old is None:
             outcome: Literal["update", "up_to_date", "diverged"] = "update"
-        elif tip == old or await _is_ancestor(hub.git_dir, tip, old, env):
+        elif tip == old:
             outcome = "up_to_date"
         elif await _is_ancestor(hub.git_dir, old, tip, env):
             outcome = "update"
         else:
             outcome = "diverged"
-        if quarantine is not None:
-            _admit(hub.root, quarantine)
-    except (_GitError, TimeoutError) as ex:
+        if quarantine is not None and outcome == "update":
+            await _promote(hub.root, quarantine, tip, known)
+    except (_GitError, TimeoutError, OSError) as ex:
         raise ToolError(f"git_push failed: {ex}") from ex
     finally:
         if quarantine is not None:
@@ -827,12 +899,14 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # The final write
 
 # Writes the result into `path` as files only, from a new git directory outside it with
-# `path` as its working tree, under no configuration but git's defaults and no hook or
-# fsmonitor: sets the index to the seed's tree, then resets index and working tree to the
-# result's, which writes only the paths that differ between them. The attributes that
-# convert a file's content are the result's own, given in the git directory's
-# `info/attributes`, which outranks any `.gitattributes` file in `path`. Every file and
-# directory it creates is created without group or other write permission.
+# `path` as its working tree, under no git environment variable or configuration but
+# its own and git's defaults, and no hook or fsmonitor: sets the index to the seed's
+# tree, then resets index and working tree to the result's, which writes only the paths
+# that differ between them, and fails when a file the result deletes is still there
+# (git only warns when it cannot remove one). The attributes that convert a file's
+# content are the result's own, given in the git directory's `info/attributes`, which
+# outranks any `.gitattributes` file in `path`. Every file and directory it creates is
+# created without group or other write permission.
 # $1 the temporary directory holding the pack and the attributes, $2 path, $3 the seed,
 # $4 the result, $5 1 when `path`'s repository holds the base, whose objects the git
 # directory borrows.
@@ -840,8 +914,7 @@ _FINAL = r"""
 set -u
 umask 022
 tmp=$1 path=$2 seed=$3 result=$4
-unset GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG \
-  GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CEILING_DIRECTORIES GIT_ATTR_SOURCE
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 HOME="$tmp" \
   XDG_CONFIG_HOME="$tmp/xdg" GIT_DIR="$tmp/git" GIT_INDEX_FILE="$tmp/index"
 git init -q --bare --template= --object-format=sha1 "$GIT_DIR" || exit 1
@@ -856,6 +929,11 @@ mkdir -p "$path" || exit 1
 git read-tree "$seed" || exit 1
 git -c core.hooksPath=/dev/null -c core.fsmonitor=false --work-tree="$path" \
   read-tree --reset -u "$seed" "$result" || exit 1
+git diff-tree -r -z --name-only --no-renames --diff-filter=D "$seed" "$result" > "$tmp/deleted" || exit 1
+cd "$path" || exit 1
+xargs -0 sh -c 'for p; do
+  if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then echo "could not remove $p, which the result deletes" >&2; exit 1; fi
+done' sh < "$tmp/deleted" || exit 1
 """
 
 # the attributes that make git convert a file's content as it writes it
@@ -885,7 +963,9 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
         finally:
             left = deadline - anyio.current_time()
             if left > 0:
-                await _remove(hub.sandbox, None, name, within=left)
+                await _remove(
+                    hub.sandbox, None, name, within=left, outside=_shell_path(hub.path)
+                )
 
 
 async def _final_write(hub: Hub, result: str, name: str) -> None:
@@ -898,9 +978,12 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
         "--thin",
         "--stdout",
         input=_revs([hub.seed, result], [hub.base] if hub.base else []),
+        bounded=False,
     )
     attributes = await _result_attributes(hub, result)
-    made = await _scratch(sandbox, None, name, timeout=_remaining())
+    made = await _scratch(
+        sandbox, None, name, timeout=_remaining(), outside=_shell_path(hub.path)
+    )
     if not made.success:
         raise RuntimeError(_message(made))
     tmp = made.stdout.strip()
@@ -926,14 +1009,21 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
 async def _result_attributes(hub: Hub, result: str) -> bytes:
     lines = [b"* " + b" ".join(b"!" + a.encode() for a in _CONVERSIONS) + b"\n"]
     changed = await _host_git(
-        hub.git_dir, "diff-tree", "-r", "-z", "--name-only", hub.seed, result
+        hub.git_dir,
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        hub.seed,
+        result,
+        bounded=False,
     )
     if not changed:
         return b"".join(lines)
     index = hub.root / f"attributes-{uuid.uuid4().hex}"
     env = {"GIT_INDEX_FILE": str(index), "GIT_ATTR_NOSYSTEM": "1"}
     try:
-        await _host_git(hub.git_dir, "read-tree", result, env=env)
+        await _host_git(hub.git_dir, "read-tree", result, env=env, bounded=False)
         output = await _host_git(
             hub.git_dir,
             "-c",
@@ -945,6 +1035,7 @@ async def _result_attributes(hub: Hub, result: str) -> bytes:
             *_CONVERSIONS,
             input=changed,
             env=env,
+            bounded=False,
         )
     finally:
         index.unlink(missing_ok=True)
@@ -1047,14 +1138,22 @@ def _scratch_name() -> str:
     return f"inspect-swarm-{uuid.uuid4().hex}"
 
 
-# makes the temporary directory `name` and prints its path
+# makes the temporary directory `name`, outside the directory `outside` if given, and
+# prints its path
 async def _scratch(
-    sandbox: SandboxEnvironment, user: str | None, name: str, timeout: int
+    sandbox: SandboxEnvironment,
+    user: str | None,
+    name: str,
+    timeout: int,
+    outside: str = "",
 ) -> ExecResult[str]:
     return await _sh(
         sandbox,
-        'd=${TMPDIR:-/tmp}/$1; mkdir -m 700 "$d" && echo "$d"',
+        _SCRATCH_ROOT
+        + 'r=$(scratch_root "$2") || { echo "no temporary directory outside $2"; exit 1; }\n'
+        + 'mkdir -m 700 "$r/$1" && echo "$r/$1"',
         name,
+        outside,
         user=user,
         timeout=timeout,
     )
@@ -1069,20 +1168,22 @@ async def _mkscratch(
     return result.stdout.strip()
 
 
-# removes the temporary directory `name`, best effort, within `within` seconds whatever
-# cancels the caller
+# removes the temporary directory `name`, made outside the directory `outside` if
+# given, best effort, within `within` seconds whatever cancels the caller
 async def _remove(
     sandbox: SandboxEnvironment,
     user: str | None,
     name: str,
     within: float = _CLEANUP_TIMEOUT,
+    outside: str = "",
 ) -> None:
     with anyio.move_on_after(within, shield=True):
         try:
             await _sh(
                 sandbox,
-                'rm -rf -- "${TMPDIR:-/tmp}/$1"',
+                _SCRATCH_ROOT + 'r=$(scratch_root "$2") && rm -rf -- "$r/$1"',
                 name,
+                outside,
                 user=user,
                 timeout=max(1, math.ceil(within)),
             )
@@ -1106,11 +1207,12 @@ def _fields(stdout: str) -> dict[str, str]:
     return {kind: rest for kind, rest in _pairs(stdout)}
 
 
+# each output line's first word and the rest of the line, exactly as git wrote it
 def _pairs(stdout: str) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for line in _lines(stdout):
         kind, _, rest = line.partition(" ")
-        pairs.append((kind, rest.strip()))
+        pairs.append((kind, rest))
     return pairs
 
 
@@ -1134,14 +1236,16 @@ def _host_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+# Runs git on the host. `bounded=False` leaves the command to the caller's deadline.
 async def _host_git(
     git_dir: Path | None,
     *args: str,
     input: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    bounded: bool = True,
 ) -> bytes:
     cmd = ["git", *(["--git-dir", str(git_dir)] if git_dir else []), *args]
-    with anyio.fail_after(_HOST_TIMEOUT):
+    with anyio.fail_after(_HOST_TIMEOUT if bounded else None):
         result = await anyio.run_process(
             cmd,
             input=input or None,
@@ -1209,14 +1313,33 @@ def _objects_env(quarantine: Path | None) -> dict[str, str] | None:
     return None if quarantine is None else {"GIT_OBJECT_DIRECTORY": str(quarantine)}
 
 
-# Moves a quarantined pack into the hub's store, its index last: git finds a pack by
-# its index.
-def _admit(root: Path, quarantine: Path) -> None:
+# Moves the packs in `packs` into the hub's store, each index last: git finds a pack
+# by its index, so a move cut short leaves the store as it was.
+def _admit(root: Path, packs: Path) -> None:
     store = root / "hub.git" / "objects" / "pack"
     for suffix in (".pack", ".rev", ".idx"):
-        for file in (quarantine / "pack").glob(f"pack-*{suffix}"):
+        for file in packs.glob(f"pack-*{suffix}"):
             os.replace(file, store / file.name)
-    shutil.rmtree(quarantine, ignore_errors=True)
+
+
+# Moves into the hub's store the quarantined objects of the history from `tip` that
+# `known` does not reach, which the push's checks covered, and none of the others.
+async def _promote(
+    root: Path, quarantine: Path, tip: str, known: Sequence[str]
+) -> None:
+    checked = quarantine / "checked"
+    checked.mkdir()
+    await _host_git(
+        root / "hub.git",
+        "pack-objects",
+        "-q",
+        "--revs",
+        "--local",
+        str(checked / "pack"),
+        input=_revs([tip], known),
+        env=_objects_env(quarantine),
+    )
+    _admit(root, checked)
 
 
 async def _has_commit(
