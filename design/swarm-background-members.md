@@ -174,7 +174,7 @@ class MemberBackground:
 
 1. It returns, or is cancelled (by the owner, the member's scope, or deepagent's `agent_cancel`). Neither is an error.
 2. It raises a `LimitExceededError` that is wholly the member's, bare or in a group (on trio, a cancellation can be grouped with it): its `source` is one of `contain`, and each limit it combines is one of `contain`, is a nested swarm's node (a swarm node entered inside the member), or is a sourceless custom limit (a stop of itself, below). The task ends alone; its siblings and the member's agent continue, and the error goes no further. The member passes its own nodes (lever, share, member limits) and the swarm's caps, so a child stopped by any of them ends alone. `classify_errors()` uses the same two sets. A bare `LimitExceededError` with `type="custom"` and no `source`, which an agent raises to stop itself (inspect_boltons' loop limits), is handled the same way: the child that raised it ends alone, and the member's agent and its other children continue. That is what the same error from a synchronous subagent does: `apply_limits()` never covers a sourceless error, and the tool call, which owns it, turns it into a `limit` tool error the parent sees and carries on from. M2-2's rule, that such an error ends the member `member_limit:custom`, applies when it leaves the member's own agent, which is the agent saying it is stuck. Raised in a child during the drain, it ends that child and changes nothing else.
-3. It raises a `LimitExceededError` that holds one of the sample's own token, cost, turn or message limits, whatever else it holds. The owner hands it to the runtime, which holds it and stops the swarm in order ([swarm-limits.md Exhaustion and errors](swarm-limits.md#exhaustion-and-errors)), and the task ends alone; its siblings and the member's agent continue until the stop reaches them.
+3. It raises a limit error that holds one of the sample's own limits. The owner hands it to the member's hold and the task ends alone ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)).
 4. It raises anything else: a limit from outside `contain` that is not the sample's (one the member's agent entered itself, or a sourceless one that is not `custom`), a limit error that combines one of `contain` with such a limit, `TerminateSampleError`, `ModelRefusalError` under `fail_on_refusal`, `SentinelFailure`, or a custom worker's crash, bare or in a group. A group first loses the leaves rules 2 and 3 cover, the sample-limit leaves handed to the runtime: when none is left the task ends alone, and otherwise the rest is raised, a cancellation included. The task group cancels the member's agent and the other tasks at once, and the error is raised from the block, as such an error from a task in the sample's task group ends the sample today. The member wrapper treats it as foreign.
 
 deepagent re-raises the expected control-flow errors bare (`agent_tool.py:773-791`), so cases 2 to 4 meet them in the shape they are raised in. A group is handled leaf by leaf, as the member wrapper handles one, so the owner and the wrapper decide ownership the same way.
@@ -204,47 +204,9 @@ M1-4's member wrapper turns a cap leaf from `classify_errors()` into the status 
 
 ### Entering the owner
 
-The member wrapper enters the owner inside the member's tool-state scope and cancel scope, and enters the member's nodes inside the owner:
+The member wrapper enters the owner inside the member's tool-state scope and cancel scope, and enters the member's nodes inside the owner. `run_member()` and `_run_member()` in `src/inspect_swarm/_member.py` are the wrapper, `MemberBackground` and its `_run()` in `src/inspect_swarm/_background.py` the owner and its task wrapper, and `tests/test_background.py` and `tests/test_background_members.py` cover them. The wrapper builds a factory-form member's agent inside the owner, enters the member's nodes, builds the conversation and calls the agent; on a return or an error it does not propagate it works out the status as M1 does, and then drains the owner. A foreign error skips the drain, and the owner's exit cancels the children. The background counts are copied after the owner's exit, on every path.
 
-```python
-# src/inspect_swarm/_member.py, _run_member(), M2-5 (on M1-5's shape)
-token = current_member.set(context)
-status: str | None = None
-try:
-    with tool_state_scope(name), context.scope:
-        owner = MemberBackground(contain=[*nodes, *caps])
-        try:
-            async with owner:
-                try:
-                    agent = build_member(record)
-                    if owner.started:                 # construction started background work
-                        raise RuntimeError(...)       # refused; the owner cancels it
-                    with ExitStack() as entered:      # the member's nodes, inside the owner
-                        for node in nodes:
-                            entered.enter_context(node)
-                        # on the runtime's state (m.agent_state), as in M1-5
-                        state.messages = [msg.model_copy(update={"source": "input"}) for msg in input]
-                        await member_span.enter_async_context(span(name, type="agent"))
-                        state = await agent(state)    # the returned state, on a normal return
-                    outcome.state = state             # kept before the drain, which may raise
-                    status = "submitted"              # or unsubmitted, as M1-9
-                except Exception as ex:
-                    cap, held, owned, foreign = classify_errors(ex, caps, nodes, hold)
-                    if foreign is not None:
-                        raise foreign                 # no drain: the owner cancels the children
-                    status = ...                      # held: sample_limit:<type>; cap: swarm_cap; owned: its status
-                await drain(owner, lever, grace())
-        finally:
-            # after the owner's exit, so its cancellations and their cleanup are counted
-            outcome.background_started, outcome.background_cancelled = owner.started, owner.cancelled
-    ...                                               # status if not set (the agent was cancelled): cancelled
-finally:
-    current_member.reset(token)
-return status, state                                  # run_member() passes both to end()
-# and if this raises, run_member() passes end() outcome.state when it is set, else the runtime's state
-```
-
-- **Placement.** Inside `context.scope`, so the hard stop cancels the children with the member. Inside `tool_state_scope(name)` and the member ContextVar, so children keep the member's tool state and identity (they would anyway, by inheriting the context at dispatch). Around the node stack, with the `try` that classifies the agent's errors inside the owner, so the member's agent and every task it starts run under the owner, and the owner's task group is outside the cancel scope of the member's time limit. Sample limits are not in `contain`, so a sample-limit error a child raises propagates to the sample. A bridged generation raises it after its CLI exits, and cancellation before then can lose it; see [Bridged generations](swarm-limits.md#bridged-generations) and [Interactions](swarm-limits.md#interactions) in swarm-limits.md.
+- **Placement.** Inside `context.scope`, so the hard stop cancels the children with the member. Inside `tool_state_scope(name)` and the member ContextVar, so children keep the member's tool state and identity (they would anyway, by inheriting the context at dispatch). Around the node stack, with the `try` that classifies the agent's errors inside the owner, so the member's agent and every task it starts run under the owner, and the owner's task group is outside the cancel scope of the member's time limit. Sample limits are not in `contain`; a sample-limit error a child raises goes to the member's hold (rule 3). For a bridged child, which a watched cost or token limit already stops when the check raises it, see [swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held), Bridged members, for the turn and message limits a cancellation before its CLI exits can lose.
 - **One owner per member, every member.** A member with no background work pays a ContextVar set and an empty task group. A member that uses the agent bridge has one too: its nodes raise as a native member's do, so its background work is drained and stopped the same way.
 - **The agent runs as `as_solver()` runs it, as in M1-5.** M2-5 keeps M1-5's contract: the runtime keeps the member's `AgentState` on its run record (`MemberRun.agent_state`), and the wrapper builds the conversation on that state after entering the member's nodes (the input messages copied with `source="input"`, as `run()` does), opens the agent span, and calls the agent on it; on a normal return `run_member()` hands the returned state to `end`, which stores it on the record, and when the agent raises the record keeps the runtime's state. So the agent's output is on the record however the member stops: a member limit, the lever, a cap, a foreign error or the hard stop, for an agent that updates its state in place. `run()` would discard it ([The swarm today](#the-swarm-today)). The scoring contract needs this with or without background work; with background work, the output is the one the agent ended with, kept through the drain. With no agent state (a factory error), there is no output.
 - **Background work is started by the agent, not while it is built.** A factory-form member's agent is built inside the block, but before the member's nodes are entered and before its agent span opens. A task started then would keep the context of its dispatch: the caps but not the member's lever, share or limits, and no member span, so the drain could not stop its next call and the member's call counts would miss it (a probe on asyncio and trio metered such a task's tokens to the cap and none to the member node, even when the task called the model after the node was entered). No factory does this: deepagent, `react()` and Epoch's builder start background work only from the running agent ([Who calls `background()`](#who-calls-background)). So the wrapper refuses it: if `owner.started` is not 0 after `build_member()`, it raises `RuntimeError` naming the member and saying that background work must be started by the agent when it runs, not by its factory. The owner's exit cancels the task; the error is foreign, so the member is `errored` and the error propagates, as for any factory error (M1-4).
@@ -297,17 +259,17 @@ Nothing new is needed; the drain composes with [Stopping](swarm-limits.md#stoppi
 |---|---|
 | Children reach the closed lever, the member's share or a member limit | Expected: that is how they stop. Status unchanged. |
 | A child reaches a swarm cap | The cap node calls `stop("swarm_cap")` if no stop has begun; status unchanged |
-| A child raises a limit error that holds one of the sample's own limits | The owner hands it to the runtime, which holds it and calls `stop("sample_limit")` if no stop has begun; the child ends alone; status unchanged ([swarm-limits.md Exhaustion and errors](swarm-limits.md#exhaustion-and-errors)) |
+| A child raises a limit error that holds one of the sample's own limits | Held by the member's hold; the child ends alone; status unchanged ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)) |
 | The swarm's hard stop cancels the member scope | Status unchanged; the cut children are in `background_cancelled` |
 | A child raises a foreign error (`TerminateSampleError`, a refusal under `fail_on_refusal`, a sentinel failure, a custom worker's crash) | The owner cancels the other children; the member is `errored` and the error propagates, as the same error from its agent does |
 
-A foreign error during the drain makes the member `errored` even if its agent had submitted. Its submission was never published, so nothing has to be taken back: the provisional answer holds only ended members' submissions. A sample limit reached by a child is not foreign: the runtime holds it and the swarm stops in order, runs its final step and then raises it.
+A foreign error during the drain makes the member `errored` even if its agent had submitted. Its submission was never published, so nothing has to be taken back: the provisional answer holds only ended members' submissions. A sample limit reached by a child is not foreign ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)).
 
-While the agent runs, the same events are handled as M1-4 handles errors from the agent: a member-node limit reached by a child ends the child, and for the lever, the share and token, cost or turn limits the agent reaches the same node at its next check (a member message limit, per conversation, ends only the child); a cap reached by a child stops the swarm from the cap node and ends the child; a sample limit reached by a child is held, which stops the swarm, and ends the child; a foreign error from a child cancels the agent and the other children and makes the member `errored`.
+While the agent runs, the same events are handled as M1-4 handles errors from the agent: a member-node limit reached by a child ends the child, and for the lever, the share and token, cost or turn limits the agent reaches the same node at its next check (a member message limit, per conversation, ends only the child); a cap reached by a child stops the swarm from the cap node and ends the child; a sample limit reached by a child is held and ends the child (rule 3); a foreign error from a child cancels the agent and the other children and makes the member `errored`.
 
 **Errors from children that do not reach the owner.** deepagent captures a child's ordinary exception on its future (`errored`) and the parent reads it with `agent_status` or `agent_wait`. It does not affect the member's status; the member's agent decides what to do with it, as it decides about a failed tool call.
 
-**Stop reasons** are the swarm's own. A cap reached in a child is `swarm_cap`, and a sample limit a child's error holds, while the agent runs or during the drain, is `sample_limit` when it begins the swarm's stop; nothing a child does is a reason of its own.
+**Stop reasons** are the swarm's own. A cap reached in a child is `swarm_cap`, and a sample limit a child's error holds is `sample_limit` when it begins the swarm's stop ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)); nothing a child does is a reason of its own.
 
 ### Budget, member limits and the ledger
 
