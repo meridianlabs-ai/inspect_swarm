@@ -138,16 +138,16 @@ def start(
 
 ### S4. A budget that sets no caps of its own
 
-By default the swarm derives cost, token and time caps from the sample's limits, holding back `reserve`, and a call that reaches a cap ends its member `swarm_cap` and the swarm returns normally after its stop procedure, so later solvers run. ORBIT's runs end at the sample's limits: the limit's error propagates out of ORBIT's solver, after its finalization, and no later solver runs. An explicit cap above each sample limit would leave the sample's limit to act, but a task cannot know the limits an eval will set, and every sample would log the swarm's warning for a cap above the sample's limit. So `Budget` has one field more:
+By default the swarm derives cost and token caps at what the sample has left, which stop the swarm on the sample's own limits and raise them after the final step, and a time cap that holds back `reserve` of the sample's time limit, which stops the swarm with `swarm_time` and returns normally after its stop procedure, so later solvers run. ORBIT's runs end at the sample's limits: the limit's error propagates out of ORBIT's solver, after its finalization, and no later solver runs. An explicit cap above each sample limit would leave the sample's limit to act, but a task cannot know the limits an eval will set, and every sample would log the swarm's warning for a cap above the sample's limit. So `Budget` has one field more:
 
 ```python
 class Budget(BaseModel):
     ...
     derive: bool = True
-    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: the sample's own limits then end the swarm as they end any solver."""
+    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: sample token, cost, turn and message limits are raised after the swarm stops its members in order and runs its final step. Sample time and working limits still cancel it."""
 ```
 
-Under `derive=False`, `derive_caps()` derives nothing, so a cap left `None` is no cap; a cap given explicitly applies as before, and `reserve` has no effect. A split budget with neither a cost nor a token cap is refused with `ValueError`. A sample cost limit with no swarm cost cap still needs cost data for every member's model, which the swarm checks when it starts. [No derived caps](../docs/budget.qmd#no-derived-caps) documents the field.
+Under `derive=False`, `derive_caps()` derives nothing, so a cap left `None` is no cap; a cap given explicitly applies as before, and `reserve` has no effect. The sample's token, cost, turn and message limits are held as under the default budget ([swarm-limits.md Exhaustion and errors](swarm-limits.md#exhaustion-and-errors)), and its time limit cancels the swarm. A split budget with neither a cost nor a token cap is refused with `ValueError`. A sample cost limit with no swarm cost cap still needs cost data for every member's model, which the swarm checks when it starts. [No derived caps](../docs/budget.qmd#no-derived-caps) documents the field.
 
 ### The conformance tests
 
@@ -430,7 +430,7 @@ ORBIT's port refuses each of these with a `ValueError` naming the setting, and t
 
 **A preamble option on `member()` or `swarm()`.** Whether members work at the same time is the controller's fact, not the member's or the roster's, and `start()` already takes the member's input. Rejected.
 
-**`Budget(reserve=0)` for ORBIT's limits.** No swarm change. But a derived cap still ends the run as a swarm stop that returns normally, so later solvers run where ORBIT's executor ends the sample. Rejected for `derive=False`.
+**The default `Budget()`, or `Budget(reserve=0)`, for ORBIT's limits.** No swarm change, and the derived cost and token caps already end the run on the sample's limits. But the derived time cap ends the run as a swarm stop that returns normally, so later solvers run where ORBIT's executor ends the sample, and with `reserve=0` that cap sits on the sample's own deadline. Rejected for `derive=False`.
 
 **Outputs saved by ORBIT's member wrapper** instead of read from the record. Works on top, but the swarm's answer and ORBIT's would come from two objects, which can differ for a member ended at a boundary or by a hard stop. Rejected: ORBIT reads the record's outputs with `swarm_result()`.
 
