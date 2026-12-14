@@ -15,6 +15,7 @@ from typing import Literal, TypeVar
 import anyio
 from inspect_ai.tool import ToolError
 from inspect_ai.util import ExecResult, SandboxEnvironment, SandboxEnvironmentLimits
+from inspect_ai.util._sandbox._framework_operation import framework_sandbox_operation
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 
 from ._channel.filesystem import _inside  # pyright: ignore[reportPrivateUsage]
@@ -49,8 +50,8 @@ ORIGIN_URL = "/inspect-swarm-shared-repository/use-the-git_fetch-and-git_push-to
 # a commit id: the hub and every repository the channel uses hold SHA-1 objects
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 
-# a count a sandbox script reports
-_NUMBER = re.compile(r"[0-9]+")
+# a count a sandbox script reports, at most 15 digits
+_NUMBER = re.compile(r"[0-9]{1,15}")
 
 # the exit status with which a sandbox script refuses, its refusal on its last line
 _REFUSED = 3
@@ -188,7 +189,8 @@ def _check_version(text: str, where: str) -> None:
 # A shell function for the scripts that make or remove a temporary directory: prints
 # ${TMPDIR:-/tmp}, or else /tmp, resolved, whichever does not lie inside the directory
 # $1 (empty for none), so that the seed never stages, and the final write never writes,
-# its own temporary files.
+# its own temporary files, and is owned by root or the user running it and writable by
+# no other user unless sticky, so that no other user can move what it holds.
 _SCRATCH_ROOT = r"""
 scratch_root() {
   p=
@@ -196,6 +198,8 @@ scratch_root() {
   for d in "${TMPDIR:-/tmp}" /tmp; do
     r=$(cd "$d" 2>/dev/null && pwd -P) || continue
     if [ -n "$p" ]; then case $r/ in "${p%/}"/*) continue ;; esac; fi
+    [ -n "$(find "$r" -prune \( -user 0 -o -user "$(id -u)" \) \
+      \( -perm -1000 -o ! \( -perm -0020 -o -perm -0002 \) \) -print)" ] || continue
     echo "$r"; return 0
   done
   return 1
@@ -233,7 +237,7 @@ unsupported() {
 """
 
 # the git environment variables that choose a repository, its objects or its index,
-# cleared before the harness's own git commands in `path`'s repository
+# cleared at the start of every script the channel runs in a sandbox
 _UNSET_GIT_LOCATION = r"""
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SHALLOW_FILE \
@@ -248,10 +252,11 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
 # a repository's top level and lies inside a repository; with a commit checked out in
 # `path`'s repository, the base is that commit, and the working tree is staged as
 # `git add -A` stages it (ignore rules, the index's tracked paths and `path`'s own
-# configuration honoured, its hooks not run), into a copy of the index and a temporary
-# object directory outside `path` that reads the repository's objects; otherwise the
-# files are staged as in a new repository. Refuses a repository whose settings the
-# channel does not support. Packs the base and its whole tree, without its ancestors,
+# configuration honoured, its hooks and file system monitor not run), into a copy of
+# the index and a temporary object directory outside `path` that reads the repository's
+# objects; otherwise the files are staged as in a new repository. Refuses a repository
+# whose settings the channel does not support, or whose HEAD names no commit it holds,
+# and a `path` that resolves to a name with a line break. Packs the base and its whole tree, without its ancestors,
 # and the seed's own objects. Prints `absent`, or the temporary directory, the base
 # (empty without one), the seed and the pack's size. Git refreshes the timestamp of a
 # repository object that staging would write again; it writes no file in `path`.
@@ -259,7 +264,6 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
 _SEED = (
     _SCRATCH_ROOT
     + _UNSUPPORTED
-    + _UNSET_GIT_LOCATION
     + r"""
 set -u
 path=$1
@@ -285,14 +289,23 @@ fi
 [ "$probe" = "$path" ] || { echo absent; exit 0; }
 root=$(scratch_root "$path") || refuse "has no temporary directory outside it: TMPDIR and /tmp lie inside it"
 cd "$path" || exit 1
-here=$(pwd -P) || exit 1
+# the physical path, trailing line breaks included
+here=$(pwd -P && echo x) || exit 1
+here=${here%?x}
+case $here in *"
+"*) refuse "resolves to a path with a line break, which the git channel does not support" ;; esac
 base=
 if [ $repo = 1 ]; then
   format=$(git --git-dir=.git rev-parse --show-object-format) || exit 1
   [ "$format" = sha1 ] || refuse "holds a repository whose object format is $format, and the git channel supports only SHA-1"
   setting=$(unsupported)
   [ -z "$setting" ] || refuse "holds a repository that uses $setting, which the git channel does not support"
-  base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}') || base=
+  if ! base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}'); then
+    # an unborn branch has no commit; any other HEAD must name one
+    base=
+    head=$(git --git-dir=.git symbolic-ref -q HEAD) && ! git --git-dir=.git rev-parse -q --verify "$head" > /dev/null \
+      || refuse "holds a repository whose HEAD names no commit git can read"
+  fi
 fi
 tmp=$root/$3
 mkdir -m 700 "$tmp" || exit 1
@@ -300,18 +313,21 @@ echo "tmp $tmp"
 mkdir -p "$tmp/objects/info" || exit 1
 if [ -n "$base" ]; then
   printf '%s\n' "$here/.git/objects" > "$tmp/objects/info/alternates" || exit 1
-  if [ -f .git/index ]; then cp .git/index "$tmp/index" || exit 1; fi
+  # with the index's own time, by which git tells which files to read again
+  if [ -f .git/index ]; then cp -p .git/index "$tmp/index" || exit 1; fi
   export GIT_DIR="$here/.git"
 else
   git init -q --bare --template= --object-format=sha1 "$tmp/git" || exit 1
   export GIT_DIR="$tmp/git"
 fi
-# new objects go to the temporary directory, and no command runs the repository's hooks
-export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE="$here" \
-  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
-if [ -n "$base" ] && [ ! -f "$GIT_INDEX_FILE" ]; then git read-tree "$base" || exit 1; fi
-git add -A || exit 1
-tree=$(git write-tree) || exit 1
+# new objects go to the temporary directory
+export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE="$here"
+# the commands that read or write the index run no hook and no file system monitor,
+# whatever else is configured: a command-line setting outranks every other
+stage() { git -c core.hooksPath=/dev/null -c core.fsmonitor= "$@"; }
+if [ -n "$base" ] && [ ! -f "$GIT_INDEX_FILE" ]; then stage read-tree "$base" || exit 1; fi
+stage add -A || exit 1
+tree=$(stage write-tree) || exit 1
 if [ -n "$base" ] && [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
   seed=$base
 elif [ -n "$base" ]; then
@@ -443,8 +459,10 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 # new repository; in a member's own sandbox it is the repository already at the clone's
 # directory, which must use SHA-1 and hold the base, or a new one where there is neither
 # base nor repository. Refuses a clone whose settings the channel does not support. Then
-# sets the member's identity as author and committer, and `origin`'s URL, which does
-# not exist; refuses a clone whose configuration sends `origin` anywhere else.
+# sets the member's identity as author and committer, `origin`'s URL, which does not
+# exist, and the standard mapping of its branches to `origin/*`; refuses a clone whose
+# configuration sends `origin` anywhere else or gives commits another identity, or that
+# has a ref in the way of `origin/*`, and a new shared clone where something already is.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
 # (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 the
 # temporary directory's name.
@@ -474,6 +492,9 @@ if [ -n "$source" ]; then
     git config --file "$tmp/config" --add safe.directory "$src/.git" || exit 1
     GIT_CONFIG_GLOBAL=$tmp/config git clone -q --shared --no-checkout -- "$src" "$dir" || exit 1
   else
+    if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
+      refuse "already exists and is not an empty directory"
+    fi
     git init -q --object-format=sha1 "$dir" || exit 1
   fi
 elif [ -e "$dir/.git" ]; then
@@ -496,22 +517,35 @@ for who in user author committer; do
   git config --replace-all "$who.email" "$5" || exit 1
 done
 git config --replace-all remote.origin.url "$6" || exit 1
-if ! git config --get-all remote.origin.fetch > /dev/null; then
-  git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
-fi
+git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
 [ "$(git remote get-url --all origin)" = "$6" ] && [ "$(git remote get-url --push --all origin)" = "$6" ] \
   || refuse "has git configuration that sends origin elsewhere (remote.origin.url set outside the clone, or a url.*.insteadOf or pushInsteadOf rule)"
+for who in AUTHOR COMMITTER; do
+  case $(git var "GIT_${who}_IDENT") in
+    "$4 <$5> "*) ;;
+    *) refuse "has git configuration or environment that gives commits another $(echo "$who" | tr A-Z a-z) than the member (an include, or GIT_${who}_NAME or GIT_${who}_EMAIL)" ;;
+  esac
+done
+if git show-ref -q --verify refs/remotes/origin; then
+  refuse "has a ref named refs/remotes/origin, which leaves no room for origin's branches"
+fi
 """
 )
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
-# `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has.
+# `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has, and
+# refuses a clone where git resolves the upstream to another ref.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
 git checkout -q -f -B "$1" "$2" || exit 1
 git config --replace-all "branch.$1.remote" origin || exit 1
 git config --replace-all "branch.$1.merge" "refs/heads/$1" || exit 1
+upstream=$(git rev-parse -q --verify --symbolic-full-name "$1@{upstream}") || upstream=
+if [ "$upstream" != "refs/remotes/origin/$1" ]; then
+  echo "git resolves the branch's upstream to ${upstream:-no ref}, not refs/remotes/origin/$1"
+  exit 3
+fi
 """
 
 
@@ -903,15 +937,18 @@ async def _check_task_history(
     )
     if not roots:
         return
-    result = await _tool_call(
-        _sh(
-            hub.sandbox,
-            _HAS_COMMITS,
-            _shell_path(hub.path),
-            input="".join(f"{r}\n" for r in roots),
-        ),
-        "push",
-    )
+    # as the sandbox's default user and from its default directory, as the seed was
+    # made, whatever identity the member's tool call runs under
+    with framework_sandbox_operation():
+        result = await _tool_call(
+            _sh(
+                hub.sandbox,
+                _HAS_COMMITS,
+                _shell_path(hub.path),
+                input="".join(f"{r}\n" for r in roots),
+            ),
+            "push",
+        )
     lines = _lines(result.stdout)
     if not result.success or not lines or lines[0] not in ("true", "false"):
         raise ToolError(f"git_push failed: {_message(result)}")
@@ -928,14 +965,11 @@ async def _check_task_history(
 # Prints whether `path`'s repository is shallow, then each commit id on stdin that it
 # holds, with its type.
 # $1 path.
-_HAS_COMMITS = (
-    _UNSET_GIT_LOCATION
-    + r"""
+_HAS_COMMITS = r"""
 set -u
 git --git-dir="$1/.git" rev-parse --is-shallow-repository || exit 1
 git --git-dir="$1/.git" cat-file --batch-check='%(objectname) %(objecttype)' || exit 1
 """
-)
 
 
 def _check_branch(name: str, tips: Mapping[str, str]) -> None:
@@ -986,16 +1020,17 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # `path` as its working tree, under no git environment variable or configuration but
 # its own and git's defaults (so no hook, filter or fsmonitor): sets the index to the
 # seed's tree, then resets index and working tree to the result's, which writes only
-# the paths that differ between them. Fails when git reports any error or warning, which
+# the paths that differ between them. A result file where `path` has a directory
+# replaces the directory, with whatever it holds. Fails when git reports any error or warning, which
 # it does without failing when it cannot remove a file or convert one, and when an entry
 # the result deletes is still there or cannot be inspected; a directory is left there
 # only where the result has one. The attributes that convert a file's content are the
 # result's own, given in the git directory's `info/attributes`, which outranks any
 # `.gitattributes` file in `path`. Every file and directory it creates is created
 # without group or other write permission.
-# $1 the temporary directory holding the pack and the attributes, $2 path, $3 the seed,
-# $4 the result, $5 1 when `path`'s repository holds the base, whose objects the git
-# directory borrows.
+# $1 the temporary directory holding the pack and the attributes, $2 path, $3 the seed's
+# tree, $4 the result's tree, $5 1 when `path`'s repository holds the base, whose
+# objects the git directory borrows.
 _FINAL = r"""
 set -u
 umask 022
@@ -1014,8 +1049,11 @@ fi
 git index-pack --stdin --fix-thin < "$tmp/result.pack" > /dev/null || exit 1
 mkdir -p "$path" || exit 1
 git read-tree "$seed" || exit 1
-git --work-tree="$path" read-tree --reset -u "$seed" "$result" 2> "$tmp/errors" || exit 1
-if [ -s "$tmp/errors" ]; then cat "$tmp/errors" >&2; exit 1; fi
+if ! git --work-tree="$path" read-tree --reset -u "$seed" "$result" 2> "$tmp/errors" \
+  || [ -s "$tmp/errors" ]; then
+  cat "$tmp/errors" >&2
+  exit 1
+fi
 git diff-tree -r -z --name-only --no-renames --diff-filter=D "$seed" "$result" > "$tmp/deleted" || exit 1
 cd "$path" || exit 1
 xargs -0 sh -c "$GONE" sh < "$tmp/deleted" || exit 1
@@ -1056,24 +1094,10 @@ for p; do
 done
 """
 
-# Runs the script $2 with the arguments after it, stopping it and every process it
-# started after $1 seconds, with coreutils' timeout where the sandbox has it. timeout
-# kills its own process group, itself included, which this shell is not in, so the
-# shell reports the stop as status 137.
-_WITHIN = r"""
-secs=$1 script=$2; shift 2
-if command -v timeout > /dev/null 2>&1; then
-  timeout -s KILL "$secs" sh -c "$script" sh "$@"
-  exit
-fi
-exec sh -c "$script" sh "$@"
-"""
-
-# the exit status of a script `_WITHIN` stopped
-_TIMED_OUT = 137
-
-# the seconds the final write keeps, after the write itself, to report and clean up
-_FINAL_MARGIN = 0.5
+# The search path of the final write in a sandbox other than the local one, whose
+# default user may differ from its members: the standard system directories, never one
+# from the image's own search path.
+_TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # the attributes that make git convert a file's content as it writes it
 _CONVERSIONS = ("text", "eol", "crlf", "ident", "working-tree-encoding")
@@ -1081,21 +1105,26 @@ _CONVERSIONS = ("text", "eol", "crlf", "ident", "working-tree-encoding")
 # a conversion attribute given, as its value, a word check-attr also uses for an
 # attribute's state, so that its output cannot tell the two apart
 _STATE_VALUE = re.compile(
-    rb"(?:^|\s)-?((?:"
+    rb"(?:"
     + b"|".join(re.escape(a.encode()) for a in _CONVERSIONS)
-    + rb")=(?:set|unset|unspecified))(?=\s|$)",
-    re.MULTILINE,
+    + rb")=(?:set|unset|unspecified)"
 )
+
+# the start of an attributes line's quoted pattern, as git reads it
+_QUOTED_PATTERN = re.compile(rb'"(?:[^"\\]|\\.)*"')
 
 
 # Writes the paths that differ between the seed and `result` into the task's directory
 # in the sample's default sandbox, as its default user, leaving everything else there
 # as it was. Protected from cancellation and bounded by `timeout` instead, its cleanup
-# included: a write cut short for any reason has failed, and raises RuntimeError.
+# included: a write cut short for any reason has failed, and raises RuntimeError. The
+# bound ends the call; a sandbox command it ran may still be running then.
 async def final_write(hub: Hub, result: str, timeout: float) -> None:
     if result == hub.seed:
         return
     where = f"git channel: the final write into {hub.path!r} in the default sandbox"
+    # the path may have changed since the seed
+    _check_local_path(hub.sandbox, hub.path, where)
     name = _scratch_name()
     deadline = anyio.current_time() + timeout
     with anyio.CancelScope(shield=True):
@@ -1118,6 +1147,23 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
 
 async def _final_write(hub: Hub, result: str, name: str) -> None:
     sandbox = hub.sandbox
+    seed_tree, result_tree = (
+        (
+            await _host_git(
+                hub.git_dir,
+                "rev-parse",
+                f"{hub.seed}^{{tree}}",
+                f"{result}^{{tree}}",
+                bounded=False,
+            )
+        )
+        .decode()
+        .split()
+    )
+    if seed_tree == result_tree:
+        return
+    await _check_case_renames(hub, result)
+    # the two trees' objects that the base's tree does not hold, and no commit
     pack = await _host_git(
         hub.git_dir,
         "pack-objects",
@@ -1125,7 +1171,9 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
         "--revs",
         "--thin",
         "--stdout",
-        input=_revs([hub.seed, result], [hub.base] if hub.base else []),
+        input=_revs(
+            [seed_tree, result_tree], [f"{hub.base}^{{tree}}"] if hub.base else []
+        ),
         bounded=False,
     )
     attributes = await _result_attributes(hub, result)
@@ -1137,30 +1185,55 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
     tmp = made.stdout.strip()
     await sandbox.write_file(f"{tmp}/result.pack", pack)
     await sandbox.write_file(f"{tmp}/attributes", attributes)
-    # The write itself ends, with every process it started, before the deadline: the
-    # provider's own timeout ends only the command it ran, and waits for the others.
-    left = anyio.current_effective_deadline() - anyio.current_time()
-    written = await sandbox.exec(
-        [
-            "sh",
-            "-c",
-            _WITHIN,
-            "sh",
-            f"{max(left - _FINAL_MARGIN, 0.1):.2f}",
-            _FINAL,
-            tmp,
-            _shell_path(hub.path),
-            hub.seed,
-            result,
-            "1" if hub.base else "0",
-        ],
-        env={"GONE": _GONE},
+    env = {"GONE": _GONE}
+    if not _is_local(sandbox):
+        env["PATH"] = _TRUSTED_PATH
+    written = await _sh(
+        sandbox,
+        _FINAL,
+        tmp,
+        _shell_path(hub.path),
+        seed_tree,
+        result_tree,
+        "1" if hub.base else "0",
+        env=env,
         timeout=_remaining(),
     )
-    if written.returncode == _TIMED_OUT:
-        raise TimeoutError()
     if not written.success:
         raise RuntimeError(_message(written))
+
+
+# Raises RuntimeError when the result deletes a path and has another that differs from
+# it only in letter case: on a file system that ignores case, the two name one entry.
+async def _check_case_renames(hub: Hub, result: str) -> None:
+    deleted = await _host_git(
+        hub.git_dir,
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=D",
+        hub.seed,
+        result,
+        bounded=False,
+    )
+    if not deleted:
+        return
+    kept = await _host_git(
+        hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", result, bounded=False
+    )
+    folded = {
+        name.decode(errors="surrogateescape").casefold(): name
+        for name in kept.split(b"\0")
+        if name
+    }
+    for name in deleted.split(b"\0"):
+        other = folded.get(name.decode(errors="surrogateescape").casefold())
+        if name and other is not None:
+            raise RuntimeError(
+                f"the result renames {name.decode(errors='replace')!r} to {other.decode(errors='replace')!r}, a change of letter case only, which the final write does not support."
+            )
 
 
 # The final write's `info/attributes`: every conversion attribute unspecified, then, for
@@ -1220,7 +1293,8 @@ async def _result_attributes(hub: Hub, result: str) -> bytes:
 
 
 # Raises RuntimeError when one of the result's `.gitattributes` files gives a conversion
-# attribute a value `_result_attributes()` would read as a state.
+# attribute a value `_result_attributes()` would read as a state: in an attribute of a
+# line, after its pattern or macro name, never in a comment or a pattern.
 async def _check_attribute_values(hub: Hub, result: str) -> None:
     entries = await _host_git(hub.git_dir, "ls-tree", "-r", "-z", result, bounded=False)
     for entry in entries.split(b"\0"):
@@ -1235,11 +1309,27 @@ async def _check_attribute_values(hub: Hub, result: str) -> None:
         content = await _host_git(
             hub.git_dir, "cat-file", "blob", fields[2].decode(), bounded=False
         )
-        found = _STATE_VALUE.search(content)
-        if found:
-            raise RuntimeError(
-                f"the result's {path.decode(errors='replace')} gives {found[1].decode()}, a value the final write cannot tell from the attribute's state; remove it or give another value."
-            )
+        for attribute in (
+            a for line in content.split(b"\n") for a in _attributes(line)
+        ):
+            if _STATE_VALUE.fullmatch(attribute):
+                raise RuntimeError(
+                    f"the result's {path.decode(errors='replace')} gives {attribute.decode()}, a value the final write cannot tell from the attribute's state; remove it or give another value."
+                )
+
+
+# the attributes an attributes file's line gives, as git splits it: none for a blank
+# line or a comment, else the words after its pattern (quoted, or else up to the first
+# blank) or its macro's name
+def _attributes(line: bytes) -> list[bytes]:
+    line = line.strip(b" \t\r")
+    if not line or line.startswith(b"#"):
+        return []
+    quoted = _QUOTED_PATTERN.match(line)
+    blank = re.search(rb"[ \t\r]", line)
+    rest = line[quoted.end() :] if quoted else line[blank.end() :] if blank else b""
+    words = rest.strip(b" \t\r")
+    return re.split(rb"[ \t\r]+", words) if words else []
 
 
 # an attributes pattern that matches one path from the top of the working tree, quoted
@@ -1277,7 +1367,7 @@ async def _sh(
     timeout: int = _SANDBOX_TIMEOUT,
 ) -> ExecResult[str]:
     return await sandbox.exec(
-        ["sh", "-c", script, "sh", *args],
+        ["sh", "-c", _UNSET_GIT_LOCATION + script, "sh", *args],
         input=input,
         user=user,
         cwd=cwd,
