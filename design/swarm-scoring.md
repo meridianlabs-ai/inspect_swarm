@@ -251,7 +251,7 @@ When the contract has a verifier, the runtime verifies every submission, each an
 
 **No submissions.** When no member submitted, the final answer is empty, even though members have outputs: an output from a member stopped mid-work is usually a working message, not an answer, and nothing is invented.
 
-**Finalisation.** After the stop procedure ([swarm-api.md Controllers](swarm-api.md#controllers); the ordering is [swarm-limits.md](swarm-limits.md#stopping)'s), and only when no foreign error or outside cancellation ended the swarm, the final step runs outside the swarm's own caps, metered by its own meter. Which limits apply to it, and what a sample limit does there, is [swarm-limits.md The final step](swarm-limits.md#the-final-step). It:
+**Finalisation.** After the stop procedure ([swarm-api.md Controllers](swarm-api.md#controllers); the ordering is [swarm-limits.md](swarm-limits.md#stopping)'s), the final step runs outside the swarm's own caps, metered by its own meter; when it runs, which limits apply to it and what a sample limit does there are [swarm-limits.md The final step](swarm-limits.md#the-final-step). It:
 
 1. verifies the non-persistent submissions left unverified, including those of members that ended during grace;
 2. for an artifact task with a verifier, takes `final_verdict`;
