@@ -139,13 +139,13 @@ What the swarm refuses when it starts, with `RuntimeError` naming the sandbox or
 The parts of this design that do not depend on how members' changes are made are one unit with the git channel design, built once for both channels by whichever channel is built first, as the final write is ([The end of the swarm](#the-end-of-the-swarm); decision: Ransom, 2026-12-09). This design owns their text:
 
 - the hub: a bare repository in the swarm's host process, under the harness's configuration only ([The repository and the checkouts](#the-repository-and-the-checkouts));
-- pack transfers in both directions through the provider's exec and file calls, bounded by Inspect's sandbox limits ([Sandbox topologies](#sandbox-topologies), [Failures](#failures));
-- one intake rule: git's strict checks of a push's pack as it is indexed outside the hub's object store, which the pack enters only once it passed, and the refusal of gitlinks ([Integrating a push](#integrating-a-push));
+- bundle transfers in both directions through the provider's exec and file calls, bounded by Inspect's sandbox limits ([Sandbox topologies](#sandbox-topologies), [Failures](#failures));
+- one intake rule: git's strict unpack of a push's pack, removal of whatever a refused unpack installed, and the refusal of gitlinks ([Integrating a push](#integrating-a-push));
 - the checks for `git` on the host and in every sandbox the channel uses;
 - where members' working directories go in each topology ([Sandbox topologies](#sandbox-topologies));
 - the start checks on `path` ([Configuration](#configuration)).
 
-What stays this design's own is the snapshot, the size cap, the commit the hub makes on the member's base, the per-path merge and the update. This design owns the hub core's text, and the git channel uses the same intake. Whether the two designs also share the step that saves the hub with the sample is decided when that step is built.
+What stays this design's own is the snapshot, the size cap, the commit the hub makes on the member's base, the per-path merge and the update. This design merges first, since it owns the hub core's text; the git channel design still has to adopt the hub core, and the strict unpack in place of its `git fsck --strict` push check. Whether the two designs also share the step that saves the hub with the sample is decided when that step is built.
 
 ### The repository and the checkouts
 

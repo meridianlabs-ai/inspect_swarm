@@ -3,6 +3,7 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -184,45 +185,63 @@ def _check_version(text: str, where: str) -> None:
 # Seeding
 
 # Reads `path` and makes the seed, as the sandbox's default user, writing nothing in
-# `path`: with a commit checked out in `path`'s repository, the base is that commit, and
-# the working tree is staged as `git add -A` stages it (ignore rules and `path`'s own
-# configuration honoured) into a temporary index and object directory that borrow the
-# repository's objects; otherwise the files are staged as in a new repository. Packs the
-# base and its whole tree, without its ancestors, and the seed's own objects. Prints
-# `absent`, or the temporary directory, the base (empty without one), the seed and the
-# pack's size.
-# $1 path, $2 the seed commit's message.
+# `path`: refuses a `path` inside a repository's own files, or one that is absent or not
+# a repository's top level and lies inside a repository; with a commit checked out in
+# `path`'s repository, the base is that commit, and the working tree is staged as
+# `git add -A` stages it (ignore rules, the index's tracked paths and `path`'s own
+# configuration honoured) into a copy of the index and a temporary object directory that
+# borrows the repository's objects; otherwise the files are staged as in a new
+# repository. Packs the base and its whole tree, without its ancestors, and the seed's
+# own objects. Prints `absent`, or the temporary directory, the base (empty without one),
+# the seed and the pack's size.
+# $1 path, $2 the seed commit's message, $3 the temporary directory's name.
 _SEED = r"""
 set -u
-path=$1
+path=$1 tmp=${TMPDIR:-/tmp}/$3
 refuse() { echo "$1"; exit 3; }
-if [ ! -e "$path" ] && [ ! -L "$path" ]; then echo absent; exit 0; fi
-[ -d "$path" ] || refuse "is not a directory"
-cd "$path" || exit 1
-here=$(pwd -P) || exit 1
+if [ -e "$path" ] || [ -L "$path" ]; then
+  [ -d "$path" ] || refuse "is not a directory"
+  probe=$path
+else
+  probe=$(dirname -- "$path")
+  while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do probe=$(dirname -- "$probe"); done
+  [ -d "$probe" ] || refuse "lies below $probe, which is not a directory"
+fi
+if [ "$(git -C "$probe" rev-parse --is-inside-git-dir 2>/dev/null)" = true ]; then
+  refuse "lies inside a git repository's own files"
+fi
 repo=0
-if [ -e .git ] || [ -L .git ]; then
-  { [ -d .git ] && [ ! -L .git ]; } || refuse "has a .git that is not a directory"
+if [ "$probe" = "$path" ] && { [ -e "$path/.git" ] || [ -L "$path/.git" ]; }; then
+  { [ -d "$path/.git" ] && [ ! -L "$path/.git" ]; } || refuse "has a .git that is not a directory"
   repo=1
-elif top=$(git rev-parse --show-toplevel 2>/dev/null); then
+elif top=$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null); then
   refuse "lies inside the git repository at $top but is not its top level"
 fi
-tmp=$(mktemp -d) || exit 1
-echo "tmp $tmp"
-mkdir "$tmp/objects" || exit 1
+[ "$probe" = "$path" ] || { echo absent; exit 0; }
+cd "$path" || exit 1
+here=$(pwd -P) || exit 1
 base=
 if [ $repo = 1 ]; then
+  format=$(git --git-dir=.git rev-parse --show-object-format) || exit 1
+  [ "$format" = sha1 ] || refuse "holds a repository whose object format is $format, and the git channel supports only SHA-1"
   base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}') || base=
 fi
+mkdir -m 700 "$tmp" || exit 1
+echo "tmp $tmp"
+mkdir -p "$tmp/objects/info" || exit 1
+# no shared index written beside the task's own
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.splitIndex GIT_CONFIG_VALUE_0=false
 if [ -n "$base" ]; then
-  export GIT_DIR="$here/.git" GIT_OBJECT_DIRECTORY="$tmp/objects" \
-    GIT_ALTERNATE_OBJECT_DIRECTORIES="$here/.git/objects"
+  printf '%s\n' "$here/.git/objects" > "$tmp/objects/info/alternates" || exit 1
+  export GIT_DIR="$here/.git" GIT_OBJECT_DIRECTORY="$tmp/objects"
+  index=$(git rev-parse --git-path index) || exit 1
+  if [ -f "$index" ]; then cp "$index" "$tmp/index" || exit 1; fi
 else
-  git init -q --bare "$tmp/new" || exit 1
+  git init -q --bare --object-format=sha1 "$tmp/new" || exit 1
   export GIT_DIR="$tmp/new"
 fi
 export GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE="$here"
-if [ -n "$base" ]; then git read-tree "$base" || exit 1; fi
+if [ -n "$base" ] && [ ! -f "$tmp/index" ]; then git read-tree "$base" || exit 1; fi
 git add -A || exit 1
 tree=$(git write-tree) || exit 1
 if [ -n "$base" ] && [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
@@ -260,12 +279,20 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
         )
         hub_dir = root / "hub.git"
         await _host_git(hub_dir, "config", "gc.auto", "0")
-        result = await _sh(sandbox, _SEED, path, _SEED_MESSAGE, env=_SWARM_IDENT)
-        if result.returncode == _REFUSED:
-            raise RuntimeError(f"{where} {_message(result)}.")
-        fields = _fields(result.stdout)
-        tmp = fields.get("tmp")
+        name = _scratch_name()
         try:
+            result = await _sh(
+                sandbox,
+                _SEED,
+                _shell_path(path),
+                _SEED_MESSAGE,
+                name,
+                env=_SWARM_IDENT,
+            )
+            if result.returncode == _REFUSED:
+                raise RuntimeError(f"{where} {_message(result)}.")
+            fields = _fields(result.stdout)
+            tmp = fields.get("tmp")
             if not result.success:
                 raise RuntimeError(
                     f"{where} could not seed the hub: {_message(result)}"
@@ -298,13 +325,16 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
                 raise RuntimeError(
                     f"{where}: its base and seed transfer to the host as {size} bytes, over the sandbox's file-read limit of {SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR}."
                 )
+            if not tmp:
+                raise RuntimeError(f"{where} could not seed the hub: {result.stdout}")
             pack = await sandbox.read_file(f"{tmp}/seed.pack", text=False)
         finally:
-            if tmp is not None:
-                await _remove(sandbox, None, tmp)
+            await _remove(sandbox, None, name)
         if base is not None:
             (hub_dir / "shallow").write_text(f"{base}\n")
-        await _install(root, pack, strict=False)
+        quarantine = await _quarantine(root, pack, strict=False)
+        if quarantine is not None:
+            _admit(root, quarantine)
         for commit in (base, seed):
             if commit is not None and not await _has_commit(hub_dir, commit):
                 raise RuntimeError(
@@ -337,9 +367,9 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 # Makes a member's clone, as the member. In a shared sandbox (a source given) it is a
 # clone of `path`'s repository sharing its objects when there is a base, and otherwise a
 # new repository; in a member's own sandbox it is the repository already at the clone's
-# directory, which must hold the base, or a new one where there is neither base nor
-# repository. Then sets the member's committer identity and `origin`, whose URL does not
-# exist.
+# directory, which must use SHA-1 and hold the base, or a new one where there is neither
+# base nor repository. Then sets the member's committer identity and `origin`, whose URL
+# does not exist, and refuses a clone whose configuration sends `origin` anywhere else.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
 # (empty without one), $4 the committer name, $5 the committer email, $6 origin's URL.
 _CLONE = r"""
@@ -352,20 +382,28 @@ if [ -n "$source" ]; then
     git -c safe.directory="$src" -c safe.directory="$src/.git" \
       clone -q --shared --no-checkout -- "$src" "$dir" || exit 1
   else
-    git init -q "$dir" || exit 1
+    git init -q --object-format=sha1 "$dir" || exit 1
+  fi
+elif [ -e "$dir/.git" ]; then
+  format=$(git -C "$dir" rev-parse --show-object-format) || exit 1
+  [ "$format" = sha1 ] || refuse "has a git repository whose object format is $format, and the git channel supports only SHA-1"
+  if [ -n "$base" ]; then
+    git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null \
+      || refuse "has a git repository that lacks the base commit $base"
   fi
 elif [ -n "$base" ]; then
-  [ -d "$dir/.git" ] || refuse "has no git repository, and the shared repository's base is $base"
-  git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null \
-    || refuse "has a git repository that lacks the base commit $base"
-elif [ ! -e "$dir/.git" ]; then
-  git init -q "$dir" || exit 1
+  refuse "has no git repository, and the shared repository's base is $base"
+else
+  git init -q --object-format=sha1 "$dir" || exit 1
 fi
 cd "$dir" || exit 1
 git config user.name "$4" || exit 1
 git config user.email "$5" || exit 1
-git config remote.origin.url "$6" || exit 1
+git config --replace-all remote.origin.url "$6" || exit 1
+git config --unset-all remote.origin.pushurl 2>/dev/null
 git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
+[ "$(git remote get-url --all origin)" = "$6" ] && [ "$(git remote get-url --push --all origin)" = "$6" ] \
+  || refuse "has git configuration that sends origin elsewhere (remote.origin.url or remote.origin.pushurl set outside the clone, or a url.*.insteadOf or pushInsteadOf rule)"
 """
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
@@ -396,8 +434,8 @@ async def make_clone(
     result = await _sh(
         target.sandbox,
         _CLONE,
-        target.dir,
-        source or "",
+        _shell_path(target.dir),
+        _shell_path(source) if source else "",
         hub.base or "",
         member,
         f"{member}@inspect-swarm.invalid",
@@ -429,7 +467,10 @@ async def make_clone(
 # Fetch
 
 # Reports what the clone holds of the hub: refuses when it lacks the base, then prints
-# each of the given commits it has, its `origin/*` refs and its local branches' tips.
+# each of the given commits, its `origin/*` refs' tips and its local branches' tips that
+# it holds with their whole history after the base (every object, and no shallow
+# boundary after the base), and the name of every `origin/*` ref, those whose target is
+# missing included.
 # $1 the base (empty without one), then the hub's branch tips.
 _FETCH_PROBE = r"""
 set -u
@@ -438,50 +479,70 @@ if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
   echo "this clone no longer holds the shared repository's base commit $base, so it cannot fetch or push"
   exit 3
 fi
-for c in "$@"; do
-  if git cat-file -e "$c^{commit}" 2>/dev/null; then echo "have $c"; fi
+shallow=$(git rev-parse --git-path shallow) || exit 1
+whole() {
+  git rev-list --objects "$1" ${base:+--not "$base"} > /dev/null 2>&1 || return 1
+  [ -s "$shallow" ] || return 0
+  ! git rev-list "$1" ${base:+--not "$base"} | grep -qxF -f "$shallow"
+}
+tips=$(git for-each-ref --format='%(objectname)' refs/remotes/origin/ refs/heads/) || exit 1
+for c in $(printf '%s\n' "$@" $tips | sort -u); do
+  if git cat-file -e "$c^{commit}" 2>/dev/null && whole "$c"; then echo "have $c"; fi
 done
-git for-each-ref --format='ref %(objectname) %(refname)' refs/remotes/origin/ || exit 1
-git for-each-ref --format='head %(objectname)' refs/heads/ || exit 1
+git for-each-ref --format='ref %(refname)' refs/remotes/origin/ || exit 1
+refs=$(git rev-parse --git-path refs/remotes/origin) || exit 1
+if [ -d "$refs" ]; then
+  (cd "$refs" && find . -type f) | while IFS= read -r f; do
+    name=refs/remotes/origin/${f#./}
+    if git check-ref-format "$name"; then echo "ref $name"; fi
+  done
+fi
 """
 
-# Installs the pack, if any, then makes the clone's `origin/*` exactly the given refs:
-# deletes the others first, so that a stale ref cannot block a new one's name.
-# $1 the pack (empty for none), $2 the deletions, $3 the updates, as update-ref input.
+# Installs the pack, if any, refuses when the given tips still lack history after the
+# base (a shallow boundary there), then makes the clone's `origin/*` exactly the refs
+# given on stdin, as update-ref input: deletes the others first, so that a stale ref
+# cannot block a new one's name, and writes every ref itself, never one a symbolic ref
+# points to.
+# $1 the pack (empty for none), $2 the base (empty without one), then the hub's tips.
 _FETCH_APPLY = r"""
 set -u
-if [ -n "$1" ]; then git index-pack --stdin --fix-thin < "$1" > /dev/null || exit 1; fi
-printf '%s' "$2" | git update-ref --no-deref --stdin || exit 1
-printf '%s' "$3" | git update-ref --stdin || exit 1
+pack=$1 base=$2; shift 2
+refs=$(cat)
+if [ -n "$pack" ]; then git index-pack --stdin --fix-thin < "$pack" > /dev/null || exit 1; fi
+shallow=$(git rev-parse --git-path shallow) || exit 1
+git rev-list --objects "$@" ${base:+--not "$base"} > /dev/null || exit 1
+if [ -s "$shallow" ] && git rev-list "$@" ${base:+--not "$base"} | grep -qxF -f "$shallow"; then
+  echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"
+  exit 3
+fi
+printf '%s\n' "$refs" | grep '^delete ' | git update-ref --no-deref --stdin || exit 1
+printf '%s\n' "$refs" | grep '^update ' | git update-ref --no-deref --stdin || exit 1
 """
 
 
 # Brings every hub branch into the clone as `origin/<branch>`, with the objects it
 # needs, and removes every other `origin/*` ref. Raises ToolError when the clone lacks
-# the base or the transfer fails.
+# the base or the history after it, or the transfer fails.
 async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     wants = sorted(set(tips.values()))
     probe = await _tool_sh(target, _FETCH_PROBE, hub.base or "", *wants, action="fetch")
-    held: set[str] = set()
-    candidates: set[str] = {hub.base} if hub.base else set()
-    origin: list[str] = []
+    whole: set[str] = set()
+    origin: set[str] = set()
     for kind, rest in _pairs(probe.stdout):
-        if kind == "have" and rest in wants:
-            held.add(rest)
-            candidates.add(rest)
-        elif kind == "ref":
-            sha, _, ref = rest.partition(" ")
-            if _SHA1.fullmatch(sha):
-                candidates.add(sha)
-            if ref.startswith("refs/remotes/origin/") and not any(
-                c.isspace() for c in ref
-            ):
-                origin.append(ref)
-        elif kind == "head" and _SHA1.fullmatch(rest):
-            candidates.add(rest)
+        if kind == "have" and _SHA1.fullmatch(rest):
+            whole.add(rest)
+        elif (
+            kind == "ref"
+            and rest.startswith("refs/remotes/origin/")
+            and not any(c.isspace() for c in rest)
+        ):
+            origin.add(rest)
     try:
-        haves = await _commits_in(hub.git_dir, candidates)
-        need = [want for want in wants if want not in held]
+        haves = await _commits_in(
+            hub.git_dir, whole | ({hub.base} if hub.base else set())
+        )
+        need = [want for want in wants if want not in whole]
         pack = (
             await _host_git(
                 hub.git_dir,
@@ -498,12 +559,22 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     except (_GitError, TimeoutError) as ex:
         raise ToolError(f"git_fetch failed: {ex}") from ex
     wanted = {f"refs/remotes/origin/{branch}" for branch in tips}
-    deletions = "".join(f"delete {ref}\n" for ref in origin if ref not in wanted)
-    updates = "".join(
-        f"update refs/remotes/origin/{branch} {tip}\n" for branch, tip in tips.items()
+    refs = "".join(
+        [
+            *(f"delete {ref}\n" for ref in sorted(origin - wanted)),
+            *(
+                f"update refs/remotes/origin/{branch} {tip}\n"
+                for branch, tip in tips.items()
+            ),
+        ]
     )
-    tmp = await _mktemp(target, "fetch") if _pack_count(pack) else None
+    name = _scratch_name()
     try:
+        tmp = (
+            await _mkscratch(target.sandbox, target.user, name, action="fetch")
+            if _pack_count(pack)
+            else None
+        )
         if tmp is not None:
             await _tool_call(
                 target.sandbox.write_file(f"{tmp}/fetch.pack", pack, user=target.user),
@@ -513,13 +584,14 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
             target,
             _FETCH_APPLY,
             f"{tmp}/fetch.pack" if tmp else "",
-            deletions,
-            updates,
+            hub.base or "",
+            *wants,
+            input=refs,
             action="fetch",
         )
     finally:
-        if tmp is not None:
-            await _remove(target.sandbox, target.user, tmp)
+        if _pack_count(pack):
+            await _remove(target.sandbox, target.user, name)
 
 
 # Push
@@ -538,8 +610,11 @@ if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
   exit 3
 fi
 if [ -z "$branch" ]; then
-  branch=$(git symbolic-ref -q --short HEAD) \
-    || { echo "no branch is checked out in the clone; name the branch to push"; exit 3; }
+  head=$(git symbolic-ref -q HEAD) || head=
+  case $head in
+    refs/heads/?*) branch=${head#refs/heads/} ;;
+    *) echo "no branch is checked out in the clone; name the branch to push"; exit 3 ;;
+  esac
 fi
 tip=$(git rev-parse -q --verify "refs/heads/$branch^{commit}") \
   || { echo "the clone has no branch named $branch"; exit 3; }
@@ -556,11 +631,11 @@ printf '%s\n' "$out" | sed -n 's/^-/boundary /p'
 
 # Packs the commits from the tip that the given hub commits do not reach, with their
 # objects, into a new temporary directory. Prints the directory and the pack's size.
-# $1 the tip, then the hub commits the clone has.
+# $1 the temporary directory's name, $2 the tip, then the hub commits the clone has.
 _PUSH_PACK = r"""
 set -u
-tip=$1; shift
-tmp=$(mktemp -d) || exit 1
+tmp=${TMPDIR:-/tmp}/$1 tip=$2; shift 2
+mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
 { echo "$tip"; for c in "$@"; do echo "^$c"; done; } \
   | git pack-objects -q --revs --stdout > "$tmp/push.pack" || exit 1
@@ -569,10 +644,11 @@ echo "size $(wc -c < "$tmp/push.pack")"
 
 
 # Brings a member's branch (None for the one checked out in its clone) into the hub's
-# object store and checks it, without moving any branch. The caller commits the push:
-# it moves the branch to the check's `new` only if the branch is still at `old` and the
-# name still coexists with every hub branch. Raises ToolError naming the check the push
-# failed, or the transfer's failure.
+# object store and checks it, without moving any branch. What the push transfers stays
+# in a quarantine object directory until every check has passed. The caller commits the
+# push: it moves the branch to the check's `new` only if the branch is still at `old`
+# and the name still coexists with every hub branch. Raises ToolError naming the check
+# the push failed, or the transfer's failure.
 async def receive_push(
     hub: Hub, target: GitTarget, branch: str | None, tips: Mapping[str, str]
 ) -> PushCheck:
@@ -603,6 +679,7 @@ async def receive_push(
         and all(_SHA1.fullmatch(c) for c in boundary)
     ):
         raise _unreadable("push")
+    quarantine: Path | None = None
     try:
         present = await _commits_in(hub.git_dir, [tip, *boundary])
         for commit in boundary:
@@ -614,20 +691,21 @@ async def receive_push(
                 raise ToolError(_before_base(hub, tip))
             pack = await _push_pack(target, tip, held)
             try:
-                await _install(hub.root, pack, strict=True)
+                quarantine = await _quarantine(hub.root, pack, strict=True)
             except _GitError as ex:
                 raise ToolError(
                     f"git_push was refused: git's object checks failed: {ex}"
                 ) from ex
-            if not await _has_commit(hub.git_dir, tip):
+            if quarantine is None or not await _has_commit(
+                hub.git_dir, tip, _objects_env(quarantine)
+            ):
                 raise ToolError(
                     "git_push was refused: the transfer did not hold the branch's tip."
                 )
+        env = _objects_env(quarantine)
         known = [*tips.values(), hub.seed]
-        older = await _task_root(hub, tip, known)
-        if older is not None:
-            raise ToolError(_before_base(hub, older))
-        gitlink = await _gitlink(hub.git_dir, tip, known)
+        await _check_task_history(hub, tip, known, env)
+        gitlink = await _gitlink(hub.git_dir, tip, known, env)
         if gitlink is not None:
             raise ToolError(
                 f"git_push was refused: a commit's tree holds a submodule ({gitlink!r}), and submodules are not supported."
@@ -635,53 +713,78 @@ async def receive_push(
         old = tips.get(name)
         if old is None:
             outcome: Literal["update", "up_to_date", "diverged"] = "update"
-        elif tip == old or await _is_ancestor(hub.git_dir, tip, old):
+        elif tip == old or await _is_ancestor(hub.git_dir, tip, old, env):
             outcome = "up_to_date"
-        elif await _is_ancestor(hub.git_dir, old, tip):
+        elif await _is_ancestor(hub.git_dir, old, tip, env):
             outcome = "update"
         else:
             outcome = "diverged"
+        if quarantine is not None:
+            _admit(hub.root, quarantine)
     except (_GitError, TimeoutError) as ex:
         raise ToolError(f"git_push failed: {ex}") from ex
+    finally:
+        if quarantine is not None:
+            shutil.rmtree(quarantine, ignore_errors=True)
     return PushCheck(branch=name, old=old, new=tip, outcome=outcome)
 
 
-# Checks, without trusting the member's clone, that a push brings no history from
-# before the base: every commit the hub holds has all its history down to the base or a
-# root commit, so a push that brings any such history brings a root commit of the
-# task's own history, which `path`'s repository holds. Returns that root, or None.
-async def _task_root(hub: Hub, tip: str, known: Sequence[str]) -> str | None:
+# Refuses, without trusting the member's clone, a push that brings history from before
+# the base. Every commit the hub holds has all its history down to the base or a root
+# commit, so a push that brings any such history brings a root commit of the task's own
+# history. When `path`'s repository holds every commit of that history, a new root it
+# holds is from before the base and any other is a new history. When it is shallow, it
+# cannot tell them apart, and a new root is refused.
+async def _check_task_history(
+    hub: Hub, tip: str, known: Sequence[str], env: Mapping[str, str] | None
+) -> None:
     if hub.base is None:
-        return None
+        return
     roots = (
         (
             await _host_git(
-                hub.git_dir, "rev-list", "--max-parents=0", tip, "--not", *known
+                hub.git_dir,
+                "rev-list",
+                "--max-parents=0",
+                tip,
+                "--not",
+                *known,
+                env=env,
             )
         )
         .decode()
         .split()
     )
     if not roots:
-        return None
+        return
     result = await _tool_call(
         _sh(
-            hub.sandbox, _HAS_COMMITS, hub.path, input="".join(f"{r}\n" for r in roots)
+            hub.sandbox,
+            _HAS_COMMITS,
+            _shell_path(hub.path),
+            input="".join(f"{r}\n" for r in roots),
         ),
         "push",
     )
-    if not result.success:
+    lines = _lines(result.stdout)
+    if not result.success or not lines or lines[0] not in ("true", "false"):
         raise ToolError(f"git_push failed: {_message(result)}")
-    found = [
-        line.split()[0] for line in _lines(result.stdout) if line.endswith(" commit")
-    ]
-    return found[0] if found else None
+    found = [line.split()[0] for line in lines[1:] if line.endswith(" commit")]
+    if found:
+        raise ToolError(_before_base(hub, found[0]))
+    if lines[0] == "true":
+        raise ToolError(
+            f"git_push was refused: the branch's history starts at a new root commit, {roots[0]}, and the task's repository is shallow, so the channel cannot tell it from the task's own history before the shared repository's base {hub.base}. "
+            f"Build the work on origin/{hub.branch} and push again."
+        )
 
 
-# Prints each commit id on stdin that `path`'s repository holds, with its type.
+# Prints whether `path`'s repository is shallow, then each commit id on stdin that it
+# holds, with its type.
 # $1 path.
 _HAS_COMMITS = r"""
 set -u
+git --git-dir="$1/.git" rev-parse --is-shallow-repository || exit 1
 git --git-dir="$1/.git" cat-file --batch-check='%(objectname) %(objecttype)' || exit 1
 """
 
@@ -702,14 +805,12 @@ def _before_base(hub: Hub, commit: str) -> str:
 
 
 async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
-    result = await _tool_sh(target, _PUSH_PACK, tip, *held, action="push")
-    fields = _fields(result.stdout)
-    tmp = fields.get("tmp")
-    if not tmp:
-        raise _unreadable("push")
+    name = _scratch_name()
     try:
-        size = fields.get("size", "")
-        if not size.isdigit():
+        result = await _tool_sh(target, _PUSH_PACK, name, tip, *held, action="push")
+        fields = _fields(result.stdout)
+        tmp, size = fields.get("tmp", ""), fields.get("size", "")
+        if not (tmp and size.isdigit()):
             raise _unreadable("push")
         if int(size) > SandboxEnvironmentLimits.MAX_READ_FILE_SIZE:
             raise ToolError(
@@ -720,7 +821,7 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
             "push",
         )
     finally:
-        await _remove(target.sandbox, target.user, tmp)
+        await _remove(target.sandbox, target.user, name)
 
 
 # The final write
@@ -728,20 +829,25 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # Writes the result into `path` as files only, from a new git directory outside it with
 # `path` as its working tree, under no configuration but git's defaults and no hook or
 # fsmonitor: sets the index to the seed's tree, then resets index and working tree to the
-# result's, which writes only the paths that differ between them. Every file and
+# result's, which writes only the paths that differ between them. The attributes that
+# convert a file's content are the result's own, given in the git directory's
+# `info/attributes`, which outranks any `.gitattributes` file in `path`. Every file and
 # directory it creates is created without group or other write permission.
-# $1 the temporary directory holding the pack, $2 path, $3 the seed, $4 the result, $5 1
-# when `path`'s repository holds the base, whose objects the git directory borrows.
+# $1 the temporary directory holding the pack and the attributes, $2 path, $3 the seed,
+# $4 the result, $5 1 when `path`'s repository holds the base, whose objects the git
+# directory borrows.
 _FINAL = r"""
 set -u
 umask 022
 tmp=$1 path=$2 seed=$3 result=$4
 unset GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG \
   GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CEILING_DIRECTORIES GIT_ATTR_SOURCE
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$tmp" \
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 HOME="$tmp" \
   XDG_CONFIG_HOME="$tmp/xdg" GIT_DIR="$tmp/git" GIT_INDEX_FILE="$tmp/index"
-git init -q --bare --template= "$GIT_DIR" || exit 1
+git init -q --bare --template= --object-format=sha1 "$GIT_DIR" || exit 1
 git config core.bare false || exit 1
+mkdir -p "$GIT_DIR/info" || exit 1
+cp "$tmp/attributes" "$GIT_DIR/info/attributes" || exit 1
 if [ "$5" = 1 ]; then
   (cd "$path/.git/objects" && pwd -P) > "$GIT_DIR/objects/info/alternates" || exit 1
 fi
@@ -752,33 +858,38 @@ git -c core.hooksPath=/dev/null -c core.fsmonitor=false --work-tree="$path" \
   read-tree --reset -u "$seed" "$result" || exit 1
 """
 
+# the attributes that make git convert a file's content as it writes it
+_CONVERSIONS = ("text", "eol", "crlf", "ident", "working-tree-encoding")
+
 
 # Writes the paths that differ between the seed and `result` into the task's directory
 # in the sample's default sandbox, as its default user, leaving everything else there
-# as it was. Protected from cancellation and bounded by `timeout` instead: a write cut
-# short for any reason has failed, and raises RuntimeError.
+# as it was. Protected from cancellation and bounded by `timeout` instead, its cleanup
+# included: a write cut short for any reason has failed, and raises RuntimeError.
 async def final_write(hub: Hub, result: str, timeout: float) -> None:
-    sandbox, path = hub.sandbox, hub.path
-    where = f"git channel: the final write into {path!r} in the default sandbox"
-    tmp: list[str] = []
-    try:
-        with anyio.fail_after(timeout, shield=True):
-            await _final_write(hub, result, tmp)
-    except TimeoutError as ex:
-        raise RuntimeError(
-            f"{where} did not finish within {timeout:g} seconds."
-        ) from ex
-    except Exception as ex:
-        raise RuntimeError(f"{where} failed: {ex}") from ex
-    finally:
-        for directory in tmp:
-            await _remove(sandbox, None, directory)
-
-
-async def _final_write(hub: Hub, result: str, tmp: list[str]) -> None:
-    sandbox = hub.sandbox
     if result == hub.seed:
         return
+    where = f"git channel: the final write into {hub.path!r} in the default sandbox"
+    name = _scratch_name()
+    deadline = anyio.current_time() + timeout
+    with anyio.CancelScope(shield=True):
+        try:
+            with anyio.fail_after(timeout):
+                await _final_write(hub, result, name)
+        except TimeoutError as ex:
+            raise RuntimeError(
+                f"{where} did not finish within {timeout:g} seconds."
+            ) from ex
+        except Exception as ex:
+            raise RuntimeError(f"{where} failed: {ex}") from ex
+        finally:
+            left = deadline - anyio.current_time()
+            if left > 0:
+                await _remove(hub.sandbox, None, name, within=left)
+
+
+async def _final_write(hub: Hub, result: str, name: str) -> None:
+    sandbox = hub.sandbox
     pack = await _host_git(
         hub.git_dir,
         "pack-objects",
@@ -788,16 +899,18 @@ async def _final_write(hub: Hub, result: str, tmp: list[str]) -> None:
         "--stdout",
         input=_revs([hub.seed, result], [hub.base] if hub.base else []),
     )
-    made = await sandbox.exec(["mktemp", "-d"], timeout=_remaining())
+    attributes = await _result_attributes(hub, result)
+    made = await _scratch(sandbox, None, name, timeout=_remaining())
     if not made.success:
         raise RuntimeError(_message(made))
-    tmp.append(made.stdout.strip())
-    await sandbox.write_file(f"{tmp[0]}/result.pack", pack)
+    tmp = made.stdout.strip()
+    await sandbox.write_file(f"{tmp}/result.pack", pack)
+    await sandbox.write_file(f"{tmp}/attributes", attributes)
     written = await _sh(
         sandbox,
         _FINAL,
-        tmp[0],
-        hub.path,
+        tmp,
+        _shell_path(hub.path),
         hub.seed,
         result,
         "1" if hub.base else "0",
@@ -805,6 +918,68 @@ async def _final_write(hub: Hub, result: str, tmp: list[str]) -> None:
     )
     if not written.success:
         raise RuntimeError(_message(written))
+
+
+# The final write's `info/attributes`: every conversion attribute unspecified, then, for
+# each path the write changes whose conversion attributes the result's own
+# `.gitattributes` files specify, those attributes, matched to that path alone.
+async def _result_attributes(hub: Hub, result: str) -> bytes:
+    lines = [b"* " + b" ".join(b"!" + a.encode() for a in _CONVERSIONS) + b"\n"]
+    changed = await _host_git(
+        hub.git_dir, "diff-tree", "-r", "-z", "--name-only", hub.seed, result
+    )
+    if not changed:
+        return b"".join(lines)
+    index = hub.root / f"attributes-{uuid.uuid4().hex}"
+    env = {"GIT_INDEX_FILE": str(index), "GIT_ATTR_NOSYSTEM": "1"}
+    try:
+        await _host_git(hub.git_dir, "read-tree", result, env=env)
+        output = await _host_git(
+            hub.git_dir,
+            "-c",
+            f"core.attributesFile={os.devnull}",
+            "check-attr",
+            "--cached",
+            "-z",
+            "--stdin",
+            *_CONVERSIONS,
+            input=changed,
+            env=env,
+        )
+    finally:
+        index.unlink(missing_ok=True)
+    fields = output.split(b"\0")
+    specified: dict[bytes, list[bytes]] = {}
+    for at in range(0, len(fields) - 2, 3):
+        path, attribute, value = fields[at : at + 3]
+        if value == b"set":
+            setting = attribute
+        elif value == b"unset":
+            setting = b"-" + attribute
+        elif value == b"unspecified":
+            setting = b"!" + attribute
+        else:
+            setting = attribute + b"=" + value
+        specified.setdefault(path, []).append(setting)
+    for path, settings in specified.items():
+        if any(not setting.startswith(b"!") for setting in settings):
+            lines.append(_attribute_pattern(path) + b" " + b" ".join(settings) + b"\n")
+    return b"".join(lines)
+
+
+# an attributes pattern that matches one path from the top of the working tree, quoted
+# so that any byte of the path is taken literally
+def _attribute_pattern(path: bytes) -> bytes:
+    pattern = b"/" + re.sub(rb"([*?\[\\])", rb"\\\1", path)
+    quoted = bytearray(b'"')
+    for byte in pattern:
+        if byte in b'"\\':
+            quoted += b"\\" + bytes([byte])
+        elif byte < 0x20 or byte >= 0x7F:
+            quoted += f"\\{byte:03o}".encode()
+        else:
+            quoted.append(byte)
+    return bytes(quoted + b'"')
 
 
 # the seconds left before the innermost deadline, as a sandbox command's timeout
@@ -838,10 +1013,18 @@ async def _sh(
 
 # a script run in a member's clone during its tool call, any failure a ToolError
 async def _tool_sh(
-    target: GitTarget, script: str, *args: str, action: str
+    target: GitTarget, script: str, *args: str, action: str, input: str | None = None
 ) -> ExecResult[str]:
     result = await _tool_call(
-        _sh(target.sandbox, script, *args, user=target.user, cwd=target.dir), action
+        _sh(
+            target.sandbox,
+            script,
+            *args,
+            user=target.user,
+            cwd=target.dir,
+            input=input,
+        ),
+        action,
     )
     if not result.success:
         raise ToolError(f"git_{action} failed: {_message(result)}")
@@ -857,29 +1040,60 @@ async def _tool_call(call: Awaitable[_T], action: str) -> _T:
         raise ToolError(f"git_{action} failed: {type(ex).__name__}: {ex}") from ex
 
 
-async def _mktemp(target: GitTarget, action: str) -> str:
-    result = await _tool_call(
-        target.sandbox.exec(
-            ["mktemp", "-d"], user=target.user, timeout=_SANDBOX_TIMEOUT
-        ),
-        action,
+# A temporary directory's name, unique to one transfer. The caller removes the
+# directory by that name whatever happens, so that one made by a call that failed or
+# was cancelled before it returned is removed too.
+def _scratch_name() -> str:
+    return f"inspect-swarm-{uuid.uuid4().hex}"
+
+
+# makes the temporary directory `name` and prints its path
+async def _scratch(
+    sandbox: SandboxEnvironment, user: str | None, name: str, timeout: int
+) -> ExecResult[str]:
+    return await _sh(
+        sandbox,
+        'd=${TMPDIR:-/tmp}/$1; mkdir -m 700 "$d" && echo "$d"',
+        name,
+        user=user,
+        timeout=timeout,
     )
+
+
+async def _mkscratch(
+    sandbox: SandboxEnvironment, user: str | None, name: str, *, action: str
+) -> str:
+    result = await _tool_call(_scratch(sandbox, user, name, _SANDBOX_TIMEOUT), action)
     if not result.success:
         raise ToolError(f"git_{action} failed: {_message(result)}")
     return result.stdout.strip()
 
 
-# removes a temporary directory in a sandbox, best effort, whatever cancels the caller
+# removes the temporary directory `name`, best effort, within `within` seconds whatever
+# cancels the caller
 async def _remove(
-    sandbox: SandboxEnvironment, user: str | None, directory: str
+    sandbox: SandboxEnvironment,
+    user: str | None,
+    name: str,
+    within: float = _CLEANUP_TIMEOUT,
 ) -> None:
-    with anyio.move_on_after(_CLEANUP_TIMEOUT, shield=True):
+    with anyio.move_on_after(within, shield=True):
         try:
-            await sandbox.exec(
-                ["rm", "-rf", "--", directory], user=user, timeout=_CLEANUP_TIMEOUT
+            await _sh(
+                sandbox,
+                'rm -rf -- "${TMPDIR:-/tmp}/$1"',
+                name,
+                user=user,
+                timeout=max(1, math.ceil(within)),
             )
         except Exception:
             pass
+
+
+# a path as a shell script's argument: a relative one starts with `./`, so that no
+# command takes it for an option
+def _shell_path(path: str) -> str:
+    return path if path.startswith("/") else f"./{path}"
 
 
 def _unreadable(action: str) -> ToolError:
@@ -913,6 +1127,7 @@ def _host_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_TERMINAL_PROMPT="0",
+        GIT_ATTR_NOSYSTEM="1",
         LC_ALL="C",
     )
     env.update(extra or {})
@@ -928,7 +1143,11 @@ async def _host_git(
     cmd = ["git", *(["--git-dir", str(git_dir)] if git_dir else []), *args]
     with anyio.fail_after(_HOST_TIMEOUT):
         result = await anyio.run_process(
-            cmd, input=input, check=False, env=_host_env(env)
+            cmd,
+            input=input or None,
+            stdin=None if input else subprocess.DEVNULL,
+            check=False,
+            env=_host_env(env),
         )
     if result.returncode != 0:
         message = result.stderr.decode(errors="replace").strip()
@@ -948,43 +1167,68 @@ def _pack_count(pack: bytes) -> int:
     return int.from_bytes(pack[8:12], "big") if len(pack) >= 12 else 0
 
 
-# Indexes a pack outside the hub's object store, with git's strict object checks when
-# asked (which also refuse a pack naming an object the hub lacks), and moves it into
-# the store only once it passed, so that nothing from a refused pack is installed.
-async def _install(root: Path, pack: bytes, *, strict: bool) -> None:
+# Indexes a pack into a new quarantine object directory beside the hub's store, which
+# borrows the store's objects, with git's strict object checks when asked (which also
+# refuse a pack naming an object neither holds). Returns the directory, or None for a
+# pack of no objects. Git commands see the quarantined objects with `_objects_env()`;
+# `_admit()` moves them into the store.
+async def _quarantine(root: Path, pack: bytes, *, strict: bool) -> Path | None:
     if _pack_count(pack) == 0:
-        return
-    incoming = root / "incoming"
-    incoming.mkdir(exist_ok=True)
-    stem = incoming / uuid.uuid4().hex
-    files = [stem.with_suffix(suffix) for suffix in (".pack", ".rev", ".idx")]
+        return None
+    quarantine = root / "incoming" / uuid.uuid4().hex
     try:
-        files[0].write_bytes(pack)
+        (quarantine / "pack").mkdir(parents=True)
+        (quarantine / "info").mkdir()
+        objects = root / "hub.git" / "objects"
+        (quarantine / "info" / "alternates").write_text(f"{objects}\n")
+        stem = quarantine / "pack" / "incoming"
+        stem.with_suffix(".pack").write_bytes(pack)
         output = await _host_git(
             root / "hub.git",
             "index-pack",
             *(["--strict"] if strict else []),
             "-o",
-            str(files[2]),
-            str(files[0]),
+            str(stem.with_suffix(".idx")),
+            str(stem.with_suffix(".pack")),
+            env=_objects_env(quarantine),
         )
+        # named as git names a pack, by its checksum
         name = output.decode().split()[-1]
-        store = root / "hub.git" / "objects" / "pack"
-        # the index last: git finds a pack by its index
-        for file in files:
-            if file.exists():
-                os.replace(file, store / f"pack-{name}{file.suffix}")
-    finally:
-        for file in files:
-            file.unlink(missing_ok=True)
+        for suffix in (".pack", ".rev", ".idx"):
+            if stem.with_suffix(suffix).exists():
+                os.replace(
+                    stem.with_suffix(suffix), stem.with_name(f"pack-{name}{suffix}")
+                )
+    except BaseException:
+        shutil.rmtree(quarantine, ignore_errors=True)
+        raise
+    return quarantine
 
 
-async def _has_commit(git_dir: Path, commit: str) -> bool:
-    return commit in await _commits_in(git_dir, [commit])
+def _objects_env(quarantine: Path | None) -> dict[str, str] | None:
+    return None if quarantine is None else {"GIT_OBJECT_DIRECTORY": str(quarantine)}
+
+
+# Moves a quarantined pack into the hub's store, its index last: git finds a pack by
+# its index.
+def _admit(root: Path, quarantine: Path) -> None:
+    store = root / "hub.git" / "objects" / "pack"
+    for suffix in (".pack", ".rev", ".idx"):
+        for file in (quarantine / "pack").glob(f"pack-*{suffix}"):
+            os.replace(file, store / file.name)
+    shutil.rmtree(quarantine, ignore_errors=True)
+
+
+async def _has_commit(
+    git_dir: Path, commit: str, env: Mapping[str, str] | None = None
+) -> bool:
+    return commit in await _commits_in(git_dir, [commit], env)
 
 
 # the given ids that name commits in the hub's object store
-async def _commits_in(git_dir: Path, ids: Iterable[str]) -> set[str]:
+async def _commits_in(
+    git_dir: Path, ids: Iterable[str], env: Mapping[str, str] | None = None
+) -> set[str]:
     ids = sorted(set(ids))
     if not ids:
         return set()
@@ -993,6 +1237,7 @@ async def _commits_in(git_dir: Path, ids: Iterable[str]) -> set[str]:
         "cat-file",
         "--batch-check=%(objectname) %(objecttype)",
         input="".join(f"{i}\n" for i in ids).encode(),
+        env=env,
     )
     found: set[str] = set()
     for line in output.decode().splitlines():
@@ -1002,7 +1247,9 @@ async def _commits_in(git_dir: Path, ids: Iterable[str]) -> set[str]:
     return found
 
 
-async def _is_ancestor(git_dir: Path, ancestor: str, commit: str) -> bool:
+async def _is_ancestor(
+    git_dir: Path, ancestor: str, commit: str, env: Mapping[str, str] | None = None
+) -> bool:
     cmd = [
         "git",
         "--git-dir",
@@ -1013,7 +1260,9 @@ async def _is_ancestor(git_dir: Path, ancestor: str, commit: str) -> bool:
         commit,
     ]
     with anyio.fail_after(_HOST_TIMEOUT):
-        result = await anyio.run_process(cmd, check=False, env=_host_env())
+        result = await anyio.run_process(
+            cmd, stdin=subprocess.DEVNULL, check=False, env=_host_env(env)
+        )
     if result.returncode not in (0, 1):
         raise _GitError(
             f"git merge-base: {result.stderr.decode(errors='replace').strip()}"
@@ -1023,7 +1272,12 @@ async def _is_ancestor(git_dir: Path, ancestor: str, commit: str) -> bool:
 
 # The name of the first gitlink entry in a tree reachable from `tip` and not from
 # `known`, or None. Trees reachable from `known` were checked when they entered.
-async def _gitlink(git_dir: Path, tip: str, known: Iterable[str]) -> str | None:
+async def _gitlink(
+    git_dir: Path,
+    tip: str,
+    known: Iterable[str],
+    env: Mapping[str, str] | None = None,
+) -> str | None:
     listed = await _host_git(
         git_dir,
         "rev-list",
@@ -1033,10 +1287,11 @@ async def _gitlink(git_dir: Path, tip: str, known: Iterable[str]) -> str | None:
         tip,
         "--not",
         *sorted(set(known)),
+        env=env,
     )
     if not listed.strip():
         return None
-    contents = await _host_git(git_dir, "cat-file", "--batch", input=listed)
+    contents = await _host_git(git_dir, "cat-file", "--batch", input=listed, env=env)
     at = 0
     while at < len(contents):
         header_end = contents.index(b"\n", at)
