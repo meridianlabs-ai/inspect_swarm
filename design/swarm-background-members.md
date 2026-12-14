@@ -306,7 +306,7 @@ While the agent runs, the same events are handled as M1-4 handles errors from th
 
 **Errors from children that do not reach the owner.** deepagent captures a child's ordinary exception on its future (`errored`) and the parent reads it with `agent_status` or `agent_wait`. It does not affect the member's status; the member's agent decides what to do with it, as it decides about a failed tool call.
 
-**Stop reasons** are unchanged. A cap reached in a child is `swarm_cap`; nothing a child does is a new reason.
+**Stop reasons** are the swarm's own. A cap reached in a child is `swarm_cap`, and a sample limit a child's error holds, while the agent runs or during the drain, is `sample_limit` when it begins the swarm's stop; nothing a child does is a reason of its own.
 
 ### Budget, member limits and the ledger
 
@@ -367,7 +367,7 @@ If a later change moves the wrapper, M2-5 keeps the same placements: the owner i
 
 **An owner with plain task-group semantics**, where any exception from a task, a limit error included, cancels the block and its other tasks. Simplest, and it is what `owned_task_group()` does. But the swarm stops members by limits: the lever at a soft stop and at the drain, a reached cap, a member limit. Under plain semantics the first child refused by the lever cancels every sibling's call in flight, so every stop and every member end would turn a member's in-flight children into unknown spend. With 32 members and up to 64 children each, that is most of the calls in flight at the cap. The prototype's case with the lever outside the contained set showed it: the first child refused ended the whole block.
 
-**Contain every `LimitExceededError` in the owner**, from the sample's limits too, without telling the runtime. Simpler classification. But a sample limit reached in a child would then stop only that child, and the swarm would stop only when the member's agent reached the limit or the member ended. For shared token, cost and turn nodes that is the next call; for a sample message limit, which a child's own conversation can reach without its parent's, it is the end of the member. The owner does end such a child alone, but it hands the error to the runtime, which holds it and stops the whole swarm at once ([swarm-limits.md Exhaustion and errors](swarm-limits.md#exhaustion-and-errors)).
+**Contain every `LimitExceededError` in the owner**, from the sample's limits too, without telling the runtime. Simpler classification. The swarm meter's watch already sees a child's calls and stops the swarm on a sample cost or token limit, but an unwatched limit, a turn or message limit, would stop only that child, and the swarm would stop only when the member's agent met the limit or the member ended: for a turn limit the agent's next call, for a sample message limit, which a child's own conversation can reach without its parent's, the end of the member. The owner does end such a child alone, but it hands the error to the runtime, which holds it and stops the whole swarm at once ([swarm-limits.md Exhaustion and errors](swarm-limits.md#exhaustion-and-errors)).
 
 **Containment in deepagent instead of the owner.** `_run_background()` could end the child alone for some limit errors. It does not know which limits are the member's and which the sample's, and custom agents that call `background()` would not get it. The owner is where the boundary is, and it is swarm code.
 
