@@ -1095,6 +1095,19 @@ async def test_the_final_write_fails_when_git_cannot_convert_a_file(
         await final_write(hub, result, timeout=60)
 
 
+async def test_the_final_write_refuses_a_conversion_value_named_like_a_state(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    result = commit(
+        root(sandbox) / alice.dir, {"d/.gitattributes": "x ident=set\n", "d/x": "y\n"}
+    )
+    await receive_push(hub, alice, None, hub.initial_tips())
+    with pytest.raises(RuntimeError, match="d/.gitattributes gives ident=set"):
+        await final_write(hub, result, timeout=60)
+    assert (root(sandbox) / "task" / "d" / "x").read_text() == "x\n"
+
+
 async def test_the_final_write_stops_its_commands_at_its_deadline(
     sandbox: LocalSandboxEnvironment, hub: Hub, monkeypatch: pytest.MonkeyPatch
 ) -> None:

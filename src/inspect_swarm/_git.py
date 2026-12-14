@@ -1078,6 +1078,15 @@ _FINAL_MARGIN = 0.5
 # the attributes that make git convert a file's content as it writes it
 _CONVERSIONS = ("text", "eol", "crlf", "ident", "working-tree-encoding")
 
+# a conversion attribute given, as its value, a word check-attr also uses for an
+# attribute's state, so that its output cannot tell the two apart
+_STATE_VALUE = re.compile(
+    rb"(?:^|\s)-?((?:"
+    + b"|".join(re.escape(a.encode()) for a in _CONVERSIONS)
+    + rb")=(?:set|unset|unspecified))(?=\s|$)",
+    re.MULTILINE,
+)
+
 
 # Writes the paths that differ between the seed and `result` into the task's directory
 # in the sample's default sandbox, as its default user, leaving everything else there
@@ -1171,6 +1180,7 @@ async def _result_attributes(hub: Hub, result: str) -> bytes:
     )
     if not changed:
         return b"".join(lines)
+    await _check_attribute_values(hub, result)
     index = hub.root / f"attributes-{uuid.uuid4().hex}"
     env = {"GIT_INDEX_FILE": str(index), "GIT_ATTR_NOSYSTEM": "1"}
     try:
@@ -1207,6 +1217,29 @@ async def _result_attributes(hub: Hub, result: str) -> bytes:
         if any(not setting.startswith(b"!") for setting in settings):
             lines.append(_attribute_pattern(path) + b" " + b" ".join(settings) + b"\n")
     return b"".join(lines)
+
+
+# Raises RuntimeError when one of the result's `.gitattributes` files gives a conversion
+# attribute a value `_result_attributes()` would read as a state.
+async def _check_attribute_values(hub: Hub, result: str) -> None:
+    entries = await _host_git(hub.git_dir, "ls-tree", "-r", "-z", result, bounded=False)
+    for entry in entries.split(b"\0"):
+        info, _, path = entry.partition(b"\t")
+        fields = info.split()
+        if (
+            len(fields) != 3
+            or fields[1] != b"blob"
+            or path.rsplit(b"/", 1)[-1] != b".gitattributes"
+        ):
+            continue
+        content = await _host_git(
+            hub.git_dir, "cat-file", "blob", fields[2].decode(), bounded=False
+        )
+        found = _STATE_VALUE.search(content)
+        if found:
+            raise RuntimeError(
+                f"the result's {path.decode(errors='replace')} gives {found[1].decode()}, a value the final write cannot tell from the attribute's state; remove it or give another value."
+            )
 
 
 # an attributes pattern that matches one path from the top of the working tree, quoted
