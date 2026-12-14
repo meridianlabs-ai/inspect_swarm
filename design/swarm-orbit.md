@@ -423,7 +423,7 @@ ORBIT's port refuses each of these with a `ValueError` naming the setting, and t
 
 **A preamble option on `member()` or `swarm()`.** Whether members work at the same time is the controller's fact, not the member's or the roster's, and `start()` already takes the member's input. Rejected.
 
-**The default `Budget()`, or `Budget(reserve=0)`, for ORBIT's limits.** No swarm change, and the sample's cost and token limits already end the run, held by the swarm ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)); the derived cost and token caps only meter. But a derived time-cap stop that completes returns normally, so later solvers run where ORBIT's executor ends the sample, and with `reserve=0` that cap sits on the sample's own deadline. Rejected for `derive=False`.
+**The default `Budget()`, or `Budget(reserve=0)`, for ORBIT's limits.** No swarm change, and the sample's cost and token limits already end the run, held by the swarm ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)); the derived cost and token caps stop nothing of their own during solving ([swarm-limits.md The budget parameter](swarm-limits.md#the-budget-parameter)). But a derived time-cap stop that completes returns normally, so later solvers run where ORBIT's executor ends the sample, and with `reserve=0` that cap sits on the sample's own deadline. Rejected for `derive=False`.
 
 **Outputs saved by ORBIT's member wrapper** instead of read from the record. Works on top, but the swarm's answer and ORBIT's would come from two objects, which can differ for a member ended at a boundary or by a hard stop. Rejected: ORBIT reads the record's outputs with `swarm_result()`.
 
