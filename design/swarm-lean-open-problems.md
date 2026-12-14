@@ -393,7 +393,7 @@ In priority order. Each names the section it would change and the milestone. The
 
 **Sections.** [swarm-limits.md The budget parameter](swarm-limits.md#the-budget-parameter) and [Splits](swarm-limits.md#splits); [swarm-api.md Controllers](swarm-api.md#controllers) (the preamble).
 
-**Why.** Their members are told to check `resources()` and pace themselves. Under a swarm, `sample_limits()` shows the sample's limit and its usage since the sample started, not the swarm's cap and its usage since the swarm started, and nothing shows a member's share, so a member pacing itself on `resources()` paces against the wrong number. The swarm owns the nodes, so it is the only thing that can report them.
+**Why.** Their members are told to check `resources()` and pace themselves. Under a swarm, `sample_limits()` shows the sample's limit and its usage since the sample started, not the swarm's cap and its usage since the swarm started, and nothing shows a member's share, so a member pacing itself on `resources()` paces against the wrong number whenever the swarm's budget differs from what the sample has left: a share, an explicit cap, or the derived time cap's reserve. Under the default pooled cost or token budget the remaining amounts agree. The swarm owns the nodes, so it is the only thing that can report them.
 
 **Milestone.** M2 (M2-3), after the budget nodes and splits; small.
 
