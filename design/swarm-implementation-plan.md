@@ -82,8 +82,8 @@ Each item a deep dive assigns to a milestone, with the milestone it is in and wh
 | Item | Source | Milestone | Why |
 |---|---|---|---|
 | Swarm nodes, `Budget`, member wrapper, stopping, exhaustion, ledger | [swarm-limits.md](swarm-limits.md) | M1 | The cap and the ledger are what M1's comparisons rest on |
-| Budget splits and the sweep example | swarm-limits.md step 5 | M1 | Budget split is one of the library's sweepable axes ([swarm.md Goals](swarm.md#goals)); small, and a leaf of the graph |
-| Optional inspect_ai observability PRs (a `Model.compact()` event; a status code on errored model events) | [swarm-limits.md Not this design](swarm-limits.md#not-this-design) | Optional, alongside M1, not blocking | They relax the ledger's completeness rules; the ledger works without them |
+| Budget splits and the sweep example | [swarm-limits.md Budget splits as a sweep axis](swarm-limits.md#budget-splits-as-a-sweep-axis) | M1 | Budget split is one of the library's sweepable axes ([swarm.md Goals](swarm.md#goals)); small, and a leaf of the graph |
+| Optional ledger refinements (judging native compactions per call; a status code on errored model events) | [swarm-limits.md Not this design](swarm-limits.md#not-this-design) | Optional, alongside M1, not blocking | They relax the ledger's completeness rules; the ledger works without them |
 | Record and `first` | [swarm-scoring.md](swarm-scoring.md#what-the-swarm-records) | M1 | M1's answer and the record scorers read |
 | Per-member sandboxes, `member(sandbox=, visible_sandboxes=)` | [Lean Rec. 1](swarm-lean-open-problems.md#1-m2-per-member-sandboxes-as-an-opt-in-member-field) | M2 | Needed by the external port; internal first use runs on the shared default (decision: Ransom, 2026-10-07) |
 | Agent-raised custom limit ends only the member | [Lean Rec. 2](swarm-lean-open-problems.md#2-m2-an-agent-raised-custom-limit-ends-only-the-member) | M2 | Needed by the external port; until then such an error ends the sample loudly, as it does for any agent today, rather than producing a wrong result |
@@ -135,7 +135,7 @@ flowchart LR
   M1_7 --> M1_13[M1-13 README for internal users]
   M1_8 --> M1_13
   M1_9 --> M1_13
-  AI3[AI-3 compact event, optional]
+  AI3[AI-3 per-call compaction judgement, optional]
   AI4[AI-4 errored-event status, optional]
   AI7[AI-7 store-event switch] --> M1_14[M1-14 store events off in the swarm]
   M1_4 --> M1_14
@@ -167,14 +167,14 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 - Depends on: nothing.
 - Implements: [swarm.md Members](swarm.md#members) ("Per-member tool state") and [open question 2](swarm.md#open-questions) (decision: Ransom, 2026-10-09); swarm-api.md implementation plan step 1's second pull request.
 
-**AI-3 (optional). An event from `Model.compact()` at invocation.** Lets the ledger judge native compaction per call instead of treating every run whose swarm generated with a native-compaction provider as a lower bound.
-- Files and tests: inspect_ai's model and event modules; to be scoped when proposed.
+**AI-3 (optional). Judging native compactions per call.** Inspect already writes a model event for each native compaction it dispatches; judging those events per call would let the ledger stop treating every run whose swarm used a native-compaction provider as a lower bound.
+- Files and tests: the ledger in inspect_swarm, and inspect_ai's model events if per-call judgement needs more from them; to be scoped when proposed.
 - Depends on: nothing. Nothing in M1 depends on it.
 - Implements: the "Judging native compactions per call" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design). The question is undecided; this plan carries it as optional.
 
 **AI-4 (optional). A status code on errored model events.** Lets the ledger count a verified pre-inference rejection (an HTTP 429) as zero spend instead of unknown.
 - Depends on: nothing. Nothing in M1 depends on it.
-- Implements: the same open question; undecided.
+- Implements: the "Errored model events keep no status code" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design); undecided.
 
 **AI-7. The store-event switch.** A context-scoped switch, a `ContextVar` with a context manager to enter it, that `track_store_changes()` and the checkpointing span (`SpanRotationScope`, when it snapshots the store for a span) read when a span is entered: spans entered inside it take no snapshots and log no `StoreEvent`, and spans entered before it diff as usual. The switch is `suspend_store_events()`, private (not exported from `inspect_ai.util`): inspect_swarm imports it from `inspect_ai.util._store`. It changes nothing outside the switch, and leaves the raising-span path and meridianlabs-ai/inspect_ai#589's general fix to their own pull requests ([swarm.md Not this design](swarm.md#not-this-design)).
 - Files: `src/inspect_ai/log/_transcript.py`, `src/inspect_ai/util/_span.py`, `src/inspect_ai/util/_store.py`.
@@ -229,7 +229,7 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 **M1-7. Exhaustion and the final step.** The synchronous `finally` that writes the ledger and the output on every exit path, including cancellation from outside; the guarantee that the ledger and the provisional answer survive a sample limit; the final meter around finalisation and the provisional answer; an `ended_by` field on the ledger, what from outside ended the swarm, beside `stop_reason` (decision: Ransom, 2026-10-19); and the runtime strips the swarm's own leaves from foreign errors as the wrapper does. Recovery from the swarm's own caps (the cap node begins the stop and the member wrapper records `swarm_cap`, `src/inspect_swarm/_member.py`, `run_member()`) and propagation with the swarm's own errors removed from mixed groups (`classify_errors()`, in the wrapper and for the controller's `run` in `src/inspect_swarm/_controller/_control.py`) are M1-4's.
 - Files: `src/inspect_swarm/_controller/_control.py`, `src/inspect_swarm/_ledger.py`, `src/inspect_swarm/_member.py`.
 - Tests: the exhaustion cases of `tests/test_swarm_limits.py`, including that a sample time limit leaves the ledger and the provisional answer written.
-- Depends on: M1-5 (the finalisation it wraps) and M1-6 (the ledger its tests check). This runs swarm-limits.md's steps 3 and 4 in the other order, so that step 3's test of the ledger surviving a sample limit lands with it.
+- Depends on: M1-5 (the finalisation it wraps) and M1-6 (the ledger its tests check), so that the test of the ledger surviving a sample limit lands with the exhaustion work.
 - Implements: [swarm-limits.md](swarm-limits.md): [Exhaustion and errors](swarm-limits.md#exhaustion-and-errors), [The final step](swarm-limits.md#the-final-step).
 
 **M1-8. Splits and the sweep example.** Share nodes and validation for `split` (`"pool"`, `"equal"`, weights), a member stopped by its share ending `share`, and a task example showing the sweeps, `examples/budget_sweep.py`, which `docs/budget.qmd` links.
@@ -493,7 +493,7 @@ Unordered; each line is an item that may be done in any order or in part (decisi
 
 **`baseline()` in M2 without the contract.** It could stand alone: without a result spec it is M1's swarm of one under a name. It is not worth an M2 pull request, because the swarm of one needs no helper.
 
-**One pull request per deep-dive step, in each deep dive's own order.** Simpler to trace, but the deep dives already pair swarm-api.md step 4 with swarm-limits.md step 2 (members are started through the wrapper, and the stopping tests run through `swarm()`), and swarm-limits.md step 3's tests check step 4's ledger. M1-4 and M1-7 follow those dependencies.
+**One pull request per deep-dive step, in each deep dive's own order.** Simpler to trace, but the deep dives' steps depend on each other: members are started through the member wrapper, the stopping tests run through `swarm()`, and the exhaustion tests check the ledger. M1-4 and M1-7 follow those dependencies.
 
 ## Compatibility and migration
 
