@@ -189,8 +189,9 @@ def _check_version(text: str, where: str) -> None:
 # A shell function for the scripts that make or remove a temporary directory: prints
 # ${TMPDIR:-/tmp}, or else /tmp, resolved, whichever does not lie inside the directory
 # $1 (empty for none), so that the seed never stages, and the final write never writes,
-# its own temporary files, and is owned by root or the user running it and writable by
-# no other user unless sticky, so that no other user can move what it holds.
+# its own temporary files, and is one the user running it can write in, which it and
+# every directory above it are owned by root or that user and writable by no other user
+# unless sticky, so that no other user can move what it holds.
 _SCRATCH_ROOT = r"""
 scratch_root() {
   p=
@@ -198,12 +199,20 @@ scratch_root() {
   for d in "${TMPDIR:-/tmp}" /tmp; do
     r=$(cd "$d" 2>/dev/null && pwd -P) || continue
     if [ -n "$p" ]; then case $r/ in "${p%/}"/*) continue ;; esac; fi
-    [ -n "$(find "$r" -prune \( -user 0 -o -user "$(id -u)" \) \
-      \( -perm -1000 -o ! \( -perm -0020 -o -perm -0002 \) \) -print)" ] || continue
+    [ -w "$r" ] && [ -x "$r" ] || continue
+    sa=$r
+    while :; do
+      [ -n "$(find "$sa" -prune \( -user 0 -o -user "$(id -u)" \) \
+        \( -perm -1000 -o ! \( -perm -0020 -o -perm -0002 \) \) -print)" ] || continue 2
+      [ "$sa" != / ] || break
+      sa=$(dirname -- "$sa")
+    done
     echo "$r"; return 0
   done
   return 1
 }
+# why scratch_root found no directory
+no_scratch="TMPDIR and /tmp are each missing, inside the task's directory, not writable by this user, or a directory that another user can change (it or one above it)"
 """
 
 # A shell function for the scripts that check a repository the channel uses, run in
@@ -213,25 +222,32 @@ scratch_root() {
 # routes a push is refused at the start rather than reproduced.
 _UNSUPPORTED = r"""
 unsupported() {
-  gd=$(git rev-parse --absolute-git-dir) || { echo "a git directory git cannot read"; return 0; }
+  git rev-parse --absolute-git-dir > /dev/null || { echo "a git directory git cannot read"; return 0; }
   if [ "$(git config --type=bool core.sparseCheckout)" = true ] || [ "$(git config --type=bool index.sparse)" = true ]; then
     echo "a sparse checkout or sparse index (core.sparseCheckout or index.sparse)"
-  elif [ "$(git config --type=bool core.splitIndex)" = true ] || ls "$gd" | grep -q '^sharedindex\.'; then
-    echo "a split index (core.splitIndex, or sharedindex files in the git directory)"
+  elif git config --get-all core.worktree > /dev/null; then
+    echo "a working tree elsewhere (core.worktree)"
+  elif [ -n "$(git for-each-ref --count=1 refs/replace/)" ]; then
+    echo "replacement objects (refs/replace/)"
   elif [ "$(git config --type=bool extensions.worktreeConfig)" = true ]; then
     echo "worktree-scoped configuration (extensions.worktreeConfig)"
   elif git config --name-only --get-regexp '^includeif\.' > /dev/null; then
     echo "conditional includes (includeIf)"
   elif git config --get-all core.fsmonitor > /dev/null; then
     echo "a file system monitor (core.fsmonitor)"
+  # the index is read only once no file system monitor can run
+  elif [ "$(git config --type=bool core.splitIndex)" = true ] || [ -n "$(git rev-parse --shared-index-path)" ]; then
+    echo "a split index (core.splitIndex, or an index split with update-index --split-index)"
+  elif git ls-files -t | grep -q '^S '; then
+    echo "skip-worktree entries in the index (update-index --skip-worktree)"
   elif git config --get-all remote.origin.pushurl > /dev/null; then
     echo "a push URL for origin (remote.origin.pushurl)"
   elif git config --get-all remote.pushDefault > /dev/null \
     || git config --name-only --get-regexp '^branch\..*\.pushremote$' > /dev/null; then
     echo "a default push remote (remote.pushDefault or branch.<name>.pushRemote)"
   elif git config --get-all remote.origin.fetch \
-    | grep -qvx '+refs/heads/\([^:]*\):refs/remotes/origin/\1'; then
-    echo "an origin fetch refspec that maps a branch to another name (one other than +refs/heads/<name>:refs/remotes/origin/<name>)"
+    | grep -qvx '+\{0,1\}refs/heads/\([^:]*\):refs/remotes/origin/\1'; then
+    echo "an origin fetch refspec that maps a branch to another name (one other than [+]refs/heads/<name>:refs/remotes/origin/<name>)"
   fi
 }
 """
@@ -287,7 +303,7 @@ elif top=$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null); then
   refuse "lies inside the git repository at $top but is not its top level"
 fi
 [ "$probe" = "$path" ] || { echo absent; exit 0; }
-root=$(scratch_root "$path") || refuse "has no temporary directory outside it: TMPDIR and /tmp lie inside it"
+root=$(scratch_root "$path") || refuse "has no temporary directory: $no_scratch"
 cd "$path" || exit 1
 # the physical path, trailing line breaks included
 here=$(pwd -P && echo x) || exit 1
@@ -325,7 +341,6 @@ export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_INDEX_FILE="$tmp/index" GIT_WORK_
 # the commands that read or write the index run no hook and no file system monitor,
 # whatever else is configured: a command-line setting outranks every other
 stage() { git -c core.hooksPath=/dev/null -c core.fsmonitor= "$@"; }
-if [ -n "$base" ] && [ ! -f "$GIT_INDEX_FILE" ]; then stage read-tree "$base" || exit 1; fi
 stage add -A || exit 1
 tree=$(stage write-tree) || exit 1
 if [ -n "$base" ] && [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
@@ -364,59 +379,68 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
         )
         hub_dir = root / "hub.git"
         await _host_git(hub_dir, "config", "gc.auto", "0")
-        name = _scratch_name()
-        try:
-            result = await _sh(
-                sandbox,
-                _SEED,
-                _shell_path(path),
-                _SEED_MESSAGE,
-                name,
-                env=_SWARM_IDENT,
-            )
-            if result.returncode == _REFUSED:
-                raise RuntimeError(f"{where} {_message(result)}.")
-            fields = _fields(result.stdout)
-            tmp = fields.get("tmp")
-            if not result.success:
-                raise RuntimeError(
-                    f"{where} could not seed the hub: {_message(result)}"
+        # as the sandbox's default user and from its default directory, whatever
+        # identity the caller runs under, as the push's check of the task history does
+        with framework_sandbox_operation():
+            name = _scratch_name()
+            try:
+                result = await _sh(
+                    sandbox,
+                    _SEED,
+                    _shell_path(path),
+                    _SEED_MESSAGE,
+                    name,
+                    env=_SWARM_IDENT,
                 )
-            if _lines(result.stdout) == ["absent"]:
-                empty = (await _host_git(hub_dir, "mktree", input=b"")).decode().strip()
-                seed = (
-                    (
-                        await _host_git(
-                            hub_dir,
-                            "commit-tree",
-                            empty,
-                            "-m",
-                            _SEED_MESSAGE,
-                            env=_SWARM_IDENT,
-                        )
+                if result.returncode == _REFUSED:
+                    raise RuntimeError(f"{where} {_message(result)}.")
+                fields = _fields(result.stdout)
+                tmp = fields.get("tmp")
+                if not result.success:
+                    raise RuntimeError(
+                        f"{where} could not seed the hub: {_message(result)}"
                     )
-                    .decode()
-                    .strip()
-                )
-                return Hub(root, branch, None, seed, sandbox, path)
-            base = fields.get("base") or None
-            seed = fields.get("seed", "")
-            if not all(_SHA1.fullmatch(c) for c in (seed, base or seed)):
-                raise RuntimeError(
-                    f"{where} holds a repository whose object format is not SHA-1, which the git channel does not support."
-                )
-            if not _NUMBER.fullmatch(fields.get("size", "")):
-                raise RuntimeError(f"{where} could not seed the hub: {result.stdout}")
-            size = int(fields["size"])
-            if size > SandboxEnvironmentLimits.MAX_READ_FILE_SIZE:
-                raise RuntimeError(
-                    f"{where}: its base and seed transfer to the host as {size} bytes, over the sandbox's file-read limit of {SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR}."
-                )
-            if not tmp:
-                raise RuntimeError(f"{where} could not seed the hub: {result.stdout}")
-            pack = await sandbox.read_file(f"{tmp}/seed.pack", text=False)
-        finally:
-            await _remove(sandbox, None, name, outside=_shell_path(path))
+                if _lines(result.stdout) == ["absent"]:
+                    empty = (
+                        (await _host_git(hub_dir, "mktree", input=b"")).decode().strip()
+                    )
+                    seed = (
+                        (
+                            await _host_git(
+                                hub_dir,
+                                "commit-tree",
+                                empty,
+                                "-m",
+                                _SEED_MESSAGE,
+                                env=_SWARM_IDENT,
+                            )
+                        )
+                        .decode()
+                        .strip()
+                    )
+                    return Hub(root, branch, None, seed, sandbox, path)
+                base = fields.get("base") or None
+                seed = fields.get("seed", "")
+                if not all(_SHA1.fullmatch(c) for c in (seed, base or seed)):
+                    raise RuntimeError(
+                        f"{where} holds a repository whose object format is not SHA-1, which the git channel does not support."
+                    )
+                if not _NUMBER.fullmatch(fields.get("size", "")):
+                    raise RuntimeError(
+                        f"{where} could not seed the hub: {result.stdout}"
+                    )
+                size = int(fields["size"])
+                if size > SandboxEnvironmentLimits.MAX_READ_FILE_SIZE:
+                    raise RuntimeError(
+                        f"{where}: its base and seed transfer to the host as {size} bytes, over the sandbox's file-read limit of {SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR}."
+                    )
+                if not tmp:
+                    raise RuntimeError(
+                        f"{where} could not seed the hub: {result.stdout}"
+                    )
+                pack = await sandbox.read_file(f"{tmp}/seed.pack", text=False)
+            finally:
+                await _remove(sandbox, None, name, outside=_shell_path(path))
         if base is not None:
             (hub_dir / "shallow").write_text(f"{base}\n")
         quarantine = await _quarantine(root, pack, strict=False)
@@ -476,7 +500,7 @@ refuse() { echo "$1"; exit 3; }
 if [ -n "$source" ]; then
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
-    root=$(scratch_root "") || { echo "no temporary directory: neither TMPDIR nor /tmp exists"; exit 1; }
+    root=$(scratch_root "") || { echo "no temporary directory: $no_scratch"; exit 1; }
     tmp=$root/$7
     mkdir -m 700 "$tmp" || exit 1
     # The task's repository may belong to another user. Trust it for this clone alone,
@@ -695,8 +719,11 @@ printf '%s\n' "$updates" | git update-ref --no-deref --stdin || exit 1
 
 # Brings every hub branch into the clone as `origin/<branch>`, with the objects it
 # lacks, and removes every other `origin/*` ref. Raises ToolError when the clone lacks
-# the base, its objects or the history after it, or the transfer fails.
+# the base, its objects or the history after it, or the transfer fails, and ValueError
+# given no branches.
 async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
+    if not tips:
+        raise ValueError("git channel: a fetch needs the hub's branches; it got none.")
     wants = sorted(set(tips.values()))
     probe = await _tool_sh(
         target,
@@ -808,7 +835,7 @@ _PUSH_PACK = (
     _SCRATCH_ROOT
     + r"""
 set -u
-root=$(scratch_root "") || { echo "no temporary directory: neither TMPDIR nor /tmp exists"; exit 1; }
+root=$(scratch_root "") || { echo "no temporary directory: $no_scratch"; exit 1; }
 tmp=$root/$1 tip=$2
 mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
@@ -1061,9 +1088,10 @@ xargs -0 sh -c "$GONE" sh < "$tmp/deleted" || exit 1
 
 # Checks that each path given, which the result deletes, is gone from the working tree
 # in the current directory: walks down to it, never through a symbolic link, and fails
-# on a directory it cannot search, on the entry itself, or on a directory there that is
-# not one the result has. An ancestor that is absent, a file or a symbolic link means
-# the entry is gone. $RESULT is the result.
+# on a directory it cannot search, on the entry itself, on a directory there that is
+# not one the result has, or on a symbolic link above it that is not one the result
+# has. An ancestor that is absent, a file or such a link means the entry is gone.
+# $RESULT is the result.
 _GONE = r"""
 for p; do
   dir=. rest=$p
@@ -1077,6 +1105,11 @@ for p; do
       *) entry=$dir/$rest rest= ;;
     esac
     if [ -n "$rest" ]; then
+      if [ -L "$entry" ] \
+        && [ "$(git --literal-pathspecs ls-tree "$RESULT" -- "${entry#./}" | cut -c1-7)" != "120000 " ]; then
+        echo "could not remove $p, which the result deletes: ${entry#./} is a symbolic link the result does not have" >&2
+        exit 1
+      fi
       if [ -L "$entry" ] || [ ! -d "$entry" ]; then break; fi
       dir=$entry
       continue
@@ -1094,9 +1127,8 @@ for p; do
 done
 """
 
-# The search path of the final write in a sandbox other than the local one, whose
-# default user may differ from its members: the standard system directories, never one
-# from the image's own search path.
+# The search path of the final write in a sandbox other than the local one: the
+# standard system directories, never one from the image's own search path.
 _TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # the attributes that make git convert a file's content as it writes it
@@ -1117,8 +1149,10 @@ _QUOTED_PATTERN = re.compile(rb'"(?:[^"\\]|\\.)*"')
 # Writes the paths that differ between the seed and `result` into the task's directory
 # in the sample's default sandbox, as its default user, leaving everything else there
 # as it was. Protected from cancellation and bounded by `timeout` instead, its cleanup
-# included: a write cut short for any reason has failed, and raises RuntimeError. The
-# bound ends the call; a sandbox command it ran may still be running then.
+# included: a write cut short for any reason has failed, and raises RuntimeError, while
+# a cleanup cut short leaves its temporary directory behind and fails nothing. The
+# bound ends the call, once the sandbox provider has returned from the command it was
+# running; that command may still be running then.
 async def final_write(hub: Hub, result: str, timeout: float) -> None:
     if result == hub.seed:
         return
@@ -1126,11 +1160,14 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
     # the path may have changed since the seed
     _check_local_path(hub.sandbox, hub.path, where)
     name = _scratch_name()
+    # in a sandbox other than the local one, whose default user may differ from its
+    # members, every command runs from the standard system directories
+    env = {} if _is_local(hub.sandbox) else {"PATH": _TRUSTED_PATH}
     deadline = anyio.current_time() + timeout
     with anyio.CancelScope(shield=True):
         try:
             with anyio.fail_after(timeout):
-                await _final_write(hub, result, name)
+                await _final_write(hub, result, name, env)
         except TimeoutError as ex:
             raise RuntimeError(
                 f"{where} did not finish within {timeout:g} seconds."
@@ -1141,11 +1178,16 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
             left = deadline - anyio.current_time()
             if left > 0:
                 await _remove(
-                    hub.sandbox, None, name, within=left, outside=_shell_path(hub.path)
+                    hub.sandbox,
+                    None,
+                    name,
+                    within=left,
+                    outside=_shell_path(hub.path),
+                    env=env,
                 )
 
 
-async def _final_write(hub: Hub, result: str, name: str) -> None:
+async def _final_write(hub: Hub, result: str, name: str, env: dict[str, str]) -> None:
     sandbox = hub.sandbox
     seed_tree, result_tree = (
         (
@@ -1178,16 +1220,18 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
     )
     attributes = await _result_attributes(hub, result)
     made = await _scratch(
-        sandbox, None, name, timeout=_remaining(), outside=_shell_path(hub.path)
+        sandbox,
+        None,
+        name,
+        timeout=_remaining(),
+        outside=_shell_path(hub.path),
+        env=env,
     )
     if not made.success:
         raise RuntimeError(_message(made))
     tmp = made.stdout.strip()
     await sandbox.write_file(f"{tmp}/result.pack", pack)
     await sandbox.write_file(f"{tmp}/attributes", attributes)
-    env = {"GONE": _GONE}
-    if not _is_local(sandbox):
-        env["PATH"] = _TRUSTED_PATH
     written = await _sh(
         sandbox,
         _FINAL,
@@ -1196,44 +1240,44 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
         seed_tree,
         result_tree,
         "1" if hub.base else "0",
-        env=env,
+        env={**env, "GONE": _GONE},
         timeout=_remaining(),
     )
     if not written.success:
         raise RuntimeError(_message(written))
 
 
-# Raises RuntimeError when the result deletes a path and has another that differs from
-# it only in letter case: on a file system that ignores case, the two name one entry.
+# Raises RuntimeError when the result has a path the seed does not that differs only in
+# letter case from another path the seed or the result has: on a file system that
+# ignores case, the two name one entry.
 async def _check_case_renames(hub: Hub, result: str) -> None:
-    deleted = await _host_git(
-        hub.git_dir,
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        "--no-renames",
-        "--diff-filter=D",
-        hub.seed,
-        result,
-        bounded=False,
-    )
-    if not deleted:
-        return
-    kept = await _host_git(
-        hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", result, bounded=False
-    )
-    folded = {
-        name.decode(errors="surrogateescape").casefold(): name
-        for name in kept.split(b"\0")
-        if name
-    }
-    for name in deleted.split(b"\0"):
-        other = folded.get(name.decode(errors="surrogateescape").casefold())
-        if name and other is not None:
+    seed, kept = [await _tree_paths(hub, tree) for tree in (hub.seed, result)]
+    folded: dict[str, list[str]] = {}
+    for name in sorted(seed | kept):
+        folded.setdefault(name.casefold(), []).append(name)
+    for name in sorted(kept - seed):
+        other = next((o for o in folded[name.casefold()] if o != name), None)
+        if other is None:
+            continue
+        old = other.encode(errors="surrogateescape").decode(errors="replace")
+        new = name.encode(errors="surrogateescape").decode(errors="replace")
+        if other in kept:
             raise RuntimeError(
-                f"the result renames {name.decode(errors='replace')!r} to {other.decode(errors='replace')!r}, a change of letter case only, which the final write does not support."
+                f"the result adds {new!r} beside {old!r}, which differs from it only in letter case, and the final write does not support that."
             )
+        raise RuntimeError(
+            f"the result renames {old!r} to {new!r}, a change of letter case only, which the final write does not support."
+        )
+
+
+# every path of `tree`, its directories included
+async def _tree_paths(hub: Hub, tree: str) -> set[str]:
+    names = await _host_git(
+        hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", tree, bounded=False
+    )
+    return {
+        name.decode(errors="surrogateescape") for name in names.split(b"\0") if name
+    }
 
 
 # The final write's `info/attributes`: every conversion attribute unspecified, then, for
@@ -1309,6 +1353,8 @@ async def _check_attribute_values(hub: Hub, result: str) -> None:
         content = await _host_git(
             hub.git_dir, "cat-file", "blob", fields[2].decode(), bounded=False
         )
+        # git skips a byte-order mark at the start of the file
+        content = content.removeprefix(b"\xef\xbb\xbf")
         for attribute in (
             a for line in content.split(b"\n") for a in _attributes(line)
         ):
@@ -1413,22 +1459,24 @@ def _scratch_name() -> str:
 
 
 # makes the temporary directory `name`, outside the directory `outside` if given, and
-# prints its path
+# prints its path, with `env` added to the environment
 async def _scratch(
     sandbox: SandboxEnvironment,
     user: str | None,
     name: str,
     timeout: int,
     outside: str = "",
+    env: dict[str, str] | None = None,
 ) -> ExecResult[str]:
     return await _sh(
         sandbox,
         _SCRATCH_ROOT
-        + 'r=$(scratch_root "$2") || { echo "no temporary directory outside $2"; exit 1; }\n'
+        + 'r=$(scratch_root "$2") || { echo "no temporary directory: $no_scratch"; exit 1; }\n'
         + 'mkdir -m 700 "$r/$1" && echo "$r/$1"',
         name,
         outside,
         user=user,
+        env=env,
         timeout=timeout,
     )
 
@@ -1443,8 +1491,8 @@ async def _mkscratch(
 
 
 # removes the temporary directory `name`, made outside the directory `outside` if
-# given and from the working directory `cwd`, best effort, within `within` seconds
-# whatever cancels the caller
+# given and from the working directory `cwd`, with `env` added to the environment, best
+# effort, within `within` seconds whatever cancels the caller
 async def _remove(
     sandbox: SandboxEnvironment,
     user: str | None,
@@ -1452,6 +1500,7 @@ async def _remove(
     within: float = _CLEANUP_TIMEOUT,
     outside: str = "",
     cwd: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> None:
     with anyio.move_on_after(within, shield=True):
         try:
@@ -1462,6 +1511,7 @@ async def _remove(
                 outside,
                 user=user,
                 cwd=cwd,
+                env=env,
                 timeout=max(1, math.ceil(within)),
             )
         except Exception:
