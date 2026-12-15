@@ -46,7 +46,7 @@ A swarm of one member with no channels is a single agent with the same accountin
 **Limits are soft stopping rules; arms are compared on realized cost.** Inspect checks limits before and after calls and reserves nothing for calls in flight, so any cap is overshot by the calls in flight. The design does not plan on making limits hard. Instead:
 - a ledger records what was actually spent, including descendants, finalisation and overshoot;
 - calls it cannot see (cancelled in flight, unpriced, native compaction) are marked unknown or unattributed, not zero;
-- the sample's token, cost, turn and message limits that the swarm meets are held and stop it in order ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held) has the conditions and what the swarm then raises); the sample's time and working limits cancel the swarm and can cut its stop short, so only the time cap keeps a reserve.
+- the sample's token, cost, turn and message limits that the swarm holds stop it in order ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held) has when a limit is held and what the swarm then raises); the sample's time and working limits cancel the swarm and can cut its stop short, so only the time cap keeps a reserve.
 ([Eval questions](swarm.md#eval-questions-and-the-experimental-design-they-imply), [Accounting](swarm.md#observer-evidence-accounting-and-metrics))
 
 **The task decides what a member's result is.** M1 adds no scorer: the task's own scorers score the swarm's answer or the environment it leaves, as after any agent. Per-member claims come after M2 (decision: Ransom, 2026-10-08; [scoring](swarm-scoring.md)).
