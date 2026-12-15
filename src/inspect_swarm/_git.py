@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -191,28 +192,33 @@ def _check_version(text: str, where: str) -> None:
 # $1 (empty for none), so that the seed never stages, and the final write never writes,
 # its own temporary files, and is one the user running it can write in, which it and
 # every directory above it are owned by root or that user and writable by no other user
-# unless sticky, so that no other user can move what it holds.
+# unless sticky, so that no other user can move what it holds. Fails, printing why each
+# was not used, when neither is.
 _SCRATCH_ROOT = r"""
 scratch_root() {
-  p=
+  p= why=
   if [ -n "$1" ]; then p=$(cd "$1" 2>/dev/null && pwd -P) || p=; fi
   for d in "${TMPDIR:-/tmp}" /tmp; do
-    r=$(cd "$d" 2>/dev/null && pwd -P) || continue
-    if [ -n "$p" ]; then case $r/ in "${p%/}"/*) continue ;; esac; fi
-    [ -w "$r" ] && [ -x "$r" ] || continue
+    if ! r=$(cd "$d" 2>/dev/null && pwd -P); then why="$why; $d is not a directory"; continue; fi
+    if [ -n "$p" ]; then
+      case $r/ in "${p%/}"/*) why="$why; $r lies inside the task's directory"; continue ;; esac
+    fi
+    if ! [ -w "$r" ] || ! [ -x "$r" ]; then why="$why; this user cannot write in $r"; continue; fi
     sa=$r
     while :; do
-      [ -n "$(find "$sa" -prune \( -user 0 -o -user "$(id -u)" \) \
-        \( -perm -1000 -o ! \( -perm -0020 -o -perm -0002 \) \) -print)" ] || continue 2
+      if [ -z "$(find "$sa" -prune \( -user 0 -o -user "$(id -u)" \) \
+        \( -perm -1000 -o ! \( -perm -0020 -o -perm -0002 \) \) -print)" ]; then
+        why="$why; another user owns or can change $sa, which holds $r"
+        continue 2
+      fi
       [ "$sa" != / ] || break
       sa=$(dirname -- "$sa")
     done
     echo "$r"; return 0
   done
+  echo "${why#; }"
   return 1
 }
-# why scratch_root found no directory
-no_scratch="TMPDIR and /tmp are each missing, inside the task's directory, not writable by this user, or a directory that another user can change (it or one above it)"
 """
 
 # A shell function for the scripts that check a repository the channel uses, run in
@@ -229,6 +235,9 @@ unsupported() {
     echo "a working tree elsewhere (core.worktree)"
   elif [ -n "$(git for-each-ref --count=1 refs/replace/)" ]; then
     echo "replacement objects (refs/replace/)"
+  elif git config --get-all extensions.partialClone > /dev/null \
+    || git config --name-only --get-regexp '^remote\..*\.promisor$' > /dev/null; then
+    echo "a partial clone (extensions.partialClone or remote.<name>.promisor)"
   elif [ "$(git config --type=bool extensions.worktreeConfig)" = true ]; then
     echo "worktree-scoped configuration (extensions.worktreeConfig)"
   elif git config --name-only --get-regexp '^includeif\.' > /dev/null; then
@@ -271,8 +280,9 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
 # configuration honoured, its hooks and file system monitor not run), into a copy of
 # the index and a temporary object directory outside `path` that reads the repository's
 # objects; otherwise the files are staged as in a new repository. Refuses a repository
-# whose settings the channel does not support, or whose HEAD names no commit it holds,
-# and a `path` that resolves to a name with a line break. Packs the base and its whole tree, without its ancestors,
+# whose settings the channel does not support, that has a clean filter configured, or
+# whose HEAD names no commit it holds, and a `path` with a line break, as given or
+# resolved. Packs the base and its whole tree, without its ancestors,
 # and the seed's own objects. Prints `absent`, or the temporary directory, the base
 # (empty without one), the seed and the pack's size. Git refreshes the timestamp of a
 # repository object that staging would write again; it writes no file in `path`.
@@ -284,6 +294,9 @@ _SEED = (
 set -u
 path=$1
 refuse() { echo "$1"; exit 3; }
+line_break="resolves to a path with a line break, which the git channel does not support"
+case $path in *"
+"*) refuse "$line_break" ;; esac
 if [ -e "$path" ] || [ -L "$path" ]; then
   [ -d "$path" ] || refuse "is not a directory"
   probe=$path
@@ -303,19 +316,23 @@ elif top=$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null); then
   refuse "lies inside the git repository at $top but is not its top level"
 fi
 [ "$probe" = "$path" ] || { echo absent; exit 0; }
-root=$(scratch_root "$path") || refuse "has no temporary directory: $no_scratch"
+root=$(scratch_root "$path") || refuse "has no temporary directory: $root"
 cd "$path" || exit 1
 # the physical path, trailing line breaks included
 here=$(pwd -P && echo x) || exit 1
 here=${here%?x}
 case $here in *"
-"*) refuse "resolves to a path with a line break, which the git channel does not support" ;; esac
+"*) refuse "$line_break" ;; esac
 base=
 if [ $repo = 1 ]; then
   format=$(git --git-dir=.git rev-parse --show-object-format) || exit 1
   [ "$format" = sha1 ] || refuse "holds a repository whose object format is $format, and the git channel supports only SHA-1"
   setting=$(unsupported)
   [ -z "$setting" ] || refuse "holds a repository that uses $setting, which the git channel does not support"
+  # a clean filter, such as Git LFS's, can write its own files in the repository
+  if git config --name-only --get-regexp '^filter\..*\.(clean|process)$' > /dev/null; then
+    refuse "holds a repository with a clean filter configured (filter.<driver>.clean or .process, as Git LFS sets), which the git channel does not support"
+  fi
   if ! base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}'); then
     # an unborn branch has no commit; any other HEAD must name one
     base=
@@ -374,8 +391,25 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
     _check_local_path(sandbox, path, where)
     root = Path(tempfile.mkdtemp(prefix="inspect-swarm-hub-"))
     try:
+        if _is_local(sandbox):
+            # in the local sandbox the hub's files must not be among those it seeds from
+            task = os.path.realpath(
+                os.path.join(
+                    sandbox.as_type(LocalSandboxEnvironment).directory.name, path
+                )
+            )
+            if _inside(os.path.realpath(root), task):
+                raise RuntimeError(
+                    f"{where}: the host's temporary directory {str(root)!r} lies inside it; set TMPDIR to a directory outside it."
+                )
         await _host_git(
-            None, "init", "-q", "--bare", "--template=", str(root / "hub.git")
+            None,
+            "init",
+            "-q",
+            "--bare",
+            "--template=",
+            "--object-format=sha1",
+            str(root / "hub.git"),
         )
         hub_dir = root / "hub.git"
         await _host_git(hub_dir, "config", "gc.auto", "0")
@@ -481,8 +515,8 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 # Makes a member's clone, as the member. In a shared sandbox (a source given) it is a
 # clone of `path`'s repository sharing its objects when there is a base, and otherwise a
 # new repository; in a member's own sandbox it is the repository already at the clone's
-# directory, which must use SHA-1 and hold the base, or a new one where there is neither
-# base nor repository. Refuses a clone whose settings the channel does not support. Then
+# directory, which must keep its git directory there, use SHA-1 and hold the base, or a
+# new one where there is neither base nor repository. Refuses a clone whose settings the channel does not support. Then
 # sets the member's identity as author and committer, `origin`'s URL, which does not
 # exist, and the standard mapping of its branches to `origin/*`; refuses a clone whose
 # configuration sends `origin` anywhere else or gives commits another identity, or that
@@ -500,7 +534,7 @@ refuse() { echo "$1"; exit 3; }
 if [ -n "$source" ]; then
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
-    root=$(scratch_root "") || { echo "no temporary directory: $no_scratch"; exit 1; }
+    root=$(scratch_root "") || { echo "no temporary directory: $root"; exit 1; }
     tmp=$root/$7
     mkdir -m 700 "$tmp" || exit 1
     # The task's repository may belong to another user. Trust it for this clone alone,
@@ -514,14 +548,17 @@ if [ -n "$source" ]; then
     fi
     git config --file "$tmp/config" --add safe.directory "$src" || exit 1
     git config --file "$tmp/config" --add safe.directory "$src/.git" || exit 1
-    GIT_CONFIG_GLOBAL=$tmp/config git clone -q --shared --no-checkout -- "$src" "$dir" || exit 1
+    GIT_CONFIG_GLOBAL=$tmp/config git clone -q --shared --no-checkout --origin origin -- "$src" "$dir" || exit 1
   else
     if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
       refuse "already exists and is not an empty directory"
     fi
     git init -q --object-format=sha1 "$dir" || exit 1
   fi
-elif [ -e "$dir/.git" ]; then
+elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
+  # the repository's own files lie in the clone's directory, never elsewhere
+  { [ -d "$dir/.git" ] && [ ! -L "$dir/.git" ] && [ ! -e "$dir/.git/commondir" ]; } \
+    || refuse "has a git repository whose files lie elsewhere (a .git that is a file or link, as a linked worktree or a separate git directory has), which the git channel does not support"
   format=$(git -C "$dir" rev-parse --show-object-format) || exit 1
   [ "$format" = sha1 ] || refuse "has a git repository whose object format is $format, and the git channel supports only SHA-1"
   if [ -n "$base" ]; then
@@ -557,12 +594,22 @@ fi
 )
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
-# `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has, and
-# refuses a clone where git resolves the upstream to another ref.
+# `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has.
+# Fails when git reports an error or warning, which it does without failing when it
+# cannot remove a file, and refuses a clone where the branch is a symbolic ref or git
+# resolves the upstream to another ref.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
-git checkout -q -f -B "$1" "$2" || exit 1
+if git symbolic-ref -q "refs/heads/$1" > /dev/null; then
+  echo "refs/heads/$1 is a symbolic ref, which the git channel does not support"
+  exit 3
+fi
+if ! errors=$(git checkout -q -f -B "$1" "$2" 2>&1 > /dev/null) \
+  || printf '%s\n' "$errors" | grep -Eq '^(warning|error|fatal): '; then
+  printf '%s\n' "$errors" >&2
+  exit 1
+fi
 git config --replace-all "branch.$1.remote" origin || exit 1
 git config --replace-all "branch.$1.merge" "refs/heads/$1" || exit 1
 upstream=$(git rev-parse -q --verify --symbolic-full-name "$1@{upstream}") || upstream=
@@ -835,7 +882,7 @@ _PUSH_PACK = (
     _SCRATCH_ROOT
     + r"""
 set -u
-root=$(scratch_root "") || { echo "no temporary directory: $no_scratch"; exit 1; }
+root=$(scratch_root "") || { echo "no temporary directory: $root"; exit 1; }
 tmp=$root/$1 tip=$2
 mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
@@ -973,6 +1020,7 @@ async def _check_task_history(
                 _HAS_COMMITS,
                 _shell_path(hub.path),
                 input="".join(f"{r}\n" for r in roots),
+                env=_trusted_env(hub.sandbox),
             ),
             "push",
         )
@@ -1048,8 +1096,9 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # its own and git's defaults (so no hook, filter or fsmonitor): sets the index to the
 # seed's tree, then resets index and working tree to the result's, which writes only
 # the paths that differ between them. A result file where `path` has a directory
-# replaces the directory, with whatever it holds. Fails when git reports any error or warning, which
-# it does without failing when it cannot remove a file or convert one, and when an entry
+# replaces the directory, with whatever it holds. Fails when git reports any error or
+# warning but one about a malformed attributes file, which it does without failing when
+# it cannot remove a file or convert one, and when an entry
 # the result deletes is still there or cannot be inspected; a directory is left there
 # only where the result has one. The attributes that convert a file's content are the
 # result's own, given in the git directory's `info/attributes`, which outranks any
@@ -1076,8 +1125,17 @@ fi
 git index-pack --stdin --fix-thin < "$tmp/result.pack" > /dev/null || exit 1
 mkdir -p "$path" || exit 1
 git read-tree "$seed" || exit 1
+# Git reports a malformed attributes file, in the result or only in path, without
+# failing; the git directory's own attributes outrank every such file, so those reports
+# alone do not fail the write.
 if ! git --work-tree="$path" read-tree --reset -u "$seed" "$result" 2> "$tmp/errors" \
-  || [ -s "$tmp/errors" ]; then
+  || grep -Evx \
+    -e '.+ is not a valid attribute name: .+:[0-9]+' \
+    -e '\[attr\].* not allowed: .+:[0-9]+' \
+    -e '(warning: )?Negative patterns are ignored in git attributes' \
+    -e "Use '\\\\!' for literal leading exclamation\." \
+    -e 'warning: ignoring overly (long attributes line|large gitattributes (file|blob)) .+' \
+    "$tmp/errors" > /dev/null; then
   cat "$tmp/errors" >&2
   exit 1
 fi
@@ -1127,9 +1185,15 @@ for p; do
 done
 """
 
-# The search path of the final write in a sandbox other than the local one: the
+# The search path of the commands whose work or answer the host relies on in a sandbox
+# other than the local one, whose default user may differ from its members: the
 # standard system directories, never one from the image's own search path.
 _TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _trusted_env(sandbox: SandboxEnvironment) -> dict[str, str]:
+    return {} if _is_local(sandbox) else {"PATH": _TRUSTED_PATH}
+
 
 # the attributes that make git convert a file's content as it writes it
 _CONVERSIONS = ("text", "eol", "crlf", "ident", "working-tree-encoding")
@@ -1160,11 +1224,11 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
     # the path may have changed since the seed
     _check_local_path(hub.sandbox, hub.path, where)
     name = _scratch_name()
-    # in a sandbox other than the local one, whose default user may differ from its
-    # members, every command runs from the standard system directories
-    env = {} if _is_local(hub.sandbox) else {"PATH": _TRUSTED_PATH}
+    env = _trusted_env(hub.sandbox)
     deadline = anyio.current_time() + timeout
-    with anyio.CancelScope(shield=True):
+    # as the sandbox's default user and from its default directory, as the seed was
+    # made, whatever identity the caller runs under
+    with framework_sandbox_operation(), anyio.CancelScope(shield=True):
         try:
             with anyio.fail_after(timeout):
                 await _final_write(hub, result, name, env)
@@ -1248,26 +1312,31 @@ async def _final_write(hub: Hub, result: str, name: str, env: dict[str, str]) ->
 
 
 # Raises RuntimeError when the result has a path the seed does not that differs only in
-# letter case from another path the seed or the result has: on a file system that
-# ignores case, the two name one entry.
+# letter case or Unicode normalization from another path the seed or the result has:
+# on a file system that ignores those, as macOS's usually does, the two name one entry.
 async def _check_case_renames(hub: Hub, result: str) -> None:
     seed, kept = [await _tree_paths(hub, tree) for tree in (hub.seed, result)]
     folded: dict[str, list[str]] = {}
     for name in sorted(seed | kept):
-        folded.setdefault(name.casefold(), []).append(name)
+        folded.setdefault(_folded(name), []).append(name)
     for name in sorted(kept - seed):
-        other = next((o for o in folded[name.casefold()] if o != name), None)
+        other = next((o for o in folded[_folded(name)] if o != name), None)
         if other is None:
             continue
         old = other.encode(errors="surrogateescape").decode(errors="replace")
         new = name.encode(errors="surrogateescape").decode(errors="replace")
         if other in kept:
             raise RuntimeError(
-                f"the result adds {new!r} beside {old!r}, which differs from it only in letter case, and the final write does not support that."
+                f"the result adds {new!r} beside {old!r}, which differs from it only in letter case or Unicode normalization, and the final write does not support that."
             )
         raise RuntimeError(
-            f"the result renames {old!r} to {new!r}, a change of letter case only, which the final write does not support."
+            f"the result renames {old!r} to {new!r}, a change of letter case or Unicode normalization only, which the final write does not support."
         )
+
+
+# a path as a file system that ignores letter case and Unicode normalization sees it
+def _folded(name: str) -> str:
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
 # every path of `tree`, its directories included
@@ -1471,7 +1540,7 @@ async def _scratch(
     return await _sh(
         sandbox,
         _SCRATCH_ROOT
-        + 'r=$(scratch_root "$2") || { echo "no temporary directory: $no_scratch"; exit 1; }\n'
+        + 'r=$(scratch_root "$2") || { echo "no temporary directory: $r"; exit 1; }\n'
         + 'mkdir -m 700 "$r/$1" && echo "$r/$1"',
         name,
         outside,
