@@ -152,7 +152,7 @@ This is an analysis, so its "design" is the answer to the task's questions: whet
 
 Gains, in M1:
 
-- **An orderly stop.** Once a check that finds the pool's limit reached raises, the swarm's stop closes every member's lever: members stop at their next call, and in-flight calls get the grace period to finish and be recorded, instead of the sample limit cancelling 31 members' calls mid-flight ([swarm-limits.md Stopping](swarm-limits.md#stopping), with its exceptions).
+- **An orderly stop.** Once a check that finds the pool's limit reached raises, the swarm's stop closes every member's lever: members are refused at their next call checked against it ([swarm-limits.md Swarm nodes](swarm-limits.md#swarm-nodes), the lever), and in-flight calls get the grace period to finish and be recorded, instead of the sample limit cancelling 31 members' calls mid-flight ([swarm-limits.md Stopping](swarm-limits.md#stopping), with its exceptions).
 - **A ledger.** Realized cost per member, including its subagents and compaction, with flags that say when totals are lower bounds ([The ledger](swarm-limits.md#the-ledger)). Today they have only the sample total. For a \$1,600 sample, "which members spent the money" is the first question after "did anyone prove it".
 - **Stop reasons and statuses.** Why the swarm stopped and how each member ended, rather than inferring it from the transcript.
 - **A swarm-of-one baseline with the same accounting**, `swarm(members=agent, channels=[])`, for their \$50 single-agent arm ([swarm-scoring.md Comparisons in M1](swarm-scoring.md#baselines-a-swarm-of-one)).
