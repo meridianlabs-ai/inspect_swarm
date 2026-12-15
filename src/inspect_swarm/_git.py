@@ -384,12 +384,15 @@ set -- -c core.hooksPath=/dev/null -c core.fsmonitor=
 # unless the repository has git refuse what it would otherwise warn about.
 [ "$(git config --type=bool core.safecrlf 2> /dev/null)" = true ] || set -- "$@" -c core.safecrlf=false
 # A clean filter, such as Git LFS's, can write files of its own, in the repository or
-# elsewhere: each one configured is turned off and required, so that staging fails on a
-# file git would pass through it, and on no other.
+# elsewhere: each one configured with a command is turned off and required, so that
+# staging fails on a file git would pass through it, and on no other.
 filters=$(git config --name-only --get-regexp '^filter\..*\.(clean|process)$' | sed 's/^filter\.\(.*\)\.[^.]*$/\1/' | sort -u)
 export no_filter= filter_required=true
 while IFS= read -r f; do
-  [ -z "$f" ] || set -- "$@" --config-env="filter.$f.clean=no_filter" \
+  [ -n "$f" ] || continue
+  # git runs no driver whose commands are empty
+  [ -n "$(git config --get "filter.$f.clean")$(git config --get "filter.$f.process")" ] || continue
+  set -- "$@" --config-env="filter.$f.clean=no_filter" \
     --config-env="filter.$f.process=no_filter" --config-env="filter.$f.required=filter_required"
 done <<EOF
 $filters
@@ -602,7 +605,8 @@ if [ -n "$source" ]; then
     fi
     git config --file "$tmp/config" --add safe.directory "$src" || exit 1
     git config --file "$tmp/config" --add safe.directory "$src/.git" || exit 1
-    GIT_CONFIG_GLOBAL=$tmp/config git clone -q --shared --no-checkout --origin origin -- "$src" "$dir" || exit 1
+    # the clone writes its refs running no hook, as every later ref write does
+    GIT_CONFIG_GLOBAL=$tmp/config git -c core.hooksPath=/dev/null clone -q --shared --no-checkout --origin origin -- "$src" "$dir" || exit 1
   else
     if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
       refuse "already exists and is not an empty directory"
@@ -657,15 +661,18 @@ fi
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
 # `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has.
-# Runs no checkout hook, reads every file whose size, times or identity changed since
-# git recorded them, and fails when git reports an error or warning, which it does
-# without failing when it cannot remove a file. Refuses a clone where the branch is a
+# Writes every tracked file again, as committed and with its executable bit, whatever
+# the index recorded of the file before: the index's entries are kept and their file
+# data cleared. Runs no checkout hook and no smudge filter, so a file such as a Git LFS
+# pointer is written as committed, and fails when git reports an error or warning,
+# which it does without failing when it cannot remove a file. Refuses a clone where the branch is a
 # symbolic ref, or where another branch's name, or a directory of it, differs from the
 # branch's, or a directory of it, only in letter case, or where git resolves the
 # upstream to another ref.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
+branch=$1 seed=$2
 if git symbolic-ref -q "refs/heads/$1" > /dev/null; then
   echo "refs/heads/$1 is a symbolic ref, which the git channel does not support"
   exit 3
@@ -680,19 +687,28 @@ if [ -n "$other" ]; then
   echo "$other and refs/heads/$1 have a name or directory that differs only in letter case, which the git channel does not support"
   exit 3
 fi
-# the image's checkout hooks do not run on the seed, and a file whose times changed is
-# read again, whatever the clone's settings say to trust
-if ! errors=$(git -c core.hooksPath=/dev/null -c core.trustctime=true -c core.checkStat=default \
-  checkout -q -f -B "$1" "$2" 2>&1 > /dev/null) \
+# no recorded size, time or mode makes git keep a file as it is
+git ls-files -s -z | git update-index -z --index-info || exit 1
+# the image's checkout hooks and smudge filters do not run on the seed
+set -- -c core.hooksPath=/dev/null
+filters=$(git config --name-only --get-regexp '^filter\..*\.(smudge|process)$' | sed 's/^filter\.\(.*\)\.[^.]*$/\1/' | sort -u)
+export no_filter= filter_optional=false
+while IFS= read -r f; do
+  [ -z "$f" ] || set -- "$@" --config-env="filter.$f.smudge=no_filter" \
+    --config-env="filter.$f.process=no_filter" --config-env="filter.$f.required=filter_optional"
+done <<EOF
+$filters
+EOF
+if ! errors=$(git "$@" checkout -q -f -B "$branch" "$seed" 2>&1 > /dev/null) \
   || printf '%s\n' "$errors" | grep -Eq '^(warning|error|fatal): '; then
   printf '%s\n' "$errors" >&2
   exit 1
 fi
-git config --replace-all "branch.$1.remote" origin || exit 1
-git config --replace-all "branch.$1.merge" "refs/heads/$1" || exit 1
-upstream=$(git rev-parse -q --verify --symbolic-full-name "$1@{upstream}") || upstream=
-if [ "$upstream" != "refs/remotes/origin/$1" ]; then
-  echo "git resolves the branch's upstream to ${upstream:-no ref}, not refs/remotes/origin/$1"
+git config --replace-all "branch.$branch.remote" origin || exit 1
+git config --replace-all "branch.$branch.merge" "refs/heads/$branch" || exit 1
+upstream=$(git rev-parse -q --verify --symbolic-full-name "$branch@{upstream}") || upstream=
+if [ "$upstream" != "refs/remotes/origin/$branch" ]; then
+  echo "git resolves the branch's upstream to ${upstream:-no ref}, not refs/remotes/origin/$branch"
   exit 3
 fi
 """
@@ -1190,6 +1206,9 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
         try:
             with anyio.fail_after(timeout):
                 await _final_write(hub, result, name)
+            # a provider can finish a command it was asked to cancel and report success
+            if anyio.current_time() >= deadline:
+                raise TimeoutError()
         except TimeoutError as ex:
             raise RuntimeError(
                 f"{where} did not finish within {timeout:g} seconds."
@@ -1461,6 +1480,8 @@ def _host_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
 
 
 # Runs git on the host. `bounded=False` leaves the command to the caller's deadline.
+# The input is read from a temporary file, so that git can stop reading it, as it does
+# when it rejects a pack, and still report why.
 async def _host_git(
     git_dir: Path | None,
     *args: str,
@@ -1469,14 +1490,13 @@ async def _host_git(
     bounded: bool = True,
 ) -> bytes:
     cmd = ["git", *(["--git-dir", str(git_dir)] if git_dir else []), *args]
-    with anyio.fail_after(_HOST_TIMEOUT if bounded else None):
-        result = await anyio.run_process(
-            cmd,
-            input=input or None,
-            stdin=None if input else subprocess.DEVNULL,
-            check=False,
-            env=_host_env(env),
-        )
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(input or b"")
+        stdin.seek(0)
+        with anyio.fail_after(_HOST_TIMEOUT if bounded else None):
+            result = await anyio.run_process(
+                cmd, stdin=stdin, check=False, env=_host_env(env)
+            )
     if result.returncode != 0:
         message = result.stderr.decode(errors="replace").strip()
         raise _GitError(
