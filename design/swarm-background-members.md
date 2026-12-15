@@ -199,7 +199,7 @@ The member wrapper enters the owner inside the member's tool-state scope and can
 
 ### The drain at member end
 
-When the member's agent has returned (normally, or on the lever, its share, a member limit or a cap), the wrapper drains the owner before the member ends:
+When the member's agent has returned, normally or on an error with nothing left to raise (a held sample limit included; [swarm-limits.md Exhaustion and errors](swarm-limits.md#exhaustion-and-errors), Classification), the wrapper drains the owner before the member ends:
 
 1. Close the member's lever with the reason `member_ended`: a child's next model call checked against the lever is refused, with "Stopped by the swarm: member_ended" ([swarm-limits.md Swarm nodes](swarm-limits.md#swarm-nodes), the lever). If a stop already closed it, the lever keeps that reason. Only children can still make calls in the member's context: its own loop has returned.
 2. Wait for the owner's tasks with `anyio.move_on_after(grace())`, where `grace()` is `SwarmRun._grace_now()`: `Budget.grace`, clipped to half the sample's remaining time. Children have that long to finish the calls and tool calls they have in flight; a check of a tree that is not suspended then meets the closed lever ([swarm-limits.md Swarm nodes](swarm-limits.md#swarm-nodes), the lever), and each ends as the owner's classification of its whole error gives (How a task ends).
