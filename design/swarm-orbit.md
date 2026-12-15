@@ -140,7 +140,7 @@ def start(
 
 By default the swarm derives its caps from the sample's limits ([swarm-limits.md The budget parameter](swarm-limits.md#the-budget-parameter)), and a sample limit it holds ends the sample as [swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held) says. ORBIT needs one thing more: a derived time cap's stop with nothing to raise returns normally, so later solvers would run where ORBIT's executor ends the sample. An explicit cap above each sample limit would leave the sample's limit to act, but a task cannot know the limits an eval will set, and every sample would log the swarm's warning for a cap above the sample's limit. So `Budget` has one field more, `derive` (default `True`; `Budget` in `src/inspect_swarm/_budget.py`).
 
-Under `derive=False`, `derive_caps()` derives nothing, so a cap left `None` is no cap; a cap given explicitly applies as before, and `reserve` has no effect. The sample's token, cost, turn and message limits are held as under the default budget ([swarm-limits.md Sample limits are held](swarm-limits.md#sample-limits-are-held)), and its time and working limits cancel the swarm. A split budget with neither a cost nor a token cap is refused with `ValueError`. A sample cost limit with no swarm cost cap still needs cost data for every member's model, which the swarm checks when it starts. [No derived caps](../docs/budget.qmd#no-derived-caps) documents the field.
+Under `derive=False` nothing is derived. Which sample limits are then held and which cancel the swarm, and the cost-data prerequisite, are [swarm-limits.md The budget parameter](swarm-limits.md#the-budget-parameter)'s; [No derived caps](../docs/budget.qmd#no-derived-caps) documents the field.
 
 ### The conformance tests
 
