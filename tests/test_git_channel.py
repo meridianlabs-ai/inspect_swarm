@@ -4,9 +4,10 @@ import random
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import IO, Any, TypeVar, cast
 
 import anyio
 import pytest
@@ -652,6 +653,18 @@ async def test_seeding_fails_when_git_cannot_read_a_changed_file(
         d.chmod(0o755)
 
 
+async def test_a_host_failure_while_seeding_names_the_path(
+    sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_task(sandbox)
+    monkeypatch.setattr(git_channel, "_HOST_TIMEOUT", 1e-9)
+    with pytest.raises(
+        RuntimeError,
+        match="'task' in the default sandbox: git on the host could not seed the hub: TimeoutError",
+    ):
+        await seed_hub(sandbox, "task", "main")
+
+
 async def test_seeding_refuses_a_host_hub_inside_the_local_task(
     sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1006,6 +1019,54 @@ async def test_a_clone_writes_files_as_committed_without_their_smudge_filter(
         hub.close()
 
 
+async def test_a_clone_that_would_write_the_seeds_links_as_files_is_refused(
+    sandbox: LocalSandboxEnvironment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_task(sandbox)
+    task = root(sandbox) / "task"
+    (task / "link").symlink_to("a")
+    commit(task, {})
+    hub = await seed_hub(sandbox, "task", "main")
+    try:
+        config = tmp_path / "gitconfig"
+        config.write_text("[core]\n\tsymlinks = false\n")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+        with pytest.raises(RuntimeError, match="core.symlinks set to false"):
+            await clone(hub, sandbox, "alice")
+    finally:
+        hub.close()
+
+
+async def test_a_reused_clone_whose_seed_has_files_under_a_smudge_filter_is_refused(
+    sandbox: LocalSandboxEnvironment,
+) -> None:
+    make_task(sandbox)
+    task = root(sandbox) / "task"
+    pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
+    commit(task, {".gitattributes": "*.bin filter=lfs\n", "x.bin": pointer})
+    hub = await seed_hub(sandbox, "task", "main")
+    own = LocalSandboxEnvironment()
+    work = root(own) / "task"
+    try:
+        shutil.copytree(task, work, symlinks=True)
+        # the image's content for the file, which its smudge filter put in place
+        git(work, "config", "filter.lfs.smudge", "cat")
+        (work / "x.bin").write_text("asset\n")
+        with pytest.raises(RuntimeError, match="'own'.*under the smudge filter lfs"):
+            await make_clone(
+                hub,
+                GitTarget(own, "task"),
+                source=None,
+                member="bob",
+                tips=hub.initial_tips(),
+                sandbox_name="own",
+            )
+        assert (work / "x.bin").read_text() == "asset\n"
+    finally:
+        hub.close()
+        own.directory.cleanup()
+
+
 async def test_fetches_run_no_hook_of_the_clone(
     sandbox: LocalSandboxEnvironment,
 ) -> None:
@@ -1240,6 +1301,10 @@ async def test_a_clone_checks_out_the_seed_without_the_repositorys_hooks(
         hook = work / ".git" / "hooks" / "post-checkout"
         hook.write_text("#!/bin/sh\necho hooked > a\n")
         hook.chmod(0o755)
+        # git runs this one whenever it writes the index
+        hook = work / ".git" / "hooks" / "post-index-change"
+        hook.write_text("#!/bin/sh\ntouch indexed\n")
+        hook.chmod(0o755)
         hub = await seed_hub(sandbox, "task", "main")
         try:
             await make_clone(
@@ -1253,6 +1318,7 @@ async def test_a_clone_checks_out_the_seed_without_the_repositorys_hooks(
         finally:
             hub.close()
         assert (work / "a").read_text() == "a\n"
+        assert not (work / "indexed").exists()
     finally:
         own.directory.cleanup()
 
@@ -1870,6 +1936,57 @@ async def test_the_final_write_runs_host_commands_to_its_own_deadline(
     assert (root(sandbox) / "task" / "a").read_text() == "team\n"
 
 
+class _SlowFile:
+    """A temporary file whose writes take three seconds, as on a slow disk."""
+
+    def __init__(self, file: IO[bytes]) -> None:
+        self.file = file
+
+    def write(self, data: bytes) -> int:
+        time.sleep(3)
+        return self.file.write(data)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.file, name)
+
+    def __enter__(self) -> "_SlowFile":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.file.close()
+
+
+async def test_the_final_write_fails_at_its_deadline_while_host_input_is_slow_to_write(
+    sandbox: LocalSandboxEnvironment, hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    result = commit(root(sandbox) / alice.dir, {"a": "team\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    temporary_file = tempfile.TemporaryFile
+    monkeypatch.setattr(tempfile, "TemporaryFile", lambda: _SlowFile(temporary_file()))
+    # the longest time other work waits for the event loop meanwhile
+    longest = 0.0
+    done = anyio.Event()
+
+    async def tick() -> None:
+        nonlocal longest
+        while not done.is_set():
+            before = anyio.current_time()
+            await anyio.sleep(0.05)
+            longest = max(longest, anyio.current_time() - before)
+
+    started = anyio.current_time()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(tick)
+        try:
+            with pytest.raises(RuntimeError, match=r"did not finish within 0\.5"):
+                await final_write(hub, result, timeout=0.5)
+        finally:
+            done.set()
+    assert anyio.current_time() - started < 2
+    assert longest < 1
+
+
 @pytest.mark.parametrize("below", [False, True])
 async def test_the_final_write_makes_its_temporary_files_where_no_other_user_can_move_them(
     sandbox: _Recording,
@@ -2216,6 +2333,46 @@ async def test_a_fetch_brings_the_branches_as_they_were_when_it_started() -> Non
         refs = git(root(sandbox) / bob.dir, "for-each-ref", "--format=%(refname)")
         assert "refs/remotes/origin/main" in refs.split()
         assert "refs/remotes/origin/peer" not in refs.split()
+    finally:
+        hub.close()
+        sandbox.directory.cleanup()
+
+
+class _Outlived(LocalSandboxEnvironment):
+    """A sandbox that keeps the next fetch's ref update for later, as a command that outlives its cancelled call runs later, and fails the call."""
+
+    hold = False
+    held: tuple[list[str], dict[str, Any]] | None = None
+
+    async def exec(self, cmd: list[str], *args: Any, **kwargs: Any) -> ExecResult[str]:
+        if self.hold and "update-ref --no-deref --stdin" in _script(cmd):
+            self.hold, self.held = False, (cmd, kwargs)
+            raise RuntimeError("cut off")
+        return await super().exec(cmd, *args, **kwargs)
+
+
+async def test_a_fetch_whose_ref_update_runs_after_a_later_fetch_changes_nothing() -> (
+    None
+):
+    sandbox = _Outlived()
+    make_task(sandbox)
+    hub = await seed_hub(sandbox, "task", "main")
+    try:
+        alice = await clone(hub, sandbox, "alice")
+        bob = await clone(hub, sandbox, "bob")
+        commit(root(sandbox) / alice.dir, {"a": "one\n"})
+        tips = {"main": (await receive_push(hub, alice, None, hub.initial_tips())).new}
+        sandbox.hold = True
+        with pytest.raises(ToolError, match="cut off"):
+            await fetch(hub, bob, tips)
+        commit(root(sandbox) / alice.dir, {"a": "two\n"})
+        tips = {"main": (await receive_push(hub, alice, None, tips)).new}
+        await fetch(hub, bob, tips)
+        assert sandbox.held is not None
+        cmd, kwargs = sandbox.held
+        late = await LocalSandboxEnvironment.exec(sandbox, cmd, **kwargs)
+        assert not late.success
+        assert git(root(sandbox) / bob.dir, "rev-parse", "origin/main") == tips["main"]
     finally:
         hub.close()
         sandbox.directory.cleanup()

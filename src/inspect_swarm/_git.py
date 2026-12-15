@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import IO, Literal, TypeVar
 
 import anyio
 from inspect_ai.tool import ToolError
@@ -52,6 +52,8 @@ ORIGIN_URL = "/inspect-swarm-shared-repository/use-the-git_fetch-and-git_push-to
 
 # a commit id: the hub and every repository the channel uses hold SHA-1 objects
 _SHA1 = re.compile(r"[0-9a-f]{40}")
+# the id update-ref reads as no ref
+_ZERO = "0" * 40
 
 # a count a sandbox script reports, at most 15 digits
 _NUMBER = re.compile(r"[0-9]{1,15}")
@@ -430,7 +432,7 @@ _SEED_MESSAGE = "Seed the swarm's shared repository from the task's working tree
 
 # Creates the hub and seeds it from `path` in the sample's default sandbox, as its
 # default user. Raises RuntimeError, naming the path and the reason, when `path` cannot
-# seed it.
+# seed it or git on the host fails.
 async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
     where = f"git channel: {path!r} in the default sandbox"
     _check_local_path(sandbox, path, where)
@@ -533,6 +535,11 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
                 f"{where} holds a submodule or nested repository ({gitlink!r}), and submodules are not supported."
             )
         return Hub(root, branch, base, seed, sandbox, path)
+    except (_GitError, TimeoutError, OSError) as ex:
+        shutil.rmtree(root, ignore_errors=True)
+        raise RuntimeError(
+            f"{where}: git on the host could not seed the hub: {type(ex).__name__}: {ex}"
+        ) from ex
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -626,6 +633,7 @@ elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
   # before any object lookup, which a partial clone could pass to its remote
   (cd "$dir" && check_settings) || exit
   checked=1
+  echo reused
   if [ -n "$base" ]; then
     git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null \
       || refuse "has a git repository that lacks the base commit $base"
@@ -661,18 +669,21 @@ fi
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
 # `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has.
-# Writes every tracked file again, as committed and with its executable bit, whatever
-# the index recorded of the file before: the index's entries are kept and their file
-# data cleared. Runs no checkout hook and no smudge filter, so a file such as a Git LFS
-# pointer is written as committed, and fails when git reports an error or warning,
-# which it does without failing when it cannot remove a file. Refuses a clone where the branch is a
-# symbolic ref, or where another branch's name, or a directory of it, differs from the
-# branch's, or a directory of it, only in letter case, or where git resolves the
-# upstream to another ref.
-# $1 the branch, $2 the seed.
+# Writes every tracked file again, with its executable bit, whatever the index recorded
+# of the file before: the index's entries are kept and their file data cleared. Git
+# writes each file as its checkout does, line-ending and encoding conversions included,
+# but runs no smudge filter, so a file such as a Git LFS pointer is written as
+# committed; and runs no hook. Fails when git reports an error or warning, which it
+# does without failing when it cannot remove a file. Refuses a clone where the branch
+# is a symbolic ref, or where another branch's name, or a directory of it, differs from
+# the branch's, or a directory of it, only in letter case, or where git resolves the
+# upstream to another ref; one that would write the seed's symbolic links as plain
+# files; and a reused clone, whose files the image may have put in place through a
+# smudge filter, where the seed has files under an active one.
+# $1 the branch, $2 the seed, $3 `reused` for a repository the clone did not make.
 _CHECKOUT = r"""
 set -u
-branch=$1 seed=$2
+branch=$1 seed=$2 reused=$3
 if git symbolic-ref -q "refs/heads/$1" > /dev/null; then
   echo "refs/heads/$1 is a symbolic ref, which the git channel does not support"
   exit 3
@@ -687,10 +698,33 @@ if [ -n "$other" ]; then
   echo "$other and refs/heads/$1 have a name or directory that differs only in letter case, which the git channel does not support"
   exit 3
 fi
-# no recorded size, time or mode makes git keep a file as it is
-git ls-files -s -z | git update-index -z --index-info || exit 1
+if [ "$(git config --type=bool core.symlinks 2> /dev/null)" = false ] \
+  && git ls-tree -r "$seed" | cut -c1-6 | grep -qx 120000; then
+  echo "has core.symlinks set to false, which would write the seed's symbolic links as plain files"
+  exit 3
+fi
 # the image's checkout hooks and smudge filters do not run on the seed
 set -- -c core.hooksPath=/dev/null
+if [ "$reused" = reused ]; then
+  # the seed's attributes, read from an index of its own
+  index=$(git rev-parse --git-path "inspect-swarm-$$.index") || exit 1
+  trap 'rm -f "$index"' EXIT
+  GIT_INDEX_FILE=$index git "$@" read-tree "$seed" || exit 1
+  drivers=$(git ls-tree -r --name-only "$seed" \
+    | GIT_INDEX_FILE=$index git check-attr --cached --stdin filter | sed 's/.*: //' | sort -u) || exit 1
+  rm -f "$index"
+  while IFS= read -r f; do
+    case $f in ''|set|unset|unspecified) continue ;; esac
+    if [ -n "$(git config --get "filter.$f.smudge")$(git config --get "filter.$f.process")" ]; then
+      echo "has files the seed puts under the smudge filter $f (as Git LFS does), and the git channel would write them in this repository as committed, replacing the content its image may hold"
+      exit 3
+    fi
+  done <<EOF
+$drivers
+EOF
+fi
+# no recorded size, time or mode makes git keep a file as it is
+git ls-files -s -z | git "$@" update-index -z --index-info || exit 1
 filters=$(git config --name-only --get-regexp '^filter\..*\.(smudge|process)$' | sed 's/^filter\.\(.*\)\.[^.]*$/\1/' | sort -u)
 export no_filter= filter_optional=false
 while IFS= read -r f; do
@@ -752,6 +786,7 @@ async def make_clone(
             await _remove(target.sandbox, target.user, name)
     if not result.success:
         raise RuntimeError(f"{where} {_message(result)}")
+    reused = "reused" in _lines(result.stdout)
     try:
         await fetch(hub, target, tips)
     except ToolError as ex:
@@ -765,6 +800,7 @@ async def make_clone(
             _CHECKOUT,
             hub.branch,
             hub.seed,
+            "reused" if reused else "",
             user=target.user,
             cwd=target.dir,
         ),
@@ -778,7 +814,7 @@ async def make_clone(
 
 # Reports what the clone holds of the hub: refuses when it lacks the base, then prints
 # the commits among the hub's tips and the tips of the clone's own and `origin/*`
-# branches that it holds.
+# branches that it holds, and each `origin/*` ref, dangling ones included, as it is now.
 # $1 the base (empty without one), then the hub's branch tips.
 _FETCH_PROBE = r"""
 set -u
@@ -789,18 +825,25 @@ if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
 fi
 { printf '%s\n' "$@"; git for-each-ref --format='%(objectname)' refs/heads/ refs/remotes/origin/; } \
   | git cat-file --batch-check='%(objectname) %(objecttype)' | sed -n 's/^\(.*\) commit$/have \1/p' | sort -u
+GIT_REF_PARANOIA=1 git for-each-ref --format='ref %(objectname) %(refname)' refs/remotes/origin/ || exit 1
 """
 
 # Refuses when the base's objects or the history after it are incomplete (a shallow
 # boundary after the base included), then makes the clone's `origin/*` exactly the refs
 # given on stdin as `update` lines of update-ref input, running no hook: deletes every
 # other `origin/*` ref first, dangling ones included, so that a stale ref cannot block a
-# new one's name, and writes every ref itself, never one a symbolic ref points to.
+# new one's name, and writes every ref itself, never one a symbolic ref points to. Moves
+# refs only from the values the probe saw, given on stdin as `was <id> <ref>` lines and
+# in the `verify` and `update` lines, and fails when any has changed since, so that a
+# cancelled fetch whose command outlives it cannot undo a later one.
 # $1 the base (empty without one), then the hub's tips.
 _FETCH_APPLY = r"""
 set -u
 base=$1; shift
-updates=$(cat)
+input=$(cat)
+updates=$(printf '%s\n' "$input" | grep '^update ')
+verifies=$(printf '%s\n' "$input" | grep '^verify ')
+was=$(printf '%s\n' "$input" | sed -n 's/^was //p')
 if [ -n "$base" ] && ! git rev-list --objects --no-walk "$base" -- > /dev/null 2>&1; then
   echo "this clone lacks objects of the shared repository's base commit $base, so it cannot hold the shared branches"
   exit 3
@@ -812,6 +855,23 @@ if [ -s "$shallow" ] && git rev-list "$@" ${base:+--not "$base"} -- | grep -qxF 
   exit 3
 fi
 wanted=$(printf '%s\n' "$updates" | sed -n 's/^update \([^ ]*\) .*/\1/p')
+# update-ref input that checks the wanted refs the probe saw and deletes the refs named
+# on stdin
+deletes() {
+  printf '%s\n' "$verifies" | sed '/^$/d'
+  while IFS= read -r name; do
+    old=$(printf '%s\n' "$was" | awk -v r="$name" '$2 == r { print $1; exit }')
+    if [ -n "$old" ]; then
+      echo "delete $name $old"
+    elif printf '%s\n' "$refs" | grep -qxF -e "$name"; then
+      # a ref made since the probe: fails as one that should not exist
+      echo "verify $name 0000000000000000000000000000000000000000"
+    else
+      # a file git does not read as a ref
+      echo "delete $name"
+    fi
+  done
+}
 # a pattern no ref name matches, when there are none
 wanted=${wanted:-//}
 loose=$(git rev-parse --git-path refs/remotes/origin) || exit 1
@@ -825,7 +885,7 @@ if [ -d "$loose" ]; then files=$(cd "$loose" && find . ! -type d) || exit 1; fi
     name=refs/remotes/origin/${f#./}
     if git check-ref-format "$name"; then printf '%s\n' "$name"; fi
   done
-} | sed '/^$/d' | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED | sed 's/^/delete /' \
+} | sed '/^$/d' | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED | deletes \
   | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
 $wanted
 WANTED
@@ -845,11 +905,14 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     tips = dict(tips)
     wants = sorted(set(tips.values()))
     probe = await _tool_sh(target, _FETCH_PROBE, hub.base or "", *wants, action="fetch")
-    held = {
-        rest
-        for kind, rest in _pairs(probe.stdout)
-        if kind == "have" and _SHA1.fullmatch(rest)
-    }
+    pairs = _pairs(probe.stdout)
+    held = {rest for kind, rest in pairs if kind == "have" and _SHA1.fullmatch(rest)}
+    # the clone's `origin/*` refs as the probe saw them
+    was: dict[str, str] = {}
+    for kind, rest in pairs:
+        if kind == "ref":
+            old, _, ref = rest.partition(" ")
+            was[ref] = old
     try:
         haves = await _commits_in(
             hub.git_dir, held | ({hub.base} if hub.base else set())
@@ -883,8 +946,19 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
         hub.base or "",
         *wants,
         input="".join(
-            f"update refs/remotes/origin/{branch} {tip}\n"
-            for branch, tip in tips.items()
+            [
+                *(f"was {old} {ref}\n" for ref, old in was.items()),
+                *(
+                    f"verify {ref} {was[ref]}\n"
+                    for ref in (f"refs/remotes/origin/{branch}" for branch in tips)
+                    if ref in was
+                ),
+                *(
+                    f"update refs/remotes/origin/{branch} {tip} "
+                    f"{was.get(f'refs/remotes/origin/{branch}', _ZERO)}\n"
+                    for branch, tip in tips.items()
+                ),
+            ]
         ),
         action="fetch",
     )
@@ -1481,7 +1555,8 @@ def _host_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
 
 # Runs git on the host. `bounded=False` leaves the command to the caller's deadline.
 # The input is read from a temporary file, so that git can stop reading it, as it does
-# when it rejects a pack, and still report why.
+# when it rejects a pack, and still report why; the file is written in a worker thread
+# within the same deadline, so that a slow disk blocks neither other samples nor it.
 async def _host_git(
     git_dir: Path | None,
     *args: str,
@@ -1490,10 +1565,11 @@ async def _host_git(
     bounded: bool = True,
 ) -> bytes:
     cmd = ["git", *(["--git-dir", str(git_dir)] if git_dir else []), *args]
-    with tempfile.TemporaryFile() as stdin:
-        stdin.write(input or b"")
-        stdin.seek(0)
-        with anyio.fail_after(_HOST_TIMEOUT if bounded else None):
+    with anyio.fail_after(_HOST_TIMEOUT if bounded else None):
+        stdin = await anyio.to_thread.run_sync(
+            _input_file, input or b"", abandon_on_cancel=True
+        )
+        with stdin:
             result = await anyio.run_process(
                 cmd, stdin=stdin, check=False, env=_host_env(env)
             )
@@ -1503,6 +1579,18 @@ async def _host_git(
             f"git {args[0]}: {message[:2000] or f'exit status {result.returncode}'}"
         )
     return result.stdout
+
+
+# a temporary file holding `data`, read from its start
+def _input_file(data: bytes) -> IO[bytes]:
+    file = tempfile.TemporaryFile()
+    try:
+        file.write(data)
+        file.seek(0)
+    except BaseException:
+        file.close()
+        raise
+    return file
 
 
 # pack-objects input: the commits wanted, then those the receiver has
