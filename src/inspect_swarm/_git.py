@@ -52,8 +52,6 @@ ORIGIN_URL = "/inspect-swarm-shared-repository/use-the-git_fetch-and-git_push-to
 
 # a commit id: the hub and every repository the channel uses hold SHA-1 objects
 _SHA1 = re.compile(r"[0-9a-f]{40}")
-# the id update-ref reads as no ref
-_ZERO = "0" * 40
 
 # a count a sandbox script reports, at most 15 digits
 _NUMBER = re.compile(r"[0-9]{1,15}")
@@ -436,7 +434,12 @@ _SEED_MESSAGE = "Seed the swarm's shared repository from the task's working tree
 async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
     where = f"git channel: {path!r} in the default sandbox"
     _check_local_path(sandbox, path, where)
-    root = Path(tempfile.mkdtemp(prefix="inspect-swarm-hub-"))
+    try:
+        root = Path(tempfile.mkdtemp(prefix="inspect-swarm-hub-"))
+    except OSError as ex:
+        raise RuntimeError(
+            f"{where}: the host could not make a directory for the hub: {type(ex).__name__}: {ex}"
+        ) from ex
     try:
         if _is_local(sandbox):
             # in the local sandbox the hub's files must not be among those it seeds from
@@ -688,11 +691,14 @@ if git symbolic-ref -q "refs/heads/$1" > /dev/null; then
   echo "refs/heads/$1 is a symbolic ref, which the git channel does not support"
   exit 3
 fi
-# on a file system that ignores case, such a name is the same file or directory
-other=$(git for-each-ref --format='%(refname)' refs/heads/ | awk -v want="refs/heads/$1" '
+# on a file system that ignores case, such a name is the same file or directory; the
+# Kelvin sign and the long s are the characters such a file system takes for ASCII ones
+other=$(git for-each-ref --format='%(refname)' refs/heads/ | awk -v want="refs/heads/$1" \
+  -v kelvin="$(printf '\342\204\252')" -v long_s="$(printf '\305\277')" '
+  function fold(s) { gsub(kelvin, "k", s); gsub(long_s, "s", s); return tolower(s) }
   BEGIN { n = split(want, w, "/") }
   { m = split($0, r, "/")
-    for (i = 1; i <= n && i <= m && tolower(r[i]) == tolower(w[i]); i++)
+    for (i = 1; i <= n && i <= m && fold(r[i]) == fold(w[i]); i++)
       if (r[i] != w[i]) { print; exit } }')
 if [ -n "$other" ]; then
   echo "$other and refs/heads/$1 have a name or directory that differs only in letter case, which the git channel does not support"
@@ -706,15 +712,23 @@ fi
 # the image's checkout hooks and smudge filters do not run on the seed
 set -- -c core.hooksPath=/dev/null
 if [ "$reused" = reused ]; then
-  # the seed's attributes, read from an index of its own
+  # the attributes checkout reads: a directory's .gitattributes from the seed, or from
+  # the working tree where the seed has none, gathered in an index of their own
   index=$(git rev-parse --git-path "inspect-swarm-$$.index") || exit 1
   trap 'rm -f "$index"' EXIT
   GIT_INDEX_FILE=$index git "$@" read-tree "$seed" || exit 1
-  drivers=$(git ls-tree -r --name-only "$seed" \
+  ours=$(GIT_INDEX_FILE=$index git ls-files -- ':(glob)**/.gitattributes') || exit 1
+  git ls-files -c -o -- ':(glob)**/.gitattributes' | grep -vxF -e "${ours:-//}" \
+    | GIT_INDEX_FILE=$index git "$@" update-index --add --remove --stdin || exit 1
+  # the files checkout writes through a filter: not symbolic links or submodules
+  tab=$(printf '\t')
+  drivers=$(git ls-tree -r "$seed" | sed -n "s/^100[0-7]* blob [0-9a-f]*$tab//p" \
     | GIT_INDEX_FILE=$index git check-attr --cached --stdin filter | sed 's/.*: //' | sort -u) || exit 1
   rm -f "$index"
   while IFS= read -r f; do
-    case $f in ''|set|unset|unspecified) continue ;; esac
+    # git prints a driver named set, unset or unspecified as it prints those states,
+    # so a driver configured under such a name counts too
+    [ -n "$f" ] || continue
     if [ -n "$(git config --get "filter.$f.smudge")$(git config --get "filter.$f.process")" ]; then
       echo "has files the seed puts under the smudge filter $f (as Git LFS does), and the git channel would write them in this repository as committed, replacing the content its image may hold"
       exit 3
@@ -812,38 +826,42 @@ async def make_clone(
 
 # Fetch
 
-# Reports what the clone holds of the hub: refuses when it lacks the base, then prints
+# Marks the fetch as the clone's latest, then reports what the clone holds of the hub:
+# writes a new object, made from the fetch's token, to `refs/swarm/fetch-epoch` and
+# prints it, so that the ref changes of every earlier fetch, which check for their own
+# object, change nothing from now on; refuses when the clone lacks the base, then prints
 # the commits among the hub's tips and the tips of the clone's own and `origin/*`
-# branches that it holds, and each `origin/*` ref, dangling ones included, as it is now.
-# $1 the base (empty without one), then the hub's branch tips.
+# branches that it holds.
+# $1 the base (empty without one), $2 the fetch's token, then the hub's branch tips.
 _FETCH_PROBE = r"""
 set -u
-base=$1; shift
+base=$1 token=$2; shift 2
+epoch=$(printf 'inspect-swarm fetch %s\n' "$token" | git hash-object -w --stdin) || exit 1
+git -c core.hooksPath=/dev/null update-ref --no-deref refs/swarm/fetch-epoch "$epoch" || exit 1
+echo "epoch $epoch"
 if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
   echo "this clone no longer holds the shared repository's base commit $base, so it cannot fetch or push"
   exit 3
 fi
 { printf '%s\n' "$@"; git for-each-ref --format='%(objectname)' refs/heads/ refs/remotes/origin/; } \
   | git cat-file --batch-check='%(objectname) %(objecttype)' | sed -n 's/^\(.*\) commit$/have \1/p' | sort -u
-GIT_REF_PARANOIA=1 git for-each-ref --format='ref %(objectname) %(refname)' refs/remotes/origin/ || exit 1
 """
 
 # Refuses when the base's objects or the history after it are incomplete (a shallow
 # boundary after the base included), then makes the clone's `origin/*` exactly the refs
 # given on stdin as `update` lines of update-ref input, running no hook: deletes every
 # other `origin/*` ref first, dangling ones included, so that a stale ref cannot block a
-# new one's name, and writes every ref itself, never one a symbolic ref points to. Moves
-# refs only from the values the probe saw, given on stdin as `was <id> <ref>` lines and
-# in the `verify` and `update` lines, and fails when any has changed since, so that a
-# cancelled fetch whose command outlives it cannot undo a later one.
+# new one's name, and writes every ref itself, never one a symbolic ref points to. The
+# deletions and the updates are two transactions, since git cannot delete a ref and
+# make one below its name in one; each starts with stdin's `verify` line for the
+# fetch's epoch, so that once a later fetch has marked itself, this one changes nothing.
 # $1 the base (empty without one), then the hub's tips.
 _FETCH_APPLY = r"""
 set -u
 base=$1; shift
 input=$(cat)
+fence=$(printf '%s\n' "$input" | grep '^verify refs/swarm/fetch-epoch ')
 updates=$(printf '%s\n' "$input" | grep '^update ')
-verifies=$(printf '%s\n' "$input" | grep '^verify ')
-was=$(printf '%s\n' "$input" | sed -n 's/^was //p')
 if [ -n "$base" ] && ! git rev-list --objects --no-walk "$base" -- > /dev/null 2>&1; then
   echo "this clone lacks objects of the shared repository's base commit $base, so it cannot hold the shared branches"
   exit 3
@@ -855,23 +873,6 @@ if [ -s "$shallow" ] && git rev-list "$@" ${base:+--not "$base"} -- | grep -qxF 
   exit 3
 fi
 wanted=$(printf '%s\n' "$updates" | sed -n 's/^update \([^ ]*\) .*/\1/p')
-# update-ref input that checks the wanted refs the probe saw and deletes the refs named
-# on stdin
-deletes() {
-  printf '%s\n' "$verifies" | sed '/^$/d'
-  while IFS= read -r name; do
-    old=$(printf '%s\n' "$was" | awk -v r="$name" '$2 == r { print $1; exit }')
-    if [ -n "$old" ]; then
-      echo "delete $name $old"
-    elif printf '%s\n' "$refs" | grep -qxF -e "$name"; then
-      # a ref made since the probe: fails as one that should not exist
-      echo "verify $name 0000000000000000000000000000000000000000"
-    else
-      # a file git does not read as a ref
-      echo "delete $name"
-    fi
-  done
-}
 # a pattern no ref name matches, when there are none
 wanted=${wanted:-//}
 loose=$(git rev-parse --git-path refs/remotes/origin) || exit 1
@@ -879,17 +880,19 @@ refs=$(GIT_REF_PARANOIA=1 git for-each-ref --format='%(refname)' refs/remotes/or
 files=
 if [ -d "$loose" ]; then files=$(cd "$loose" && find . ! -type d) || exit 1; fi
 {
-  printf '%s\n' "$refs"
-  printf '%s\n' "$files" | while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    name=refs/remotes/origin/${f#./}
-    if git check-ref-format "$name"; then printf '%s\n' "$name"; fi
-  done
-} | sed '/^$/d' | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED | deletes \
-  | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
+  printf '%s\n' "$fence"
+  {
+    printf '%s\n' "$refs"
+    printf '%s\n' "$files" | while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      name=refs/remotes/origin/${f#./}
+      if git check-ref-format "$name"; then printf '%s\n' "$name"; fi
+    done
+  } | sed '/^$/d' | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED | sed 's/^/delete /'
 $wanted
 WANTED
-printf '%s\n' "$updates" | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
+} | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
+printf '%s\n%s\n' "$fence" "$updates" | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
 """
 
 
@@ -904,15 +907,14 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     # the branches as they are now, for the whole fetch
     tips = dict(tips)
     wants = sorted(set(tips.values()))
-    probe = await _tool_sh(target, _FETCH_PROBE, hub.base or "", *wants, action="fetch")
+    probe = await _tool_sh(
+        target, _FETCH_PROBE, hub.base or "", uuid.uuid4().hex, *wants, action="fetch"
+    )
     pairs = _pairs(probe.stdout)
+    epoch = _fields(probe.stdout).get("epoch", "")
+    if not _SHA1.fullmatch(epoch):
+        raise _unreadable("fetch")
     held = {rest for kind, rest in pairs if kind == "have" and _SHA1.fullmatch(rest)}
-    # the clone's `origin/*` refs as the probe saw them
-    was: dict[str, str] = {}
-    for kind, rest in pairs:
-        if kind == "ref":
-            old, _, ref = rest.partition(" ")
-            was[ref] = old
     try:
         haves = await _commits_in(
             hub.git_dir, held | ({hub.base} if hub.base else set())
@@ -947,15 +949,9 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
         *wants,
         input="".join(
             [
-                *(f"was {old} {ref}\n" for ref, old in was.items()),
+                f"verify refs/swarm/fetch-epoch {epoch}\n",
                 *(
-                    f"verify {ref} {was[ref]}\n"
-                    for ref in (f"refs/remotes/origin/{branch}" for branch in tips)
-                    if ref in was
-                ),
-                *(
-                    f"update refs/remotes/origin/{branch} {tip} "
-                    f"{was.get(f'refs/remotes/origin/{branch}', _ZERO)}\n"
+                    f"update refs/remotes/origin/{branch} {tip}\n"
                     for branch, tip in tips.items()
                 ),
             ]
@@ -1470,7 +1466,9 @@ async def _tool_call(call: Awaitable[_T], action: str) -> _T:
 
 # A temporary directory's name, unique to one transfer. The caller removes the
 # directory by that name whatever happens, so that one made by a call that failed or
-# was cancelled before it returned is removed too.
+# was cancelled before it returned is removed too. A command that the provider leaves
+# running after its call returns can still make its directory after that removal, and
+# then leaves it behind.
 def _scratch_name() -> str:
     return f"inspect-swarm-{uuid.uuid4().hex}"
 
