@@ -254,9 +254,11 @@ unsupported() {
   elif git config --get-all remote.pushDefault > /dev/null \
     || git config --name-only --get-regexp '^branch\..*\.pushremote$' > /dev/null; then
     echo "a default push remote (remote.pushDefault or branch.<name>.pushRemote)"
-  elif git config --get-all remote.origin.fetch \
-    | grep -qvx '+\{0,1\}refs/heads/\([^:]*\):refs/remotes/origin/\1'; then
-    echo "an origin fetch refspec that maps a branch to another name (one other than [+]refs/heads/<name>:refs/remotes/origin/<name>)"
+  elif specs=$(git config --get-all remote.origin.fetch) \
+    && [ "$specs" != '+refs/heads/*:refs/remotes/origin/*' ] \
+    && ! { [ "$(printf '%s\n' "$specs" | wc -l)" -eq 1 ] \
+      && printf '%s\n' "$specs" | grep -qx '+\{0,1\}refs/heads/\([^:*]*\):refs/remotes/origin/\1'; }; then
+    echo "an origin fetch refspec other than the default or one for a single branch under its own name ([+]refs/heads/<name>:refs/remotes/origin/<name>)"
   fi
 }
 """
@@ -280,9 +282,9 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
 # configuration honoured, its hooks and file system monitor not run), into a copy of
 # the index and a temporary object directory outside `path` that reads the repository's
 # objects; otherwise the files are staged as in a new repository. Refuses a repository
-# whose settings the channel does not support, that has a clean filter configured, or
-# whose HEAD names no commit it holds, and a `path` with a line break, as given or
-# resolved. Packs the base and its whole tree, without its ancestors,
+# whose settings the channel does not support or whose HEAD names no commit it holds,
+# files whose attributes select a configured clean filter, and a `path` with a line
+# break, as given or resolved; fails when git reports anything as it stages. Packs the base and its whole tree, without its ancestors,
 # and the seed's own objects. Prints `absent`, or the temporary directory, the base
 # (empty without one), the seed and the pack's size. Git refreshes the timestamp of a
 # repository object that staging would write again; it writes no file in `path`.
@@ -329,10 +331,6 @@ if [ $repo = 1 ]; then
   [ "$format" = sha1 ] || refuse "holds a repository whose object format is $format, and the git channel supports only SHA-1"
   setting=$(unsupported)
   [ -z "$setting" ] || refuse "holds a repository that uses $setting, which the git channel does not support"
-  # a clean filter, such as Git LFS's, can write its own files in the repository
-  if git config --name-only --get-regexp '^filter\..*\.(clean|process)$' > /dev/null; then
-    refuse "holds a repository with a clean filter configured (filter.<driver>.clean or .process, as Git LFS sets), which the git channel does not support"
-  fi
   if ! base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}'); then
     # an unborn branch has no commit; any other HEAD must name one
     base=
@@ -356,9 +354,25 @@ fi
 # new objects go to the temporary directory
 export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE="$here"
 # the commands that read or write the index run no hook and no file system monitor,
-# whatever else is configured: a command-line setting outranks every other
-stage() { git -c core.hooksPath=/dev/null -c core.fsmonitor= "$@"; }
-stage add -A || exit 1
+# whatever else is configured: a command-line setting outranks every other; nor do they
+# warn about line endings, so that any other report fails the staging
+stage() { git -c core.hooksPath=/dev/null -c core.fsmonitor= -c core.safecrlf=false "$@"; }
+# A clean filter, such as Git LFS's, can write files of its own, in the repository or
+# elsewhere: staging refuses a file that would go through one.
+filter=$(stage ls-files --cached --others --exclude-standard | stage check-attr --stdin filter \
+  | sed -n 's/.*: filter: //p' | sort -u | while IFS= read -r f; do
+    case $f in set | unset | unspecified) continue ;; esac
+    if git config --get "filter.$f.clean" > /dev/null || git config --get "filter.$f.process" > /dev/null; then
+      echo "$f"
+      break
+    fi
+  done) || exit 1
+[ -z "$filter" ] || refuse "has files whose attributes select the clean filter $filter (as Git LFS's do), which the git channel does not support"
+# git reports some files it cannot read without failing
+if ! stage add -A --no-warn-embedded-repo 2> "$tmp/errors" || [ -s "$tmp/errors" ]; then
+  cat "$tmp/errors" >&2
+  exit 1
+fi
 tree=$(stage write-tree) || exit 1
 if [ -n "$base" ] && [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
   seed=$base
@@ -418,13 +432,16 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
         with framework_sandbox_operation():
             name = _scratch_name()
             try:
-                result = await _sh(
-                    sandbox,
-                    _SEED,
-                    _shell_path(path),
-                    _SEED_MESSAGE,
-                    name,
-                    env=_SWARM_IDENT,
+                result = await _seed_call(
+                    _sh(
+                        sandbox,
+                        _SEED,
+                        _shell_path(path),
+                        _SEED_MESSAGE,
+                        name,
+                        env=_SWARM_IDENT,
+                    ),
+                    where,
                 )
                 if result.returncode == _REFUSED:
                     raise RuntimeError(f"{where} {_message(result)}.")
@@ -472,7 +489,9 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
                     raise RuntimeError(
                         f"{where} could not seed the hub: {result.stdout}"
                     )
-                pack = await sandbox.read_file(f"{tmp}/seed.pack", text=False)
+                pack = await _seed_call(
+                    sandbox.read_file(f"{tmp}/seed.pack", text=False), where
+                )
             finally:
                 await _remove(sandbox, None, name, outside=_shell_path(path))
         if base is not None:
@@ -497,6 +516,16 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
+
+
+# a sandbox call made while seeding: any failure of the call names the path
+async def _seed_call(call: Awaitable[_T], where: str) -> _T:
+    try:
+        return await call
+    except Exception as ex:
+        raise RuntimeError(
+            f"{where} could not seed the hub: {type(ex).__name__}: {ex}"
+        ) from ex
 
 
 def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> None:
@@ -529,8 +558,12 @@ _CLONE = (
     + _UNSUPPORTED
     + r"""
 set -u
-dir=$1 source=$2 base=$3
+dir=$1 source=$2 base=$3 checked=0
 refuse() { echo "$1"; exit 3; }
+check_settings() {
+  setting=$(unsupported)
+  [ -z "$setting" ] || refuse "has a git repository that uses $setting, which the git channel does not support"
+}
 if [ -n "$source" ]; then
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
@@ -559,8 +592,15 @@ elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
   # the repository's own files lie in the clone's directory, never elsewhere
   { [ -d "$dir/.git" ] && [ ! -L "$dir/.git" ] && [ ! -e "$dir/.git/commondir" ]; } \
     || refuse "has a git repository whose files lie elsewhere (a .git that is a file or link, as a linked worktree or a separate git directory has), which the git channel does not support"
+  # git reads that .git, not a repository around the directory
+  d=$(cd "$dir" && pwd -P) || exit 1
+  [ "$(git -C "$dir" rev-parse --absolute-git-dir 2> /dev/null)" = "$d/.git" ] \
+    || refuse "has a .git directory that git does not read as a repository"
   format=$(git -C "$dir" rev-parse --show-object-format) || exit 1
   [ "$format" = sha1 ] || refuse "has a git repository whose object format is $format, and the git channel supports only SHA-1"
+  # before any object lookup, which a partial clone could pass to its remote
+  (cd "$dir" && check_settings) || exit
+  checked=1
   if [ -n "$base" ]; then
     git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null \
       || refuse "has a git repository that lacks the base commit $base"
@@ -571,14 +611,15 @@ else
   git init -q --object-format=sha1 "$dir" || exit 1
 fi
 cd "$dir" || exit 1
-setting=$(unsupported)
-[ -z "$setting" ] || refuse "has a git repository that uses $setting, which the git channel does not support"
+[ $checked = 1 ] || check_settings
 for who in user author committer; do
   git config --replace-all "$who.name" "$4" || exit 1
   git config --replace-all "$who.email" "$5" || exit 1
 done
 git config --replace-all remote.origin.url "$6" || exit 1
 git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
+[ "$(git config --get-all remote.origin.fetch)" = '+refs/heads/*:refs/remotes/origin/*' ] \
+  || refuse "has git configuration outside the clone that adds an origin fetch refspec (remote.origin.fetch)"
 [ "$(git remote get-url --all origin)" = "$6" ] && [ "$(git remote get-url --push --all origin)" = "$6" ] \
   || refuse "has git configuration that sends origin elsewhere (remote.origin.url set outside the clone, or a url.*.insteadOf or pushInsteadOf rule)"
 for who in AUTHOR COMMITTER; do
@@ -595,9 +636,10 @@ fi
 
 # Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
 # `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has.
-# Fails when git reports an error or warning, which it does without failing when it
-# cannot remove a file, and refuses a clone where the branch is a symbolic ref or git
-# resolves the upstream to another ref.
+# Runs no checkout hook, and fails when git reports an error or warning, which it does
+# without failing when it cannot remove a file. Refuses a clone where the branch is a
+# symbolic ref or another branch's name differs from it only in letter case, or where
+# git resolves the upstream to another ref.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
@@ -605,7 +647,14 @@ if git symbolic-ref -q "refs/heads/$1" > /dev/null; then
   echo "refs/heads/$1 is a symbolic ref, which the git channel does not support"
   exit 3
 fi
-if ! errors=$(git checkout -q -f -B "$1" "$2" 2>&1 > /dev/null) \
+# on a file system that ignores case, such a branch is the same ref
+other=$(git for-each-ref --format='%(refname)' refs/heads/ | grep -ixF "refs/heads/$1" | grep -vxF "refs/heads/$1")
+if [ -n "$other" ]; then
+  echo "$(echo "$other" | head -n 1) differs from refs/heads/$1 only in letter case, which the git channel does not support"
+  exit 3
+fi
+# the image's checkout hooks do not run on the seed
+if ! errors=$(git -c core.hooksPath=/dev/null checkout -q -f -B "$1" "$2" 2>&1 > /dev/null) \
   || printf '%s\n' "$errors" | grep -Eq '^(warning|error|fatal): '; then
   printf '%s\n' "$errors" >&2
   exit 1
@@ -749,15 +798,17 @@ wanted=$(printf '%s\n' "$updates" | sed -n 's/^update \([^ ]*\) .*/\1/p')
 # a pattern no ref name matches, when there are none
 wanted=${wanted:-//}
 loose=$(git rev-parse --git-path refs/remotes/origin) || exit 1
+refs=$(GIT_REF_PARANOIA=1 git for-each-ref --format='%(refname)' refs/remotes/origin/) || exit 1
+files=
+if [ -d "$loose" ]; then files=$(cd "$loose" && find . ! -type d) || exit 1; fi
 {
-  GIT_REF_PARANOIA=1 git for-each-ref --format='%(refname)' refs/remotes/origin/ || exit 1
-  if [ -d "$loose" ]; then
-    (cd "$loose" && find . ! -type d) | while IFS= read -r f; do
-      name=refs/remotes/origin/${f#./}
-      if git check-ref-format "$name"; then printf '%s\n' "$name"; fi
-    done
-  fi
-} | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED | sed 's/^/delete /' | git update-ref --no-deref --stdin || exit 1
+  printf '%s\n' "$refs"
+  printf '%s\n' "$files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    name=refs/remotes/origin/${f#./}
+    if git check-ref-format "$name"; then printf '%s\n' "$name"; fi
+  done
+} | sed '/^$/d' | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED | sed 's/^/delete /' | git update-ref --no-deref --stdin || exit 1
 $wanted
 WANTED
 printf '%s\n' "$updates" | git update-ref --no-deref --stdin || exit 1
@@ -886,7 +937,9 @@ root=$(scratch_root "") || { echo "no temporary directory: $root"; exit 1; }
 tmp=$root/$1 tip=$2
 mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
-{ echo "$tip"; sed 's/^/^/'; } | git pack-objects -q --revs --stdout > "$tmp/push.pack" || exit 1
+# without bitmaps, which would leave out every object the base reaches, history
+# before it included, which the shared repository does not hold
+{ echo "$tip"; sed 's/^/^/'; } | git -c pack.useBitmaps=false pack-objects -q --revs --stdout > "$tmp/push.pack" || exit 1
 echo "size $(($(wc -c < "$tmp/push.pack")))"
 """
 )
@@ -1095,18 +1148,18 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # `path` as its working tree, under no git environment variable or configuration but
 # its own and git's defaults (so no hook, filter or fsmonitor): sets the index to the
 # seed's tree, then resets index and working tree to the result's, which writes only
-# the paths that differ between them. A result file where `path` has a directory
-# replaces the directory, with whatever it holds. Fails when git reports any error or
-# warning but one about a malformed attributes file, which it does without failing when
-# it cannot remove a file or convert one, and when an entry
-# the result deletes is still there or cannot be inspected; a directory is left there
-# only where the result has one. The attributes that convert a file's content are the
-# result's own, given in the git directory's `info/attributes`, which outranks any
-# `.gitattributes` file in `path`. Every file and directory it creates is created
-# without group or other write permission.
-# $1 the temporary directory holding the pack and the attributes, $2 path, $3 the seed's
-# tree, $4 the result's tree, $5 1 when `path`'s repository holds the base, whose
-# objects the git directory borrows.
+# the paths that differ between them. Each file it writes holds its committed bytes:
+# the git directory's `info/attributes`, which outranks any `.gitattributes` file,
+# turns every line-ending, encoding and ident conversion off. A result file where
+# `path` has a directory replaces the directory, with whatever it holds. Fails when git
+# reports any error or warning but one about a malformed attributes file, which it does
+# without failing when it cannot remove a file, and when an entry the result deletes is
+# still there or cannot be inspected; a directory is left there only where the result
+# has one. Every file and directory it creates is created without group or other write
+# permission.
+# $1 the temporary directory holding the pack, $2 path, $3 the seed's tree, $4 the
+# result's tree, $5 1 when `path`'s repository holds the base, whose objects the git
+# directory borrows.
 _FINAL = r"""
 set -u
 umask 022
@@ -1118,7 +1171,8 @@ export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYS
 git init -q --bare --template= --object-format=sha1 "$GIT_DIR" || exit 1
 git config core.bare false || exit 1
 mkdir -p "$GIT_DIR/info" || exit 1
-cp "$tmp/attributes" "$GIT_DIR/info/attributes" || exit 1
+# every file as committed: no line-ending, encoding or ident conversion
+echo '* -text -eol -crlf -ident -working-tree-encoding' > "$GIT_DIR/info/attributes" || exit 1
 if [ "$5" = 1 ]; then
   (cd "$path/.git/objects" && pwd -P) > "$GIT_DIR/objects/info/alternates" || exit 1
 fi
@@ -1126,8 +1180,8 @@ git index-pack --stdin --fix-thin < "$tmp/result.pack" > /dev/null || exit 1
 mkdir -p "$path" || exit 1
 git read-tree "$seed" || exit 1
 # Git reports a malformed attributes file, in the result or only in path, without
-# failing; the git directory's own attributes outrank every such file, so those reports
-# alone do not fail the write.
+# failing; no attribute in those files changes what the write puts in path, so those
+# reports alone do not fail it.
 if ! git --work-tree="$path" read-tree --reset -u "$seed" "$result" 2> "$tmp/errors" \
   || grep -Evx \
     -e '.+ is not a valid attribute name: .+:[0-9]+' \
@@ -1193,21 +1247,6 @@ _TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 def _trusted_env(sandbox: SandboxEnvironment) -> dict[str, str]:
     return {} if _is_local(sandbox) else {"PATH": _TRUSTED_PATH}
-
-
-# the attributes that make git convert a file's content as it writes it
-_CONVERSIONS = ("text", "eol", "crlf", "ident", "working-tree-encoding")
-
-# a conversion attribute given, as its value, a word check-attr also uses for an
-# attribute's state, so that its output cannot tell the two apart
-_STATE_VALUE = re.compile(
-    rb"(?:"
-    + b"|".join(re.escape(a.encode()) for a in _CONVERSIONS)
-    + rb")=(?:set|unset|unspecified)"
-)
-
-# the start of an attributes line's quoted pattern, as git reads it
-_QUOTED_PATTERN = re.compile(rb'"(?:[^"\\]|\\.)*"')
 
 
 # Writes the paths that differ between the seed and `result` into the task's directory
@@ -1282,7 +1321,6 @@ async def _final_write(hub: Hub, result: str, name: str, env: dict[str, str]) ->
         ),
         bounded=False,
     )
-    attributes = await _result_attributes(hub, result)
     made = await _scratch(
         sandbox,
         None,
@@ -1295,7 +1333,6 @@ async def _final_write(hub: Hub, result: str, name: str, env: dict[str, str]) ->
         raise RuntimeError(_message(made))
     tmp = made.stdout.strip()
     await sandbox.write_file(f"{tmp}/result.pack", pack)
-    await sandbox.write_file(f"{tmp}/attributes", attributes)
     written = await _sh(
         sandbox,
         _FINAL,
@@ -1347,119 +1384,6 @@ async def _tree_paths(hub: Hub, tree: str) -> set[str]:
     return {
         name.decode(errors="surrogateescape") for name in names.split(b"\0") if name
     }
-
-
-# The final write's `info/attributes`: every conversion attribute unspecified, then, for
-# each path the write changes whose conversion attributes the result's own
-# `.gitattributes` files specify, those attributes, matched to that path alone.
-async def _result_attributes(hub: Hub, result: str) -> bytes:
-    lines = [b"* " + b" ".join(b"!" + a.encode() for a in _CONVERSIONS) + b"\n"]
-    changed = await _host_git(
-        hub.git_dir,
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        hub.seed,
-        result,
-        bounded=False,
-    )
-    if not changed:
-        return b"".join(lines)
-    await _check_attribute_values(hub, result)
-    index = hub.root / f"attributes-{uuid.uuid4().hex}"
-    env = {"GIT_INDEX_FILE": str(index), "GIT_ATTR_NOSYSTEM": "1"}
-    try:
-        await _host_git(hub.git_dir, "read-tree", result, env=env, bounded=False)
-        output = await _host_git(
-            hub.git_dir,
-            "-c",
-            f"core.attributesFile={os.devnull}",
-            "check-attr",
-            "--cached",
-            "-z",
-            "--stdin",
-            *_CONVERSIONS,
-            input=changed,
-            env=env,
-            bounded=False,
-        )
-    finally:
-        index.unlink(missing_ok=True)
-    fields = output.split(b"\0")
-    specified: dict[bytes, list[bytes]] = {}
-    for at in range(0, len(fields) - 2, 3):
-        path, attribute, value = fields[at : at + 3]
-        if value == b"set":
-            setting = attribute
-        elif value == b"unset":
-            setting = b"-" + attribute
-        elif value == b"unspecified":
-            setting = b"!" + attribute
-        else:
-            setting = attribute + b"=" + value
-        specified.setdefault(path, []).append(setting)
-    for path, settings in specified.items():
-        if any(not setting.startswith(b"!") for setting in settings):
-            lines.append(_attribute_pattern(path) + b" " + b" ".join(settings) + b"\n")
-    return b"".join(lines)
-
-
-# Raises RuntimeError when one of the result's `.gitattributes` files gives a conversion
-# attribute a value `_result_attributes()` would read as a state: in an attribute of a
-# line, after its pattern or macro name, never in a comment or a pattern.
-async def _check_attribute_values(hub: Hub, result: str) -> None:
-    entries = await _host_git(hub.git_dir, "ls-tree", "-r", "-z", result, bounded=False)
-    for entry in entries.split(b"\0"):
-        info, _, path = entry.partition(b"\t")
-        fields = info.split()
-        if (
-            len(fields) != 3
-            or fields[1] != b"blob"
-            or path.rsplit(b"/", 1)[-1] != b".gitattributes"
-        ):
-            continue
-        content = await _host_git(
-            hub.git_dir, "cat-file", "blob", fields[2].decode(), bounded=False
-        )
-        # git skips a byte-order mark at the start of the file
-        content = content.removeprefix(b"\xef\xbb\xbf")
-        for attribute in (
-            a for line in content.split(b"\n") for a in _attributes(line)
-        ):
-            if _STATE_VALUE.fullmatch(attribute):
-                raise RuntimeError(
-                    f"the result's {path.decode(errors='replace')} gives {attribute.decode()}, a value the final write cannot tell from the attribute's state; remove it or give another value."
-                )
-
-
-# the attributes an attributes file's line gives, as git splits it: none for a blank
-# line or a comment, else the words after its pattern (quoted, or else up to the first
-# blank) or its macro's name
-def _attributes(line: bytes) -> list[bytes]:
-    line = line.strip(b" \t\r")
-    if not line or line.startswith(b"#"):
-        return []
-    quoted = _QUOTED_PATTERN.match(line)
-    blank = re.search(rb"[ \t\r]", line)
-    rest = line[quoted.end() :] if quoted else line[blank.end() :] if blank else b""
-    words = rest.strip(b" \t\r")
-    return re.split(rb"[ \t\r]+", words) if words else []
-
-
-# an attributes pattern that matches one path from the top of the working tree, quoted
-# so that any byte of the path is taken literally
-def _attribute_pattern(path: bytes) -> bytes:
-    pattern = b"/" + re.sub(rb"([*?\[\\])", rb"\\\1", path)
-    quoted = bytearray(b'"')
-    for byte in pattern:
-        if byte in b'"\\':
-            quoted += b"\\" + bytes([byte])
-        elif byte < 0x20 or byte >= 0x7F:
-            quoted += f"\\{byte:03o}".encode()
-        else:
-            quoted.append(byte)
-    return bytes(quoted + b'"')
 
 
 # the seconds left before the innermost deadline, as a sandbox command's timeout
