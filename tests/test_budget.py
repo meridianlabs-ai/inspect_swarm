@@ -1792,6 +1792,30 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
     assert statuses == {"spender": "submitted", "waiter": "cancelled"}
 
 
+@pytest.mark.parametrize(
+    "limits, kind",
+    [
+        pytest.param({"cost_limit": 1.5}, "cost", id="cost"),
+        pytest.param({"token_limit": TOKENS_PER_CALL - 1}, "token", id="token"),
+    ],
+)
+def test_the_watch_holds_the_sample_nodes_own_error(
+    tmp_path: Path, limits: dict[str, Any], kind: str
+) -> None:
+    # one call exceeds the sample's limit; the member consumes the sample's error, so
+    # the limit the sample records is the one the watch held, which is the error of
+    # the sample's own node: the message of its limit event
+    gc.collect()
+    model = scripted_model(cost=2.0)
+    agent_swarm = swarm(
+        _consuming(model), channels=[], budget=Budget(derive=False, grace=0)
+    )
+    sample = _eval_then_mark(tmp_path, agent_swarm, model, **limits)
+    [event] = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert sample.limit is not None
+    assert (sample.limit.type, sample.limit.reason) == (kind, event.message)
+
+
 def test_without_derived_caps_a_call_completing_after_a_stop_is_charged_to_the_sample(
     tmp_path: Path,
 ) -> None:
