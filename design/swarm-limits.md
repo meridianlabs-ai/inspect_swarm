@@ -26,7 +26,7 @@ It builds on the sibling designs and uses their terms:
 
 Nothing here depends on the ORBIT port ([swarm-orbit.md](swarm-orbit.md)).
 
-Code references are to inspect_ai at `aa20052a`, the commit swarm.md cites, and to inspect_swe at `a54461e7`. The spikes below ran against inspect_ai `fccfb298`, whose only source change from `aa20052a` is in `log/_convert.py`, so the line numbers hold for both. The bridge's limit routing ([Bridged generations](#bridged-generations)) is cited at inspect_ai `3c753749`. Paths are relative to the inspect_ai root unless noted.
+Code references are to inspect_ai at `aa20052a`, the commit swarm.md cites, and to inspect_swe at `a54461e7`. The spikes below ran against inspect_ai `fccfb298` unless a different version is stated, whose only source change from `aa20052a` is in `log/_convert.py`, so the line numbers hold for both. The bridge's limit routing ([Bridged generations](#bridged-generations)) is cited at inspect_ai `3c753749`. Paths are relative to the inspect_ai root unless noted.
 
 ## Why
 
@@ -64,7 +64,7 @@ Each of these changes what the swarm's budget code must do. The users who need i
 
 ## Current behaviour
 
-This section covers only what the design depends on. Claims marked *spike* were checked by running code against inspect_ai `fccfb298` with `mockllm` returning 50 tokens per call; the scripts are summarised with each claim and become tests ([Testing](#testing)).
+This section covers only what the design depends on. Claims marked *spike* were checked by running code against inspect_ai `fccfb298`, unless a different version is stated, with `mockllm` returning 50 tokens per call; the scripts are summarised with each claim and become tests ([Testing](#testing)).
 
 ### Limit trees
 
@@ -83,7 +83,7 @@ This section covers only what the design depends on. Claims marked *spike* were 
 | turn | once per generation, before the check | as cost | Works. `turn_limit(N)` allows N generations and refuses the next one before dispatch. |
 | message | not recorded | the leaf only, against the calling conversation's length (`_limit.py:743-757`, `:1336-1357`), before each generate with `>=` (`_model.py:1027-1029`) and on every append to an `AgentState` or `TaskState` message list (`src/inspect_ai/util/_limited_conversation.py:8-24`) | Per conversation. A member's own `message_limit` replaces the sample's for that member; a node above the members is never checked when members have their own. |
 | time | wall clock from entry | a cancel scope with a deadline; on expiry everything inside is cancelled and the error is raised where the `with` was opened (`_limit.py:1384-1436`) | Works. Calls in flight are cancelled. |
-| working | a node's usage is its wall clock less the sample's waiting time in that interval. Inspect deducts a known wait only while no known work overlaps it anywhere in the sample (inspect-ai 0.3.283, inspect_ai#5880). Known waits include connection slots, model retries, pauses and `suspend_working_limit()` blocks; known work includes model calls, sandbox commands and tool calls. Code Inspect does not track is charged when no wait is open and goes uncharged during a deducted one. | by `monitor_working_limit()`, which while it runs polls the sample's root node and every working limit still open in the sample's solvers once a second, from the sample's task group (inspect-ai 0.3.298, inspect_ai#7268); a normal checkpoint resume checks the root. A scope that closes between ticks is not checked, and neither is solver cleanup after the monitor exits. Hooks, scorers and standalone runs follow [`working_limit()`](https://inspect.aisi.org.uk/reference/inspect_ai.util.html#working_limit)'s own rules. | Works, to the second, while the monitor runs. A reached nested limit cancels its scope, and `LimitExceededError` is raised where its `with` was opened. |
+| working | a node's usage is its wall clock less the sample's waiting time in that interval. Inspect deducts a known wait only while no known work overlaps it anywhere in the sample (inspect-ai 0.3.283, inspect_ai#5880). Known waits include connection slots, model retries, pauses and `suspend_working_limit()` blocks; known work includes model calls, sandbox commands and tool calls. Inspect tracks direct sandbox executions. It does not track the lifetime of an `exec_remote()` process or a launcher inside `sandbox_agent_bridge()`. Bridged host tool calls count separately. Code Inspect does not track is charged when no wait is open and goes uncharged during a deducted one. | by `monitor_working_limit()`, which while it runs polls the sample's root node and every working limit still open in the sample's solvers once a second, from the sample's task group (inspect-ai 0.3.298, inspect_ai#7268); a normal checkpoint resume checks the root. A scope that closes between ticks is not checked, and neither is solver cleanup after the monitor exits. Hooks, scorers and standalone runs follow [`working_limit()`](https://inspect.aisi.org.uk/reference/inspect_ai.util.html#working_limit)'s own rules. | Works, to the second, while the monitor runs. A reached nested limit cancels its scope, and `LimitExceededError` is raised where its `with` was opened. The sample limit takes precedence. If nested unshielded scopes expire together, only the outermost raises `LimitExceededError`. |
 
 Two more facts about working time:
 
