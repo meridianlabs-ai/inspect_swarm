@@ -83,7 +83,7 @@ Each item a deep dive assigns to a milestone, with the milestone it is in and wh
 |---|---|---|---|
 | Swarm nodes, `Budget`, member wrapper, stopping, exhaustion, ledger | [swarm-limits.md](swarm-limits.md) | M1 | The cap and the ledger are what M1's comparisons rest on |
 | Budget splits and the sweep example | [swarm-limits.md Budget splits as a sweep axis](swarm-limits.md#budget-splits-as-a-sweep-axis) | M1 | Budget split is one of the library's sweepable axes ([swarm.md Goals](swarm.md#goals)); small, and a leaf of the graph |
-| Optional ledger refinements (judging native compactions per call; a status code on errored model events) | [swarm-limits.md Not this design](swarm-limits.md#not-this-design) | Optional, alongside M1, not blocking | They relax the ledger's completeness rules; the ledger works without them |
+| Optional ledger refinements (judging native compactions per call; proving that an errored attempt cost nothing) | [swarm-limits.md Not this design](swarm-limits.md#not-this-design) | Optional, alongside M1, not blocking | They relax the ledger's completeness rules; the ledger works without them |
 | Record and `first` | [swarm-scoring.md](swarm-scoring.md#what-the-swarm-records) | M1 | M1's answer and the record scorers read |
 | Per-member sandboxes, `member(sandbox=, visible_sandboxes=)` | [Lean Rec. 1](swarm-lean-open-problems.md#1-m2-per-member-sandboxes-as-an-opt-in-member-field) | M2 | Needed by the external port; internal first use runs on the shared default (decision: Ransom, 2026-10-07) |
 | Agent-raised custom limit ends only the member | [Lean Rec. 2](swarm-lean-open-problems.md#2-m2-an-agent-raised-custom-limit-ends-only-the-member) | M2 | Needed by the external port; until then such an error ends the sample loudly, as it does for any agent today, rather than producing a wrong result |
@@ -136,7 +136,7 @@ flowchart LR
   M1_8 --> M1_13
   M1_9 --> M1_13
   AI3[AI-3 per-call compaction judgement, optional]
-  AI4[AI-4 errored-event status, optional]
+  AI4[AI-4 zero-spend errored attempts, optional]
   AI7[AI-7 store-event switch] --> M1_14[M1-14 store events off in the swarm]
   M1_4 --> M1_14
   M1_14 --> M1_13
@@ -172,9 +172,9 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 - Depends on: nothing. Nothing in M1 depends on it.
 - Implements: the "Judging native compactions per call" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design). The question is undecided; this plan carries it as optional.
 
-**AI-4 (optional). A status code on errored model events.** Lets the ledger count a verified pre-inference rejection (an HTTP 429) as zero spend instead of unknown.
+**AI-4 (optional). Proving that an errored attempt cost nothing.** A signal beyond the HTTP status that model events can already record, showing that the provider ran no inference and billed nothing, would let the ledger count a verified pre-inference rejection (an HTTP 429) as zero spend instead of unknown.
 - Depends on: nothing. Nothing in M1 depends on it.
-- Implements: the "Errored model events keep no status code" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design); undecided.
+- Implements: the "Proving that an errored attempt cost nothing" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design); undecided.
 
 **AI-7. The store-event switch.** A context-scoped switch, a `ContextVar` with a context manager to enter it, that `track_store_changes()` and the checkpointing span (`SpanRotationScope`, when it snapshots the store for a span) read when a span is entered: spans entered inside it take no snapshots and log no `StoreEvent`, and spans entered before it diff as usual. The switch is `suspend_store_events()`, private (not exported from `inspect_ai.util`): inspect_swarm imports it from `inspect_ai.util._store`. It changes nothing outside the switch, and leaves the raising-span path and meridianlabs-ai/inspect_ai#589's general fix to their own pull requests ([swarm.md Not this design](swarm.md#not-this-design)).
 - Files: `src/inspect_ai/log/_transcript.py`, `src/inspect_ai/util/_span.py`, `src/inspect_ai/util/_store.py`.
