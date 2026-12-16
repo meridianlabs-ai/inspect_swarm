@@ -188,7 +188,7 @@ def shadowing() -> Agent:
         (
             lambda: member(member_worker, limits=[working_limit(10)]),
             ValueError,
-            "working limit",
+            "working limit.*queued behind other members' model calls.*Use a time limit",
         ),
     ],
 )
