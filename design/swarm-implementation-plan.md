@@ -168,6 +168,7 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 - Implements: [swarm.md Members](swarm.md#members) ("Per-member tool state") and [open question 2](swarm.md#open-questions) (decision: Ransom, 2026-10-09); swarm-api.md implementation plan step 1's second pull request.
 
 **AI-3 (optional). Judging native compactions per call.** Inspect already writes a model event for each native compaction it dispatches; judging those events per call would let the ledger stop treating every run whose swarm used a native-compaction provider as a lower bound.
+- Owner: inspect_swarm. The capability check it replaces is the ledger's (`_ledger.py`); it is listed here because any inspect_ai work it needs depends on what evidence per-call judgement turns out to need.
 - Files and tests: the ledger in inspect_swarm, and inspect_ai's model events if per-call judgement needs more from them; to be scoped when proposed.
 - Depends on: nothing. Nothing in M1 depends on it.
 - Implements: the "Judging native compactions per call" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design). The question is undecided; this plan carries it as optional.
