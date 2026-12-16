@@ -253,8 +253,8 @@ def _nested_working_limit(limit: float, seconds: float) -> Solver:
     return solve
 
 
-def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
-    # the sample's monitor polls only the root node, so a nested working limit never fires
+def test_pinned_nested_working_limit_is_enforced(tmp_path: Path) -> None:
+    # the sample's monitor also checks nested working limits on its once-a-second tick
     [log] = eval(
         Task(dataset=[Sample(input="x")], solver=_nested_working_limit(0.2, 1.5)),
         model="mockllm/model",
@@ -265,7 +265,7 @@ def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
     assert log.samples is not None
     sample = log.samples[0]
     assert sample.limit is None
-    assert sample.metadata["error"] is None
+    assert sample.metadata["error"] == "working"
 
 
 @pytest.mark.anyio
