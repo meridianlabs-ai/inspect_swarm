@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unicodedata
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
@@ -233,11 +232,11 @@ scratch_root() {
 }
 """
 
-# A shell function for the scripts that check a repository the channel uses, run in
-# its working tree: prints the first git setting in effect there that the channel does
-# not support, or nothing. The channel stages, clones and pushes as a plain repository
-# does, so a task or member repository that changes how git stages, checks out or
-# routes a push is refused at the start rather than reproduced.
+# A shell function for the seed's script, run in the task repository's working tree:
+# prints the first git setting in effect there that the channel does not support, or
+# nothing. The channel stages as a plain repository does, so a task repository that
+# changes how git stages, checks out or routes a push is refused at the start rather
+# than reproduced.
 _UNSUPPORTED = r"""
 unsupported() {
   git rev-parse --absolute-git-dir > /dev/null || { echo "a git directory git cannot read"; return 0; }
@@ -571,166 +570,99 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 
 # Clones
 
-# Makes a member's clone, as the member. In a shared sandbox (a source given) it is a
-# clone of `path`'s repository sharing its objects when there is a base, and otherwise a
-# new repository; in a member's own sandbox it is the repository already at the clone's
-# directory, which must keep its git directory there, use SHA-1 and hold the base, or a
-# new one where there is neither base nor repository. Refuses a clone whose settings the channel does not support. Then
-# sets the member's identity as author and committer, `origin`'s URL, which does not
-# exist, and the standard mapping of its branches to `origin/*`; refuses a clone whose
-# configuration sends `origin` anywhere else or gives commits another identity, or that
-# has a ref in the way of `origin/*`, and a new shared clone where something already is.
+# Makes a member's clone, as the member: a new repository at the clone's directory,
+# whose configuration the channel writes alone. In a shared sandbox (a source given)
+# the directory must be absent or empty, and with a base the repository reads the
+# objects of `path`'s repository, and its shallow boundary. In a member's own sandbox, a
+# repository already at the directory, which must keep its git directory there and use
+# SHA-1, is moved into the new one's git directory as `image`; the new repository reads
+# its objects and shallow boundary, and its index starts as the image's HEAD, so that
+# the checkout removes the files the seed deletes. With a base, a member's own sandbox
+# needs such a repository. Then sets the member's identity as author and committer,
+# `origin`'s URL, which does not exist, the standard mapping of its branches to
+# `origin/*`, and the repository's own hooks directory, which outranks one configured
+# elsewhere; refuses a clone without the base, a member name git would change, and
+# environment that gives commits another identity.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
-# (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 the
-# temporary directory's name.
-_CLONE = (
-    _SCRATCH_ROOT
-    + _UNSUPPORTED
-    + r"""
+# (empty without one), $4 the member's name, $5 its email, $6 origin's URL.
+_CLONE = r"""
 set -u
-dir=$1 source=$2 base=$3 checked=0
+dir=$1 source=$2 base=$3
 refuse() { echo "$1"; exit 3; }
 # git drops some characters from a name, so the member's must be one it keeps
 case $(cd / && GIT_AUTHOR_NAME=$4 GIT_AUTHOR_EMAIL=$5 git var GIT_AUTHOR_IDENT 2> /dev/null) in
   "$4 <$5> "*) ;;
   *) refuse "cannot give commits the member's name $4 as it is: git drops < and > from a name, and some punctuation and spaces from its ends" ;;
 esac
-check_settings() {
-  setting=$(unsupported)
-  [ -z "$setting" ] || refuse "has a git repository that uses $setting, which the git channel does not support"
-}
+objects= shallow= head=
 if [ -n "$source" ]; then
+  if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
+    refuse "already exists and is not an empty directory"
+  fi
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
-    root=$(scratch_root "") || { echo "no temporary directory: $root"; exit 1; }
-    tmp=$root/$7
-    mkdir -m 700 "$tmp" || exit 1
-    # The task's repository may belong to another user. Trust it for this clone alone,
-    # beside the member's own global configuration: git 2.34's ownership check reads
-    # safe.directory from global or system configuration only.
-    if [ -n "${GIT_CONFIG_GLOBAL:-}" ]; then
-      git config --file "$tmp/config" --add include.path "$GIT_CONFIG_GLOBAL" || exit 1
-    else
-      git config --file "$tmp/config" --add include.path "${XDG_CONFIG_HOME:-${HOME:-/}/.config}/git/config" || exit 1
-      git config --file "$tmp/config" --add include.path "${HOME:-/}/.gitconfig" || exit 1
-    fi
-    git config --file "$tmp/config" --add safe.directory "$src" || exit 1
-    git config --file "$tmp/config" --add safe.directory "$src/.git" || exit 1
-    # the clone writes its refs running no hook, as every later ref write does
-    GIT_CONFIG_GLOBAL=$tmp/config git -c core.hooksPath=/dev/null clone -q --shared --no-checkout --origin origin -- "$src" "$dir" || exit 1
-  else
-    if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
-      refuse "already exists and is not an empty directory"
-    fi
-    git init -q --object-format=sha1 "$dir" || exit 1
+    objects=$(cd "$src/.git/objects" && pwd -P) || exit 1
+    shallow=$src/.git/shallow
   fi
+  git init -q --template= --object-format=sha1 "$dir" || exit 1
 elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
-  # the repository's own files lie in the clone's directory, never elsewhere
+  # the image's repository keeps its own files in the clone's directory
   { [ -d "$dir/.git" ] && [ ! -L "$dir/.git" ] && [ ! -e "$dir/.git/commondir" ]; } \
     || refuse "has a git repository whose files lie elsewhere (a .git that is a file or link, as a linked worktree or a separate git directory has), which the git channel does not support"
-  # git reads that .git, not a repository around the directory
-  d=$(cd "$dir" && pwd -P) || exit 1
-  [ "$(git -C "$dir" rev-parse --absolute-git-dir 2> /dev/null)" = "$d/.git" ] \
+  format=$(git --git-dir="$dir/.git" rev-parse --show-object-format 2> /dev/null) \
     || refuse "has a .git directory that git does not read as a repository"
-  format=$(git -C "$dir" rev-parse --show-object-format) || exit 1
   [ "$format" = sha1 ] || refuse "has a git repository whose object format is $format, and the git channel supports only SHA-1"
-  # before any object lookup, which a partial clone could pass to its remote
-  (cd "$dir" && check_settings) || exit
-  checked=1
-  echo reused
-  if [ -n "$base" ]; then
-    git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null \
-      || refuse "has a git repository that lacks the base commit $base"
-  fi
+  head=$(git --git-dir="$dir/.git" rev-parse -q --verify HEAD) || head=
+  aside=$dir/.git-inspect-swarm-$$
+  mv "$dir/.git" "$aside" || exit 1
+  git init -q --template= --object-format=sha1 "$dir" || exit 1
+  mv "$aside" "$dir/.git/image" || exit 1
+  # relative to the clone's object directory, so that a later clone made here reaches
+  # this one's image too
+  objects=../image/objects shallow=.git/image/shallow
 elif [ -n "$base" ]; then
   refuse "has no git repository, and the shared repository's base is $base"
 else
-  git init -q --object-format=sha1 "$dir" || exit 1
+  git init -q --template= --object-format=sha1 "$dir" || exit 1
 fi
+# from here on, paths are the clone's own
 cd "$dir" || exit 1
-[ $checked = 1 ] || check_settings
+if [ -n "$objects" ]; then
+  printf '%s\n' "$objects" > .git/objects/info/alternates || exit 1
+  if [ -f "$shallow" ]; then cp "$shallow" .git/shallow || exit 1; fi
+fi
 for who in user author committer; do
-  git config --replace-all "$who.name" "$4" || exit 1
-  git config --replace-all "$who.email" "$5" || exit 1
+  git config "$who.name" "$4" || exit 1
+  git config "$who.email" "$5" || exit 1
 done
-git config --replace-all remote.origin.url "$6" || exit 1
-git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
-[ "$(git config --get-all remote.origin.fetch)" = '+refs/heads/*:refs/remotes/origin/*' ] \
-  || refuse "has git configuration outside the clone that adds an origin fetch refspec (remote.origin.fetch)"
-[ "$(git remote get-url --all origin)" = "$6" ] && [ "$(git remote get-url --push --all origin)" = "$6" ] \
-  || refuse "has git configuration that sends origin elsewhere (remote.origin.url set outside the clone, or a url.*.insteadOf or pushInsteadOf rule)"
+git config remote.origin.url "$6" || exit 1
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
+git config core.hooksPath "$(pwd -P)/.git/hooks" || exit 1
 for who in AUTHOR COMMITTER; do
   case $(git var "GIT_${who}_IDENT") in
     "$4 <$5> "*) ;;
-    *) refuse "has git configuration or environment that gives commits another $(echo "$who" | tr A-Z a-z) than the member (an include, or GIT_${who}_NAME or GIT_${who}_EMAIL)" ;;
+    *) refuse "has git environment that gives commits another $(echo "$who" | tr A-Z a-z) than the member (GIT_${who}_NAME or GIT_${who}_EMAIL)" ;;
   esac
 done
-if git show-ref -q --verify refs/remotes/origin; then
-  refuse "has a ref named refs/remotes/origin, which leaves no room for origin's branches"
+if [ -n "$base" ]; then
+  git cat-file -e "$base^{commit}" 2> /dev/null || refuse "has a git repository that lacks the base commit $base"
 fi
+if [ -n "$head" ]; then git read-tree "$head" || exit 1; fi
 """
-)
 
-# Checks the clone's `branch` out at the seed, tracked files forced to the seed's, with
-# `refs/remotes/origin/<branch>` as its upstream, whatever other refs the clone has.
-# Writes every tracked file again, with its executable bit, whatever the index recorded
-# of the file before: the index's entries are kept and their file data cleared. Git
-# writes each file as its checkout does, line-ending and encoding conversions included,
-# but runs no smudge filter, so a file such as a Git LFS pointer is written as
-# committed; and runs no hook. Fails when git reports an error or warning, which it
-# does without failing when it cannot remove a file. Refuses a clone where the branch
-# is a symbolic ref, or where another branch's name, or a directory of it, differs from
-# the branch's, or a directory of it, only in letter case, or where git resolves the
-# upstream to another ref; one that would write the seed's symbolic links as plain
-# files; and a reused clone, whose files the image may have put in place through a
-# smudge filter, where git has a smudge or process filter configured and any attributes
-# file git could read mentions `filter`.
-# $1 the branch, $2 the seed, $3 `reused` for a repository the clone did not make.
+# Checks the clone's `branch` out at the seed, with `refs/remotes/origin/<branch>` as
+# its upstream: writes every file the seed tracks, with its executable bit, and removes
+# those the index tracks and the seed does not. Runs no smudge filter, those configured
+# outside the clone included, so a file such as a Git LFS pointer is written as
+# committed. Fails when git reports an error or warning, which it does without failing
+# when it cannot remove a file.
+# $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
-branch=$1 seed=$2 reused=$3
-if git symbolic-ref -q "refs/heads/$1" > /dev/null; then
-  echo "refs/heads/$1 is a symbolic ref, which the git channel does not support"
-  exit 3
-fi
-# on a file system that ignores case, such a name is the same file or directory; the
-# Kelvin sign and the long s are the characters such a file system takes for ASCII ones
-other=$(git for-each-ref --format='%(refname)' refs/heads/ | awk -v want="refs/heads/$1" \
-  -v kelvin="$(printf '\342\204\252')" -v long_s="$(printf '\305\277')" '
-  function fold(s) { gsub(kelvin, "k", s); gsub(long_s, "s", s); return tolower(s) }
-  BEGIN { n = split(want, w, "/") }
-  { m = split($0, r, "/")
-    for (i = 1; i <= n && i <= m && fold(r[i]) == fold(w[i]); i++)
-      if (r[i] != w[i]) { print; exit } }')
-if [ -n "$other" ]; then
-  echo "$other and refs/heads/$1 have a name or directory that differs only in letter case, which the git channel does not support"
-  exit 3
-fi
-if [ "$(git config --type=bool core.symlinks 2> /dev/null)" = false ] \
-  && git ls-tree -r "$seed" | cut -c1-6 | grep -qx 120000; then
-  echo "has core.symlinks set to false, which would write the seed's symbolic links as plain files"
-  exit 3
-fi
-# the image's checkout hooks and smudge filters do not run on the seed
-set -- -c core.hooksPath=/dev/null
-driver=$(git config --name-only --get-regexp '^filter\..*\.(smudge|process)$' | head -n 1)
-if [ "$reused" = reused ] && [ -n "$driver" ]; then
-  # every attributes file git could read, as text: the seed's, the working tree's, the
-  # repository's own, the user's and the system's
-  global=$(git config --path core.attributesFile) || global=${XDG_CONFIG_HOME:-${HOME:-/}/.config}/git/attributes
-  system=$(git var GIT_ATTR_SYSTEM 2> /dev/null) || system=/etc/gitattributes
-  info=$(git rev-parse --git-path info/attributes) || exit 1
-  found=$(git grep -l -F filter "$seed" -- ':(glob)**/.gitattributes' | head -n 1)
-  [ -n "$found" ] || found=$(find . -path ./.git -prune -o -name .gitattributes -type f -exec grep -l -F filter {} + | head -n 1)
-  [ -n "$found" ] || found=$(grep -l -s -F filter "$info" "$global" "$system" | head -n 1)
-  if [ -n "$found" ]; then
-    echo "has a git filter configured ($driver) and attributes that mention filter ($found), so the git channel, which writes the seed's files as committed, could replace content its image put in place"
-    exit 3
-  fi
-fi
-# no recorded size, time or mode makes git keep a file as it is
-git ls-files -s -z | git "$@" update-index -z --index-info || exit 1
-filters=$(git config --name-only --get-regexp '^filter\..*\.(smudge|process)$' | sed 's/^filter\.\(.*\)\.[^.]*$/\1/' | sort -u)
+branch=$1 seed=$2
+set --
+# a required driver with no smudge command, too, which git would refuse to check out
+filters=$(git config --name-only --get-regexp '^filter\..*\.(smudge|process|required)$' | sed 's/^filter\.\(.*\)\.[^.]*$/\1/' | sort -u)
 export no_filter= filter_optional=false
 while IFS= read -r f; do
   [ -z "$f" ] || set -- "$@" --config-env="filter.$f.smudge=no_filter" \
@@ -743,21 +675,17 @@ if ! errors=$(git "$@" checkout -q -f -B "$branch" "$seed" 2>&1 > /dev/null) \
   printf '%s\n' "$errors" >&2
   exit 1
 fi
-git config --replace-all "branch.$branch.remote" origin || exit 1
-git config --replace-all "branch.$branch.merge" "refs/heads/$branch" || exit 1
-upstream=$(git rev-parse -q --verify --symbolic-full-name "$branch@{upstream}") || upstream=
-if [ "$upstream" != "refs/remotes/origin/$branch" ]; then
-  echo "git resolves the branch's upstream to ${upstream:-no ref}, not refs/remotes/origin/$branch"
-  exit 3
-fi
+git config branch."$branch".remote origin || exit 1
+git config branch."$branch".merge "refs/heads/$branch" || exit 1
 """
 
 
 # Makes a member's clone and brings it to the hub's branches (`tips`), with the hub's
 # branch checked out at the seed. `source` is `path` in a shared sandbox, whose
-# repository the clone is made from, or None when the clone is the repository at the
-# target's directory in the member's own sandbox. Raises RuntimeError naming the
-# sandbox and the clone's directory.
+# repository's objects the clone reads, or None in the member's own sandbox, where the
+# repository at the target's directory, if any, is kept inside the clone's. Refuses a
+# member's own sandbox when an attributes file of the seed mentions `filter`. Raises
+# RuntimeError naming the sandbox and the clone's directory.
 async def make_clone(
     hub: Hub,
     target: GitTarget,
@@ -769,29 +697,24 @@ async def make_clone(
 ) -> None:
     where = f"git channel: the clone {target.dir!r} in sandbox {sandbox_name!r}"
     _check_local_path(target.sandbox, target.dir, where)
-    name = _scratch_name()
-    try:
-        result = await _start_call(
-            _sh(
-                target.sandbox,
-                _CLONE,
-                _shell_path(target.dir),
-                _shell_path(source) if source else "",
-                hub.base or "",
-                member,
-                f"{member}@inspect-swarm.invalid",
-                ORIGIN_URL,
-                name,
-                user=target.user,
-            ),
-            f"{where} could not be made",
-        )
-    finally:
-        if source and hub.base:
-            await _remove(target.sandbox, target.user, name)
+    if source is None:
+        await _check_seed_filters(hub, where)
+    result = await _start_call(
+        _sh(
+            target.sandbox,
+            _CLONE,
+            _shell_path(target.dir),
+            _shell_path(source) if source else "",
+            hub.base or "",
+            member,
+            f"{member}@inspect-swarm.invalid",
+            ORIGIN_URL,
+            user=target.user,
+        ),
+        f"{where} could not be made",
+    )
     if not result.success:
         raise RuntimeError(f"{where} {_message(result)}")
-    reused = "reused" in _lines(result.stdout)
     try:
         await fetch(hub, target, tips)
     except ToolError as ex:
@@ -805,7 +728,6 @@ async def make_clone(
             _CHECKOUT,
             hub.branch,
             hub.seed,
-            "reused" if reused else "",
             user=target.user,
             cwd=target.dir,
         ),
@@ -815,39 +737,42 @@ async def make_clone(
         raise RuntimeError(f"{failure}: {_message(result)}")
 
 
+# Refuses a member's own sandbox when the text `filter` appears in any of the seed's
+# `.gitattributes` files, in any letter case: the sandbox's files may hold content its image put in place
+# through a filter, as Git LFS's assets are, which the clone's checkout would replace
+# with the files as committed. Refuses, too, when the host cannot read them.
+async def _check_seed_filters(hub: Hub, where: str) -> None:
+    try:
+        names = await _host_git(
+            hub.git_dir, "ls-tree", "-r", "-z", "--name-only", hub.seed
+        )
+        for name in names.split(b"\0"):
+            # in any letter case, which a file system that ignores case opens too
+            if posixpath.basename(name).lower() != b".gitattributes":
+                continue
+            path = os.fsdecode(name)
+            text = await _host_git(
+                hub.git_dir, "cat-file", "blob", f"{hub.seed}:{path}"
+            )
+            if b"filter" in text:
+                raise RuntimeError(
+                    f"{where}: the seed's {path!r} mentions filter, and a member's own sandbox may hold content its image put in place through a filter such as Git LFS's, which the clone would replace with the files as committed; give the member a shared sandbox."
+                )
+    except (_GitError, TimeoutError, OSError) as ex:
+        raise RuntimeError(
+            f"{where}: git on the host could not read the seed's attributes: {type(ex).__name__}: {ex}"
+        ) from ex
+
+
 # Fetch
 
-# Marks the fetch as the clone's latest, then reports what the clone holds of the hub:
-# writes a new object, made from the fetch's number, to `refs/swarm/fetch-epoch` and
-# prints it, so that the ref changes of every earlier fetch, which check for their own
-# object, change nothing from now on. Moves the ref only forward: refuses when it holds
-# the mark of a fetch with this number or a higher one, which has started since, so
-# that a probe that runs late cannot take the mark from a later fetch. Then refuses
-# when the clone lacks the base, and prints the commits among the hub's tips and the
-# tips of the clone's own and `origin/*` branches that it holds.
-# $1 the base (empty without one), $2 the fetch's number, then the hub's branch tips.
+# Reports what the clone holds of the hub: refuses when the clone lacks the base, then
+# prints the commits among the hub's tips and the tips of the clone's own and
+# `origin/*` branches that it holds.
+# $1 the base (empty without one), then the hub's branch tips.
 _FETCH_PROBE = r"""
 set -u
-base=$1 number=$2; shift 2
-epoch=$(printf 'inspect-swarm fetch %s\n' "$number" | git hash-object -w --stdin) || exit 1
-while :; do
-  old=$(git rev-parse -q --verify refs/swarm/fetch-epoch) || old=
-  if [ -n "$old" ]; then
-    last=$(git cat-file blob "$old" 2> /dev/null | sed -n 's/^inspect-swarm fetch \([0-9][0-9]*\)$/\1/p')
-    if [ -z "$last" ]; then
-      echo "this clone's refs/swarm/fetch-epoch holds something other than a fetch's mark, so it cannot fetch"
-      exit 3
-    fi
-    if [ "$last" -ge "$number" ]; then
-      echo "a later fetch of this clone has started"
-      exit 3
-    fi
-  fi
-  # only from the mark just read; another fetch's mark in between is read again
-  err=$(git -c core.hooksPath=/dev/null update-ref --no-deref refs/swarm/fetch-epoch "$epoch" "$old" 2>&1) && break
-  [ "$(git rev-parse -q --verify refs/swarm/fetch-epoch)" != "$old" ] || { printf '%s\n' "$err" >&2; exit 1; }
-done
-echo "epoch $epoch"
+base=$1; shift
 if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
   echo "this clone no longer holds the shared repository's base commit $base, so it cannot fetch or push"
   exit 3
@@ -857,23 +782,19 @@ fi
 """
 
 # Refuses when the base's objects or the history after it are incomplete (a shallow
-# boundary after the base included), then makes the clone's `origin/*` exactly the refs
-# given on stdin as `update` lines of update-ref input, running no hook: deletes every
-# other `origin/*` ref, dangling ones included, and writes every ref itself, never one a
-# symbolic ref points to. Deletions and updates are one transaction, which starts with
-# stdin's `verify` line for the fetch's epoch, so that once a later fetch has marked
-# itself, this one changes nothing. Refuses, changing nothing, when a ref to delete and
-# one to write are a name and a name below it, which git cannot swap in one
-# transaction, and when the clone has refs of a remote whose name differs from
-# `origin` only in letter case, which a file system that ignores case keeps in the same
-# directory as origin's.
+# boundary after the base included), then moves the clone's `origin/*` refs given on
+# stdin, a `<ref> <tip>` line each, to their tips, running no hook: makes a ref that is
+# missing, moves one only forward, to a tip that descends from it, and leaves every
+# other ref as it is. The hub's branches never move back and are never deleted, so a
+# fetch's update that runs late, in part or twice can only move a ref to a commit the
+# hub had. Each change is made only from the value read, in one transaction. Refuses,
+# changing nothing, when a ref is symbolic or is at a commit its tip does not descend
+# from, as when the member moved it.
 # $1 the base (empty without one), then the hub's tips.
 _FETCH_APPLY = r"""
 set -u
 base=$1; shift
 input=$(cat)
-fence=$(printf '%s\n' "$input" | grep '^verify refs/swarm/fetch-epoch ')
-updates=$(printf '%s\n' "$input" | grep '^update ')
 if [ -n "$base" ] && ! git rev-list --objects --no-walk "$base" -- > /dev/null 2>&1; then
   echo "this clone lacks objects of the shared repository's base commit $base, so it cannot hold the shared branches"
   exit 3
@@ -884,79 +805,55 @@ if [ -s "$shallow" ] && git rev-list "$@" ${base:+--not "$base"} -- | grep -qxF 
   echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"
   exit 3
 fi
-alias=$(GIT_REF_PARANOIA=1 git for-each-ref --format='%(refname)' refs/remotes/ \
-  | awk -F/ 'tolower($3) == "origin" && $3 != "origin" { print; exit }') || exit 1
-if [ -n "$alias" ]; then
-  echo "this clone has $alias, of a remote whose name differs from origin only in letter case, which the git channel does not support"
-  exit 3
-fi
-wanted=$(printf '%s\n' "$updates" | sed -n 's/^update \([^ ]*\) .*/\1/p')
-loose=$(git rev-parse --git-path refs/remotes/origin) || exit 1
-refs=$(GIT_REF_PARANOIA=1 git for-each-ref --format='%(refname)' refs/remotes/origin/) || exit 1
-files=
-if [ -d "$loose" ]; then files=$(cd "$loose" && find . ! -type d) || exit 1; fi
-stale=$({
-  printf '%s\n' "$refs"
-  printf '%s\n' "$files" | while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    name=refs/remotes/origin/${f#./}
-    if git check-ref-format "$name"; then printf '%s\n' "$name"; fi
-  done
-} | sed '/^$/d' | sort -u | grep -vxF -f /dev/fd/3 3<<WANTED
-${wanted:-//}
-WANTED
-)
-conflict=$({ printf '%s\n' "$wanted" | sed 's/^/w /'; printf '%s\n' "$stale" | sed '/^$/d; s/^/d /'; } | awk '
-  { name = substr($0, 3) }
-  /^w / { want[name] = 1; next }
-  { for (w in want) if (index(w, name "/") == 1 || index(name, w "/") == 1) { print name " " w; exit } }')
-if [ -n "$conflict" ]; then
-  echo "this clone's ${conflict%% *}, which the shared repository does not have, is in the way of ${conflict#* }, and git cannot replace one with the other in one step; delete ${conflict%% *} to fetch"
-  exit 3
-fi
-{
-  printf '%s\n' "$fence"
-  printf '%s\n' "$stale" | sed '/^$/d; s/^/delete /'
-  printf '%s\n' "$updates"
-} | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
+current=$(git for-each-ref --format='h %(refname) %(objectname) %(symref)' refs/remotes/origin/) || exit 1
+# each wanted ref, its tip, its current value (- when missing) and whether it is symbolic
+plan=$({ printf '%s\n' "$current"; printf '%s\n' "$input" | sed 's/^/w /'; } | awk '
+  $1 == "h" { old[$2] = $3; sym[$2] = $4; next }
+  $1 == "w" && NF == 3 { print $2, $3, ($2 in old ? old[$2] : "-"), ($2 in sym && sym[$2] != "" ? "sym" : "-") }')
+updates=
+while read -r ref tip old sym; do
+  [ -n "$ref" ] || continue
+  if [ "$sym" != - ]; then
+    echo "this clone's $ref is a symbolic ref, so the fetch cannot move it to the shared branch's tip $tip; delete it (git update-ref -d --no-deref $ref) and fetch again"
+    exit 3
+  fi
+  if [ "$old" = - ]; then
+    updates="$updates
+create $ref $tip"
+  elif [ "$old" != "$tip" ]; then
+    if ! git merge-base --is-ancestor "$old" "$tip" 2> /dev/null; then
+      echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; delete it (git update-ref -d $ref) and fetch again"
+      exit 3
+    fi
+    updates="$updates
+update $ref $tip $old"
+  fi
+done <<EOF
+$plan
+EOF
+[ -n "$updates" ] || exit 0
+printf '%s\n' "$updates" | sed '/^$/d' | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
 """
 
 
-_last_fetch = 0
-
-
-# A number for a fetch, higher than every earlier fetch's in this process, and, from
-# the clock, than those of earlier processes.
-def _fetch_number() -> int:
-    global _last_fetch
-    _last_fetch = max(time.time_ns(), _last_fetch + 1)
-    return _last_fetch
-
-
 # Brings every hub branch into the clone as `origin/<branch>`, with the objects it
-# lacks, and removes every other `origin/*` ref. The transfer leaves out what the hub's
-# tips and the clone's branch tips that both hold reach. Raises ToolError when the
-# clone lacks the base, its objects or the history after it, or the transfer fails,
-# and ValueError given no branches.
+# lacks, moving each such ref only forward and deleting none. The transfer leaves out
+# what the hub's tips and the clone's branch tips that both hold reach. Raises
+# ToolError when the clone lacks the base, its objects or the history after it, when an
+# `origin/*` ref is not on its branch's history, or when the transfer fails, and
+# ValueError given no branches.
 async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     if not tips:
         raise ValueError("git channel: a fetch needs the hub's branches; it got none.")
     # the branches as they are now, for the whole fetch
     tips = dict(tips)
     wants = sorted(set(tips.values()))
-    probe = await _tool_sh(
-        target,
-        _FETCH_PROBE,
-        hub.base or "",
-        str(_fetch_number()),
-        *wants,
-        action="fetch",
-    )
-    pairs = _pairs(probe.stdout)
-    epoch = _fields(probe.stdout).get("epoch", "")
-    if not _SHA1.fullmatch(epoch):
-        raise _unreadable("fetch")
-    held = {rest for kind, rest in pairs if kind == "have" and _SHA1.fullmatch(rest)}
+    probe = await _tool_sh(target, _FETCH_PROBE, hub.base or "", *wants, action="fetch")
+    held = {
+        rest
+        for kind, rest in _pairs(probe.stdout)
+        if kind == "have" and _SHA1.fullmatch(rest)
+    }
     try:
         haves = await _commits_in(
             hub.git_dir, held | ({hub.base} if hub.base else set())
@@ -990,13 +887,7 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
         hub.base or "",
         *wants,
         input="".join(
-            [
-                f"verify refs/swarm/fetch-epoch {epoch}\n",
-                *(
-                    f"update refs/remotes/origin/{branch} {tip}\n"
-                    for branch, tip in tips.items()
-                ),
-            ]
+            f"refs/remotes/origin/{branch} {tip}\n" for branch, tip in tips.items()
         ),
         action="fetch",
     )

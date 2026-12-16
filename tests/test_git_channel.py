@@ -711,7 +711,7 @@ async def test_a_clone_in_a_shared_sandbox_keeps_the_task_history_and_starts_at_
 ) -> None:
     a, b = make_task(sandbox)
     (root(sandbox) / "task" / "a").write_text("changed\n")
-    # a tag the clone inherits, named like the branch's upstream
+    # a tag the clone does not inherit
     git(root(sandbox) / "task", "tag", "origin/main", a)
     hub = await seed_hub(sandbox, "task", "main")
     try:
@@ -725,11 +725,11 @@ async def test_a_clone_in_a_shared_sandbox_keeps_the_task_history_and_starts_at_
         assert git(work, "rev-parse", "--symbolic-full-name", "main@{upstream}") == (
             "refs/remotes/origin/main"
         )
-        # the task's history, and its branches as the clone's own; no other origin/*
+        # the task's history, through its objects, and none of its refs
         assert git(work, "rev-list", "--count", hub.seed) == "3"
         assert a in git(work, "rev-list", "HEAD")
-        assert git(work, "for-each-ref", "--format=%(refname)", "refs/remotes") == (
-            "refs/remotes/origin/main"
+        assert git(work, "for-each-ref", "--format=%(refname)") == (
+            "refs/heads/main\nrefs/remotes/origin/main"
         )
         assert (work / "a").read_text() == "changed\n"
         assert git(work, "status", "--porcelain") == ""
@@ -755,7 +755,7 @@ async def test_a_clone_in_a_members_own_sandbox_is_the_repository_at_path(
         shutil.copytree(root(sandbox) / "task", root(own) / "task", symlinks=True)
         mine = root(own) / "task"
         git(mine, "remote", "add", "origin", "https://example.com/t.git")
-        # configuration and refs the image left that the channel's own must outrank
+        # configuration and refs the image left, which the clone does not keep
         git(mine, "config", "committer.name", "image")
         git(mine, "config", "author.email", "image@example.com")
         git(mine, "branch", "origin/main")
@@ -774,7 +774,13 @@ async def test_a_clone_in_a_members_own_sandbox_is_the_repository_at_path(
         assert git(work, "rev-parse", "HEAD") == hub.seed
         assert (work / "a").read_text() == "changed\n"
         assert (work / "scratch.txt").read_text() == "untracked\n"
-        assert git(work, "rev-parse", "old") != ""
+        # the image's repository is kept, and its history is the clone's
+        assert git(work, "for-each-ref", "--format=%(refname)") == (
+            "refs/heads/main\nrefs/remotes/origin/main"
+        )
+        old = git(work, "--git-dir", ".git/image", "rev-parse", "old")
+        assert git(work, "merge-base", "--is-ancestor", old, "HEAD") == ""
+        assert git(work, "status", "--porcelain") == "?? scratch.txt"
         for url in ("--all", "--push"):
             assert git(work, "remote", "get-url", url, "origin") == ORIGIN_URL
         assert git(work, "rev-parse", "--symbolic-full-name", "main@{upstream}") == (
@@ -806,9 +812,9 @@ async def test_a_clone_in_a_members_own_sandbox_is_the_repository_at_path(
         stranger.directory.cleanup()
 
 
-@pytest.mark.parametrize("force", ["+", ""])
-async def test_a_single_branch_clone_maps_every_branch_of_origin(
-    sandbox: LocalSandboxEnvironment, force: str
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_clone_of_a_shallow_repository_keeps_its_boundary(
+    sandbox: LocalSandboxEnvironment, shared: bool
 ) -> None:
     make_task(sandbox, "full")
     url = f"file://{root(sandbox)}/full"
@@ -816,28 +822,22 @@ async def test_a_single_branch_clone_maps_every_branch_of_origin(
     hub = await seed_hub(sandbox, "task", "main")
     own = LocalSandboxEnvironment()
     try:
-        # a clone that maps origin's one branch alone, as a shallow clone does, with or
-        # without the force marker
-        git(root(own), "clone", "-q", "--depth=1", url, "task")
-        work = root(own) / "task"
-        git(
-            work,
-            "config",
-            "remote.origin.fetch",
-            f"{force}refs/heads/main:refs/remotes/origin/main",
-        )
-        target = GitTarget(own, "task")
-        await make_clone(
-            hub,
-            target,
-            source=None,
-            member="bob",
-            tips=hub.initial_tips(),
-            sandbox_name="own",
-        )
-        assert git(work, "config", "--get-all", "remote.origin.fetch") == (
-            "+refs/heads/*:refs/remotes/origin/*"
-        )
+        if shared:
+            target = await clone(hub, sandbox, "alice")
+            work = root(sandbox) / target.dir
+        else:
+            git(root(own), "clone", "-q", "--depth=1", url, "task")
+            target = GitTarget(own, "task")
+            await make_clone(
+                hub,
+                target,
+                source=None,
+                member="bob",
+                tips=hub.initial_tips(),
+                sandbox_name="own",
+            )
+            work = root(own) / "task"
+        assert git(work, "rev-list", "--count", "HEAD") == "1"
         assert git(work, "rev-parse", "--symbolic-full-name", "main@{upstream}") == (
             "refs/remotes/origin/main"
         )
@@ -849,7 +849,6 @@ async def test_a_single_branch_clone_maps_every_branch_of_origin(
         )
     finally:
         hub.close()
-        sandbox.directory.cleanup()
         own.directory.cleanup()
 
 
@@ -857,27 +856,19 @@ async def test_a_single_branch_clone_maps_every_branch_of_origin(
     "kind",
     [
         "sha256",
-        "push_rewrite",
         "identity",
-        "origin_ref",
         "worktree",
-        "symbolic",
-        "case_alias",
-        "case_directory",
-        "inherited_refspec",
         "member_name",
-        "unicode_alias",
     ],
 )
 async def test_member_repositories_the_channel_cannot_use_are_refused(
     sandbox: LocalSandboxEnvironment,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
     (root(sandbox) / "task").mkdir()
     (root(sandbox) / "task" / "f").write_text("f\n")
-    hub = await seed_hub(sandbox, "task", "desk" if kind == "unicode_alias" else "main")
+    hub = await seed_hub(sandbox, "task", "main")
     own = LocalSandboxEnvironment()
     member = "bob"
     try:
@@ -886,21 +877,11 @@ async def test_member_repositories_the_channel_cannot_use_are_refused(
         if kind == "sha256":
             git(work, "init", "-q", "--object-format=sha256")
             error = "object format is sha256"
-        elif kind == "push_rewrite":
-            config = tmp_path / "gitconfig"
-            config.write_text(f'[url "/elsewhere"]\n\tpushInsteadOf = {ORIGIN_URL}\n')
-            monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-            error = "configuration that sends origin elsewhere"
         elif kind == "identity":
             git(work, "init", "-q")
             # git environment the sandbox's commands inherit
             monkeypatch.setenv("GIT_COMMITTER_EMAIL", "image@example.com")
             error = "gives commits another committer"
-        elif kind == "origin_ref":
-            git(work, "init", "-q")
-            commit(work, {"f": "f\n"})
-            git(work, "update-ref", "refs/remotes/origin", "HEAD")
-            error = "a ref named refs/remotes/origin"
         elif kind == "worktree":
             # a linked worktree, whose git directory lies in another repository
             main = root(own) / "main"
@@ -909,39 +890,10 @@ async def test_member_repositories_the_channel_cannot_use_are_refused(
             commit(main, {"f": "f\n"})
             git(main, "worktree", "add", "-q", "-b", "wt", str(work))
             error = "a git repository whose files lie elsewhere"
-        elif kind == "symbolic":
-            git(work, "init", "-q", "-b", "other")
-            commit(work, {"f": "f\n"})
-            git(work, "symbolic-ref", "refs/heads/main", "refs/heads/other")
-            error = "refs/heads/main is a symbolic ref"
-        elif kind == "case_alias":
-            git(work, "init", "-q", "-b", "Main")
-            commit(work, {"f": "f\n"})
-            error = "refs/heads/Main and refs/heads/main have a name or directory that differs only in letter case"
-        elif kind == "case_directory":
-            # on a file system that ignores case, main would be written as Main/x's
-            # directory
-            git(work, "init", "-q", "-b", "other")
-            commit(work, {"f": "f\n"})
-            git(work, "branch", "Main/x")
-            error = "refs/heads/Main/x and refs/heads/main have a name or directory"
-        elif kind == "member_name":
+        else:
             git(work, "init", "-q")
             member = "bob,"
             error = "cannot give commits the member's name bob, as it is"
-        elif kind == "unicode_alias":
-            # a long s, which a file system that ignores case takes for s
-            git(work, "init", "-q", "-b", "de\u017fk")
-            commit(work, {"f": "f\n"})
-            error = "refs/heads/de\u017fk and refs/heads/desk have a name or directory that differs only in letter case"
-        else:
-            git(work, "init", "-q")
-            config = tmp_path / "gitconfig"
-            config.write_text(
-                '[remote "origin"]\n\tfetch = +refs/heads/main:refs/remotes/origin/main\n'
-            )
-            monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-            error = "configuration outside the clone that adds an origin fetch refspec"
         with pytest.raises(RuntimeError, match=f"'own'.*{error}"):
             await make_clone(
                 hub,
@@ -1017,52 +969,52 @@ async def test_a_clone_writes_files_as_committed_without_their_smudge_filter(
     make_task(sandbox)
     task = root(sandbox) / "task"
     pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
-    commit(task, {".gitattributes": "*.bin filter=mark\n", "x.bin": pointer})
+    commit(
+        task,
+        {
+            ".gitattributes": "*.bin filter=mark\n*.c filter=tidy\n",
+            "x.bin": pointer,
+            "y.c": "y\n",
+        },
+    )
     hub = await seed_hub(sandbox, "task", "main")
     try:
         # a required smudge filter that cannot run here, as Git LFS's cannot without
-        # its remote; and a hook that would refuse every ref the clone writes
+        # its remote; a required filter with no smudge command, which git refuses to
+        # check out through; and a hook that would refuse every ref the clone writes
         hooks = tmp_path / "hooks"
         hooks.mkdir()
         (hooks / "reference-transaction").write_text("#!/bin/sh\nexit 1\n")
         (hooks / "reference-transaction").chmod(0o755)
         config = tmp_path / "gitconfig"
         config.write_text(
-            f'[filter "mark"]\n\tsmudge = false\n\trequired = true\n[core]\n\thooksPath = {hooks}\n'
+            f'[filter "mark"]\n\tsmudge = false\n\trequired = true\n'
+            '[filter "tidy"]\n\tclean = cat\n\trequired = true\n'
+            f"[core]\n\thooksPath = {hooks}\n"
         )
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
         alice = await clone(hub, sandbox, "alice")
         assert (root(sandbox) / alice.dir / "x.bin").read_text() == pointer
+        assert (root(sandbox) / alice.dir / "y.c").read_text() == "y\n"
     finally:
         hub.close()
 
 
-async def test_a_clone_that_would_write_the_seeds_links_as_files_is_refused(
-    sandbox: LocalSandboxEnvironment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    make_task(sandbox)
-    task = root(sandbox) / "task"
-    (task / "link").symlink_to("a")
-    commit(task, {})
-    hub = await seed_hub(sandbox, "task", "main")
-    try:
-        config = tmp_path / "gitconfig"
-        config.write_text("[core]\n\tsymlinks = false\n")
-        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-        with pytest.raises(RuntimeError, match="core.symlinks set to false"):
-            await clone(hub, sandbox, "alice")
-    finally:
-        hub.close()
-
-
-@pytest.mark.parametrize("driver", [True, False])
-async def test_a_reused_clone_with_a_smudge_filter_configured_is_refused(
-    sandbox: LocalSandboxEnvironment, driver: bool
+@pytest.mark.parametrize("kind", ["plain", "case", "unreadable"])
+async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mention_filter(
+    sandbox: LocalSandboxEnvironment,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
 ) -> None:
     make_task(sandbox)
     task = root(sandbox) / "task"
     pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
-    commit(task, {".gitattributes": "*.bin filter=lfs\n", "x.bin": pointer})
+    unreadable = kind == "unreadable"
+    attributes = "*.txt text\n" if unreadable else "*.bin filter=lfs\n"
+    # a name that a file system that ignores case also opens as .gitattributes
+    name = "d/.GitAttributes" if kind == "case" else "d/.gitattributes"
+    commit(task, {name: attributes, "x.bin": pointer})
     hub = await seed_hub(sandbox, "task", "main")
     own = LocalSandboxEnvironment()
     work = root(own) / "task"
@@ -1070,25 +1022,29 @@ async def test_a_reused_clone_with_a_smudge_filter_configured_is_refused(
         shutil.copytree(task, work, symlinks=True)
         # the image's content for the file, which its smudge filter put in place
         (work / "x.bin").write_text("asset\n")
-        target = GitTarget(own, "task")
-        clone = make_clone(
-            hub,
-            target,
-            source=None,
-            member="bob",
-            tips=hub.initial_tips(),
-            sandbox_name="own",
-        )
-        if driver:
-            git(work, "config", "filter.lfs.smudge", "cat")
-            with pytest.raises(
-                RuntimeError, match=r"'own'.*filter configured \(filter\.lfs\.smudge\)"
-            ):
-                await clone
-            assert (work / "x.bin").read_text() == "asset\n"
-        else:
-            await clone
-            assert (work / "x.bin").read_text() == pointer
+        error = f"'own': the seed's '{name}' mentions filter"
+        if unreadable:
+            # a host git that cannot read the seed's attributes
+            bin = tmp_path / "bin"
+            bin.mkdir()
+            (bin / "git").write_text(
+                '#!/bin/sh\ncase "$*" in *:d/.gitattributes*) exit 1 ;; esac\n'
+                f'exec {shutil.which("git")} "$@"\n'
+            )
+            (bin / "git").chmod(0o755)
+            monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+            error = "'own': git on the host could not read the seed's attributes"
+        with pytest.raises(RuntimeError, match=error):
+            await make_clone(
+                hub,
+                GitTarget(own, "task"),
+                source=None,
+                member="bob",
+                tips=hub.initial_tips(),
+                sandbox_name="own",
+            )
+        assert (work / "x.bin").read_text() == "asset\n"
+        assert (work / ".git" / "HEAD").exists()
     finally:
         hub.close()
         own.directory.cleanup()
@@ -1103,11 +1059,6 @@ async def test_fetches_run_no_hook_of_the_clone(
     work = root(own) / "task"
     try:
         shutil.copytree(root(sandbox) / "task", work, symlinks=True)
-        # a hook that would write into the member's working tree
-        hook = work / ".git" / "hooks" / "reference-transaction"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\ntouch hooked\ncat > /dev/null\n")
-        hook.chmod(0o755)
         target = GitTarget(own, "task")
         await make_clone(
             hub,
@@ -1117,6 +1068,11 @@ async def test_fetches_run_no_hook_of_the_clone(
             tips=hub.initial_tips(),
             sandbox_name="own",
         )
+        # a hook the member adds, which would write into its working tree
+        hook = work / ".git" / "hooks" / "reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\ntouch hooked\ncat > /dev/null\n")
+        hook.chmod(0o755)
         await fetch(hub, target, {**hub.initial_tips(), "peer": hub.seed})
         assert git(work, "rev-parse", "origin/peer") == hub.seed
         assert not (work / "hooked").exists()
@@ -1176,37 +1132,15 @@ async def test_fetches_run_no_hook_of_the_clone(
         ),
     ],
 )
-async def test_repositories_with_git_settings_the_channel_does_not_support_are_refused(
+async def test_task_repositories_with_git_settings_the_channel_does_not_support_are_refused(
     sandbox: LocalSandboxEnvironment, setup: list[list[str]], named: str
 ) -> None:
     make_task(sandbox)
     task = root(sandbox) / "task"
-    own = LocalSandboxEnvironment()
-    try:
-        # a member's own repository with the setting
-        shutil.copytree(task, root(own) / "task", symlinks=True)
-        for args in setup:
-            git(root(own) / "task", *args)
-        hub = await seed_hub(sandbox, "task", "main")
-        try:
-            with pytest.raises(RuntimeError, match=f"'own'.* uses {named}"):
-                await make_clone(
-                    hub,
-                    GitTarget(own, "task"),
-                    source=None,
-                    member="bob",
-                    tips=hub.initial_tips(),
-                    sandbox_name="own",
-                )
-        finally:
-            hub.close()
-        # the task's repository with the setting
-        for args in setup:
-            git(task, *args)
-        with pytest.raises(RuntimeError, match=f"'task'.* uses {named}"):
-            await seed_hub(sandbox, "task", "main")
-    finally:
-        own.directory.cleanup()
+    for args in setup:
+        git(task, *args)
+    with pytest.raises(RuntimeError, match=f"'task'.* uses {named}"):
+        await seed_hub(sandbox, "task", "main")
 
 
 @pytest.mark.skipif(
@@ -1247,7 +1181,7 @@ async def test_a_clone_whose_checkout_cannot_remove_a_file_is_refused(
         own.directory.cleanup()
 
 
-async def test_a_partial_member_repository_is_refused_before_it_fetches_anything(
+async def test_a_partial_member_repository_fetches_nothing_from_its_remote(
     sandbox: LocalSandboxEnvironment,
 ) -> None:
     make_task(sandbox)
@@ -1268,7 +1202,7 @@ async def test_a_partial_member_repository_is_refused_before_it_fetches_anything
         # a replacement ref naming an object only the remote holds
         (work / ".git" / "refs" / "replace").mkdir(parents=True, exist_ok=True)
         (work / ".git" / "refs" / "replace" / hub.seed).write_text(f"{hub.seed}\n")
-        with pytest.raises(RuntimeError, match="a partial clone"):
+        with pytest.raises(RuntimeError, match="lacks the base commit"):
             await make_clone(
                 hub,
                 GitTarget(own, "task"),
@@ -1277,7 +1211,9 @@ async def test_a_partial_member_repository_is_refused_before_it_fetches_anything
                 tips=hub.initial_tips(),
                 sandbox_name="own",
             )
-        assert git(work, "count-objects", "-v").splitlines()[:3] == [
+        assert git(work, "--git-dir", ".git/image", "count-objects", "-v").splitlines()[
+            :3
+        ] == [
             "count: 0",
             "size: 0",
             "in-pack: 0",
@@ -1508,37 +1444,31 @@ async def test_pushes_fast_forward_and_fetches_bring_peers_branches(
     ]
 
 
-async def test_fetch_replaces_stale_origin_refs_and_leaves_the_rest_alone(
+async def test_fetch_moves_origin_refs_forward_and_leaves_the_rest_alone(
     sandbox: LocalSandboxEnvironment, hub: Hub
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
-    git(work, "update-ref", "refs/remotes/origin/feature", hub.seed)
-    git(work, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
-    # a wanted ref that points to a local branch, and a stale one that points nowhere
     keep = git(work, "rev-parse", "HEAD~1")
-    git(work, "branch", "keep", keep)
-    git(work, "symbolic-ref", "refs/remotes/origin/sym", "refs/heads/keep")
-    git(work, "symbolic-ref", "refs/remotes/origin/dangling", "refs/heads/nothing")
-    git(work, "update-ref", "refs/remotes/origin/no\u00a0break", hub.seed)
-    # a wanted ref that points to a stale one
+    # a ref the hub no longer reports, one behind its branch's tip, and the member's own
     git(work, "update-ref", "refs/remotes/origin/stale", keep)
-    git(work, "symbolic-ref", "refs/remotes/origin/to", "refs/remotes/origin/stale")
+    git(work, "update-ref", "refs/remotes/origin/behind", keep)
     git(work, "tag", "mine")
     (work / "a").write_text("unsaved\n")
-    tips = {"main": hub.seed, "topic/x": hub.seed, "sym": hub.seed, "to": hub.seed}
-    await fetch(hub, alice, tips)
+    await fetch(hub, alice, {"main": hub.seed, "behind": hub.seed, "new/x": hub.seed})
     assert git(
-        work, "for-each-ref", "--format=%(refname)", "refs/remotes"
-    ) == "\n".join(
-        f"refs/remotes/origin/{name}" for name in ["main", "sym", "to", "topic/x"]
+        work, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes"
+    ) == (
+        "\n".join(
+            [
+                f"refs/remotes/origin/behind {hub.seed}",
+                f"refs/remotes/origin/main {hub.seed}",
+                f"refs/remotes/origin/new/x {hub.seed}",
+                f"refs/remotes/origin/stale {keep}",
+            ]
+        )
     )
-    for name in ("sym", "to"):
-        assert subprocess.run(
-            ["git", "symbolic-ref", "-q", f"refs/remotes/origin/{name}"], cwd=work
-        ).returncode
-    assert git(work, "rev-parse", "origin/to") == hub.seed
-    assert git(work, "rev-parse", "mine", "keep").split() == [hub.seed, keep]
+    assert git(work, "rev-parse", "mine") == hub.seed
     assert (work / "a").read_text() == "unsaved\n"
     # no branches at all is a caller's error, which changes no ref
     refs = git(work, "for-each-ref", "refs/heads/", "refs/remotes/")
@@ -1547,64 +1477,24 @@ async def test_fetch_replaces_stale_origin_refs_and_leaves_the_rest_alone(
     assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
 
 
-@pytest.mark.parametrize(
-    ("kind", "error"),
-    [
-        ("locked", "cannot lock ref"),
-        ("below", "origin/old, .* is in the way of refs/remotes/origin/old/x.*delete"),
-        ("above", "origin/new/x, .* is in the way of refs/remotes/origin/new\\b"),
-        ("alias", "refs/remotes/Origin/x, of a remote whose name differs"),
-    ],
-)
-async def test_a_fetch_that_cannot_make_origins_refs_whole_changes_none(
-    sandbox: LocalSandboxEnvironment, hub: Hub, kind: str, error: str
+@pytest.mark.parametrize("kind", ["rewritten", "symbolic"])
+async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
+    sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
-    # stale refs, which a fetch that changes anything deletes
-    git(work, "update-ref", "refs/remotes/origin/stale", hub.seed)
-    git(work, "update-ref", "refs/remotes/origin/old", hub.seed)
-    git(work, "update-ref", "refs/remotes/origin/new/x", hub.seed)
-    tips = {"main": hub.seed, "other": hub.seed}
-    if kind == "locked":
-        # git cannot write one of the wanted refs
-        lock = work / ".git" / "refs" / "remotes" / "origin" / "other.lock"
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.touch()
-    elif kind == "below":
-        tips["old/x"] = hub.seed
-    elif kind == "above":
-        tips["new"] = hub.seed
+    if kind == "rewritten":
+        # a commit the shared branch does not build on
+        git(work, "checkout", "-q", "-b", "mine")
+        other = commit(work, {"a": "mine\n"})
+        git(work, "update-ref", "refs/remotes/origin/main", other)
+        error = f"origin/main is at {other}, which the shared branch's tip .* does not build on"
     else:
-        git(work, "update-ref", "refs/remotes/Origin/x", hub.seed)
+        git(work, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
+        error = "origin/main is a symbolic ref"
     refs = git(work, "for-each-ref", "refs/heads/", "refs/remotes/")
     with pytest.raises(ToolError, match=error):
-        await fetch(hub, alice, tips)
-    assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
-
-
-async def test_a_fetch_that_cannot_list_the_clones_origin_refs_changes_none(
-    sandbox: LocalSandboxEnvironment,
-    hub: Hub,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    alice = await clone(hub, sandbox, "alice")
-    work = root(sandbox) / alice.dir
-    git(work, "update-ref", "refs/remotes/origin/stale", hub.seed)
-    refs = git(work, "for-each-ref", "refs/heads/", "refs/remotes/")
-    # a git that fails to list origin's refs
-    bin = tmp_path / "bin"
-    bin.mkdir()
-    (bin / "git").write_text(
-        '#!/bin/sh\ncase "$*" in *"for-each-ref --format=%(refname) refs/remotes/origin/"*) exit 1 ;; esac\n'
-        f'exec {shutil.which("git")} "$@"\n'
-    )
-    (bin / "git").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-    with pytest.raises(ToolError, match="git_fetch failed"):
         await fetch(hub, alice, {"main": hub.seed, "other": hub.seed})
-    monkeypatch.undo()
     assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
 
 
@@ -1636,7 +1526,8 @@ async def test_a_fetch_moves_more_branch_names_than_one_argument_holds(
     with override_max_read_file_size(1):
         await fetch(hub, alice, tips)
     refs = git(root(sandbox) / alice.dir, "for-each-ref", "refs/remotes/origin/")
-    assert len(refs.splitlines()) == 1200
+    # and origin/main, which the fetch leaves as it is
+    assert len(refs.splitlines()) == 1201
     # the clone holds every commit, so nothing is sent into the sandbox
     assert sandbox.sent == []
 
@@ -2005,13 +1896,16 @@ async def test_the_final_write_runs_host_commands_to_its_own_deadline(
 
 
 class _SlowFile:
-    """A temporary file whose writes take three seconds, as on a slow disk."""
+    """A temporary file whose writes of data take three seconds, as on a slow disk; `writes` records each such write as it starts."""
 
-    def __init__(self, file: IO[bytes]) -> None:
+    def __init__(self, file: IO[bytes], writes: list[int]) -> None:
         self.file = file
+        self.writes = writes
 
     def write(self, data: bytes) -> int:
-        time.sleep(3)
+        if data:
+            self.writes.append(len(data))
+            time.sleep(3)
         return self.file.write(data)
 
     def __getattr__(self, name: str) -> Any:
@@ -2031,7 +1925,10 @@ async def test_the_final_write_fails_at_its_deadline_while_host_input_is_slow_to
     result = commit(root(sandbox) / alice.dir, {"a": "team\n"})
     await receive_push(hub, alice, None, hub.initial_tips())
     temporary_file = tempfile.TemporaryFile
-    monkeypatch.setattr(tempfile, "TemporaryFile", lambda: _SlowFile(temporary_file()))
+    writes: list[int] = []
+    monkeypatch.setattr(
+        tempfile, "TemporaryFile", lambda: _SlowFile(temporary_file(), writes)
+    )
     # the longest time other work waits for the event loop meanwhile
     longest = 0.0
     done = anyio.Event()
@@ -2053,6 +1950,8 @@ async def test_the_final_write_fails_at_its_deadline_while_host_input_is_slow_to
             done.set()
     assert anyio.current_time() - started < 2
     assert longest < 1
+    # the deadline passed while the write's input was being written
+    assert writes
 
 
 @pytest.mark.parametrize("below", [False, True])
@@ -2407,29 +2306,21 @@ async def test_a_fetch_brings_the_branches_as_they_were_when_it_started() -> Non
 
 
 class _Outlived(LocalSandboxEnvironment):
-    """A sandbox that keeps the next command whose script has `hold` for later, as a command that outlives its cancelled call runs later, and fails the call; it runs the kept command just before the next one whose script has `release`."""
+    """A sandbox that keeps the next fetch's ref update for later, as a command that outlives its cancelled call runs later, and fails the call."""
 
-    hold = ""
-    release = ""
+    hold = False
     held: tuple[list[str], dict[str, Any]] | None = None
-    late: ExecResult[str] | None = None
 
     async def exec(self, cmd: list[str], *args: Any, **kwargs: Any) -> ExecResult[str]:
-        script = _script(cmd)
-        if self.hold and self.hold in script:
-            self.hold, self.held = "", (cmd, kwargs)
+        if self.hold and "update-ref --no-deref --stdin" in _script(cmd):
+            self.hold, self.held = False, (cmd, kwargs)
             raise RuntimeError("cut off")
-        if self.release and self.release in script and self.held:
-            self.release = ""
-            held, kept = self.held
-            self.late = await super().exec(held, **kept)
         return await super().exec(cmd, *args, **kwargs)
 
 
-@pytest.mark.parametrize("kind", ["moved", "adopted"])
-async def test_a_fetch_whose_ref_update_runs_after_a_later_fetch_changes_nothing(
-    kind: str,
-) -> None:
+async def test_a_fetch_whose_ref_update_runs_after_a_later_fetch_moves_nothing_back() -> (
+    None
+):
     sandbox = _Outlived()
     make_task(sandbox)
     hub = await seed_hub(sandbox, "task", "main")
@@ -2437,86 +2328,22 @@ async def test_a_fetch_whose_ref_update_runs_after_a_later_fetch_changes_nothing
         alice = await clone(hub, sandbox, "alice")
         bob = await clone(hub, sandbox, "bob")
         work = root(sandbox) / bob.dir
-        if kind == "moved":
-            # the later fetch moves the branch on
-            commit(root(sandbox) / alice.dir, {"a": "one\n"})
-            tips = {
-                "main": (await receive_push(hub, alice, None, hub.initial_tips())).new
-            }
-            later = tips
-        else:
-            # the later fetch keeps, at the same commit, a ref the earlier one removes
-            git(work, "update-ref", "refs/remotes/origin/peer", hub.seed)
-            tips = hub.initial_tips()
-            later = {**tips, "peer": hub.seed}
-        sandbox.hold = "update-ref --no-deref --stdin"
+        commit(root(sandbox) / alice.dir, {"a": "one\n"})
+        tips = {"main": (await receive_push(hub, alice, None, hub.initial_tips())).new}
+        sandbox.hold = True
         with pytest.raises(ToolError, match="cut off"):
             await fetch(hub, bob, tips)
-        if kind == "moved":
-            commit(root(sandbox) / alice.dir, {"a": "two\n"})
-            later = {"main": (await receive_push(hub, alice, None, tips)).new}
+        commit(root(sandbox) / alice.dir, {"a": "two\n"})
+        later = {"main": (await receive_push(hub, alice, None, tips)).new}
         await fetch(hub, bob, later)
-        refs = git(work, "for-each-ref", "refs/remotes/")
         assert sandbox.held is not None
         cmd, kwargs = sandbox.held
         late = await LocalSandboxEnvironment.exec(sandbox, cmd, **kwargs)
         assert not late.success
-        assert git(work, "for-each-ref", "refs/remotes/") == refs
         assert git(work, "rev-parse", "origin/main") == later["main"]
     finally:
         hub.close()
         sandbox.directory.cleanup()
-
-
-async def test_a_fetch_whose_probe_runs_during_a_later_fetch_leaves_it_whole() -> None:
-    sandbox = _Outlived()
-    make_task(sandbox)
-    hub = await seed_hub(sandbox, "task", "main")
-    try:
-        bob = await clone(hub, sandbox, "bob")
-        sandbox.hold = "hash-object -w --stdin"
-        with pytest.raises(ToolError, match="cut off"):
-            await fetch(hub, bob, hub.initial_tips())
-        # the earlier fetch's probe runs between the later fetch's probe and its update
-        sandbox.release = "update-ref --no-deref --stdin"
-        await fetch(hub, bob, {**hub.initial_tips(), "peer": hub.seed})
-        assert sandbox.late is not None
-        assert not sandbox.late.success
-        assert "a later fetch of this clone has started" in sandbox.late.stdout
-        work = root(sandbox) / bob.dir
-        assert git(work, "rev-parse", "origin/peer") == hub.seed
-    finally:
-        hub.close()
-        sandbox.directory.cleanup()
-
-
-async def test_a_fetch_that_meets_a_later_fetchs_new_ref_while_listing_deletes_none(
-    sandbox: LocalSandboxEnvironment,
-    hub: Hub,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bob = await clone(hub, sandbox, "bob")
-    work = root(sandbox) / bob.dir
-    # a git that, just after the fetch lists origin's refs, does what a later fetch
-    # does: marks itself the clone's latest, then makes a ref
-    bin = tmp_path / "bin"
-    bin.mkdir()
-    real = shutil.which("git")
-    (bin / "git").write_text(
-        f'#!/bin/sh\n{real} "$@" || exit\n'
-        'case "$*" in *"for-each-ref --format=%(refname) refs/remotes/origin/"*)\n'
-        f"  epoch=$(echo later | {real} hash-object -w --stdin)\n"
-        f'  {real} update-ref refs/swarm/fetch-epoch "$epoch"\n'
-        f"  {real} update-ref refs/remotes/origin/peer {hub.seed} ;;\n"
-        "esac\n"
-    )
-    (bin / "git").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-    with pytest.raises(ToolError, match="git_fetch failed"):
-        await fetch(hub, bob, hub.initial_tips())
-    monkeypatch.undo()
-    assert git(work, "rev-parse", "origin/peer") == hub.seed
 
 
 async def test_a_push_whose_objects_cannot_enter_the_store_fails_and_the_hub_still_works(
