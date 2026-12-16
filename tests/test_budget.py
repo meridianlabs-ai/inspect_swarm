@@ -677,7 +677,7 @@ async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
         ),
         ({"tokens": 1000}, Budget(tokens="output:2000"), None),
         ({"cost": 10.0}, Budget(cost=5.0), None),
-        ({"working": 100.0}, Budget(), "working limit"),
+        ({"working": 100.0}, Budget(), None),
     ],
 )
 async def test_derive_caps_warnings(

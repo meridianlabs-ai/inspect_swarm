@@ -192,7 +192,7 @@ Descendants still wait for themselves: a `general()` child, synchronous or backg
 
 ### Time
 
-A wait is wall-clock time inside a tool call, as swarm-limits.md decided for `read_messages`; `shared_memory()`'s docstring and the user docs ([Shared Memory](https://meridianlabs-ai.github.io/inspect_swarm/shared-memory.html#waiting-for-other-members)) say so. It counts towards the member's time limit, the swarm's time cap, the sample's time limit and the sample's working time. A wait makes no model call, so it adds no tokens, cost or steps. Reporting waits to Inspect as waiting time would collapse across members, as connection waits do, which is why swarm-limits.md kept them as working time; the swarm measures them itself.
+A wait is wall-clock time inside a tool call, as swarm-limits.md decided for `read_messages`; `shared_memory()`'s docstring and the user docs ([Shared Memory](https://meridianlabs-ai.github.io/inspect_swarm/shared-memory.html#waiting-for-other-members)) say so. It counts towards the member's time limit, the swarm's time cap, the sample's time limit and the sample's working time. A wait makes no model call, so it adds no tokens, cost or steps. Reporting waits to Inspect as waiting time would count them only while no other member works, which is why swarm-limits.md kept them as working time; the swarm measures them itself.
 
 ### Evidence
 
@@ -352,7 +352,7 @@ The messages channel contributes its `max_wait` (default 120) to the effective m
 
 **A wait that acknowledges what it names** (a per-loop "told" mark set by wait results and status lines, a per-member mark of what was already told, a capture at release and a per-loop backlog of captured items). It spares the extra returns while an unviewed file is under `path`. Rejected (decision: Ransom, 2026-10-21): the mark, not waking, is what is hard to get right. A mark set when the tool body returns is lost or wrong when Inspect discards the result afterwards; a mark shared with id-only status lines suppresses a filtered wait for a file the member cannot map to its path; and a capture must keep the filter match that caused it across renames and bursts larger than one result. Viewing is already the acknowledgment that puts content in the loop's context, so the wait uses it and marks nothing but reported ends.
 
-**Waits outside working time** (`suspend_working_limit()` or Inspect waiting time). Rejected, as swarm-limits.md did for `read_messages`: sample waiting time collapses across members, and the swarm measures idle time itself.
+**Waits outside working time** (`suspend_working_limit()` or Inspect waiting time). Rejected, as swarm-limits.md did for `read_messages`: sample waiting time is measured across members, so a wait would count only while no other member works, and the swarm measures idle time itself.
 
 ## Compatibility and migration
 
