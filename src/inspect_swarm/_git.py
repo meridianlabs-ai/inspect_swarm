@@ -225,9 +225,9 @@ scratch_root() {
       [ "$sa" != / ] || break
       sa=$(dirname -- "$sa")
     done
-    echo "$r"; return 0
+    printf '%s\n' "$r"; return 0
   done
-  echo "${why#; }"
+  printf '%s\n' "${why#; }"
   return 1
 }
 """
@@ -270,18 +270,20 @@ unsupported() {
 # outside the repository (the account's and the system's files, those under
 # XDG_CONFIG_HOME, which point below /dev/null where nothing can be, and settings given
 # through the environment), so that the channel's git reads only the repository's own;
-# reads history without replacement objects; and fixes the locale, so that git's
+# reads history without replacement objects or grafts (whose file points below
+# /dev/null too); and fixes the locale, so that git's
 # messages, which some scripts read, and letter case are the same in every sandbox.
 _PROLOGUE = r"""
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SHALLOW_FILE \
-  GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_QUARANTINE_PATH GIT_PREFIX \
+  GIT_REPLACE_REF_BASE GIT_QUARANTINE_PATH GIT_PREFIX \
   GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG \
   GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ATTR_SOURCE
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
-  XDG_CONFIG_HOME=/dev/null GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C
+  XDG_CONFIG_HOME=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null/grafts \
+  LC_ALL=C
 export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_ATTR_NOSYSTEM XDG_CONFIG_HOME \
-  GIT_NO_REPLACE_OBJECTS LC_ALL
+  GIT_NO_REPLACE_OBJECTS GIT_GRAFT_FILE LC_ALL
 """
 
 # Seeding
@@ -309,7 +311,7 @@ _SEED = (
     + r"""
 set -u
 path=$1
-refuse() { echo "$1"; exit 3; }
+refuse() { printf '%s\n' "$1"; exit 3; }
 line_break="resolves to a path with a line break, which the git channel does not support"
 case $path in *"
 "*) refuse "$line_break" ;; esac
@@ -321,6 +323,8 @@ else
   while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do probe=$(dirname -- "$probe"); done
   [ -d "$probe" ] || refuse "lies below $probe, which is not a directory"
 fi
+# across file systems, so that a mount inside a repository counts as inside it
+export GIT_DISCOVERY_ACROSS_FILESYSTEM=1
 if [ "$(git -C "$probe" rev-parse --is-inside-git-dir 2>/dev/null)" = true ]; then
   refuse "lies inside a git repository's own files"
 fi
@@ -337,7 +341,7 @@ else
   # only git's word that no repository holds it makes it a plain directory
   case $top in
     "fatal: not a git repository"*) ;;
-    *) echo "could not tell whether it lies inside a git repository: $top" >&2; exit 1 ;;
+    *) printf '%s\n' "could not tell whether it lies inside a git repository: $top" >&2; exit 1 ;;
   esac
 fi
 [ "$probe" = "$path" ] || { echo absent; exit 0; }
@@ -363,7 +367,7 @@ if [ $repo = 1 ]; then
 fi
 tmp=$root/$3
 mkdir -m 700 "$tmp" || exit 1
-echo "tmp $tmp"
+printf '%s\n' "tmp $tmp"
 mkdir -p "$tmp/objects/info" || exit 1
 if [ -n "$base" ]; then
   printf '%s\n' "$here/.git/objects" > "$tmp/objects/info/alternates" || exit 1
@@ -387,12 +391,20 @@ set -- -c core.hooksPath=/dev/null -c core.fsmonitor=
 # A clean filter, such as Git LFS's, can write files of its own, in the repository or
 # elsewhere: each one configured with a command is turned off and required, so that
 # staging fails on a file git would pass through it, and on no other.
-filters=$(git config --name-only --get-regexp '^filter\..*\.(clean|process)$' | sed 's/^filter\.\(.*\)\.[^.]*$/\1/' | sort -u)
+# Git config exits 1 when nothing matches; any other failure stops the staging, so
+# that no lookup that failed leaves a driver on.
+names=$(git config --name-only --get-regexp '^filter\..*\.(clean|process)$')
+[ $? -le 1 ] || exit 1
+filters=$(printf '%s\n' "$names" | sed 's/^filter\.\(.*\)\.[^.]*$/\1/') || exit 1
 export no_filter= filter_required=true
 while IFS= read -r f; do
   [ -n "$f" ] || continue
+  clean=$(git config --get "filter.$f.clean")
+  [ $? -le 1 ] || exit 1
+  process=$(git config --get "filter.$f.process")
+  [ $? -le 1 ] || exit 1
   # git runs no driver whose commands are empty
-  [ -n "$(git config --get "filter.$f.clean")$(git config --get "filter.$f.process")" ] || continue
+  [ -n "$clean$process" ] || continue
   set -- "$@" --config-env="filter.$f.clean=no_filter" \
     --config-env="filter.$f.process=no_filter" --config-env="filter.$f.required=filter_required"
 done <<EOF
@@ -578,17 +590,19 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 # given) the directory must be absent or empty, and with a base the repository reads
 # the objects of `path`'s repository, and its shallow boundary; a source without the
 # base is refused, and the git directory made for it removed. In a member's own sandbox
-# the directory may hold the image's files, but not a git repository, which the channel
-# does not yet support there; with a base, a member's own sandbox is refused, since its
-# clone could not hold the base. Then sets the member's identity as author and
+# a task with a base is refused, since its clone could not hold the base, and so is a
+# git repository at the directory, which the channel does not yet support there; the
+# directory may hold the image's files. Then refuses with $7 when it is not empty. Then
+# sets the member's identity as author and
 # committer, `origin`'s URL, which does not exist, the standard mapping of its branches
 # to `origin/*`, and the repository's own hooks directory.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
-# (empty without one), $4 the member's name, $5 its email, $6 origin's URL.
+# (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 why a
+# member's own sandbox cannot take the seed (empty when it can).
 _CLONE = r"""
 set -u
 dir=$1 source=$2 base=$3
-refuse() { echo "$1"; exit 3; }
+refuse() { printf '%s\n' "$1"; exit 3; }
 # git drops some characters from a name, so the member's must be one it keeps
 case $(cd / && GIT_AUTHOR_NAME=$4 GIT_AUTHOR_EMAIL=$5 git var GIT_AUTHOR_IDENT 2> /dev/null) in
   "$4 <$5> "*) ;;
@@ -614,10 +628,12 @@ if [ -n "$source" ]; then
     objects=$(cd "$src/.git/objects" && pwd -P) || exit 1
     shallow=$src/.git/shallow
   fi
+elif [ -n "$base" ]; then
+  refuse "is in a member's own sandbox, which the git channel does not yet support for a task with a base ($base); give the member a shared sandbox"
 elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
   refuse "already has a .git, and the git channel does not yet support a git repository in a member's own sandbox; remove it from the image or give the member a shared sandbox"
-elif [ -n "$base" ]; then
-  refuse "has no git repository, and the shared repository's base is $base"
+elif [ -n "$7" ]; then
+  refuse "$7"
 fi
 git init -q --template= --object-format=sha1 "$dir" || exit 1
 if [ -n "$objects" ]; then
@@ -666,7 +682,8 @@ git config branch."$branch".merge "refs/heads/$branch" || exit 1
 # repository's objects the clone reads, or None in the member's own sandbox, whose
 # directory may hold the image's files but no git repository. Refuses a member's own
 # sandbox when an attributes file of the seed mentions `filter`. Raises
-# RuntimeError naming the sandbox and the clone's directory.
+# RuntimeError naming the sandbox and the clone's directory, and ValueError when `tips`
+# lacks the hub's branch.
 async def make_clone(
     hub: Hub,
     target: GitTarget,
@@ -676,10 +693,13 @@ async def make_clone(
     tips: Mapping[str, str],
     sandbox_name: str,
 ) -> None:
+    if hub.branch not in tips:
+        raise ValueError(
+            f"git channel: a clone needs the hub's branch {hub.branch!r} among the branches it fetches."
+        )
     where = f"git channel: the clone {target.dir!r} in sandbox {sandbox_name!r}"
     _check_local_path(target.sandbox, target.dir, where)
-    if source is None:
-        await _check_seed_filters(hub, where)
+    filtered = await _seed_filters(hub, where) if source is None else None
     result = await _start_call(
         _sh(
             target.sandbox,
@@ -690,6 +710,7 @@ async def make_clone(
             member,
             f"{member}@inspect-swarm.invalid",
             ORIGIN_URL,
+            filtered or "",
             user=target.user,
         ),
         f"{where} could not be made",
@@ -718,11 +739,12 @@ async def make_clone(
         raise RuntimeError(f"{failure}: {_message(result)}")
 
 
-# Refuses a member's own sandbox when the text `filter` appears in any of the seed's
-# `.gitattributes` files, in any letter case: the sandbox's files may hold content its image put in place
-# through a filter, as Git LFS's assets are, which the clone's checkout would replace
-# with the files as committed. Refuses, too, when the host cannot read them.
-async def _check_seed_filters(hub: Hub, where: str) -> None:
+# Why a member's own sandbox cannot take the seed, or None: the text `filter` appears
+# in one of the seed's `.gitattributes` files, in any letter case. The sandbox's files
+# may hold content its image put in place through a filter, as Git LFS's assets are,
+# which the clone's checkout would replace with the files as committed. Raises
+# RuntimeError when the host cannot read them.
+async def _seed_filters(hub: Hub, where: str) -> str | None:
     try:
         names = await _host_git(
             hub.git_dir, "ls-tree", "-r", "-z", "--name-only", hub.seed
@@ -736,9 +758,8 @@ async def _check_seed_filters(hub: Hub, where: str) -> None:
                 hub.git_dir, "cat-file", "blob", f"{hub.seed}:{path}"
             )
             if b"filter" in text:
-                raise RuntimeError(
-                    f"{where}: the seed's {path!r} mentions filter, and a member's own sandbox may hold content its image put in place through a filter such as Git LFS's, which the clone would replace with the files as committed; give the member a shared sandbox."
-                )
+                return f"is in a member's own sandbox, and the seed's {path!r} mentions filter: the sandbox may hold content its image put in place through a filter such as Git LFS's, which the clone would replace with the files as committed; give the member a shared sandbox"
+        return None
     except (_GitError, TimeoutError, OSError) as ex:
         raise RuntimeError(
             f"{where}: git on the host could not read the seed's attributes: {type(ex).__name__}: {ex}"
@@ -771,7 +792,9 @@ fi
 # a fetch's update that runs late or twice can only move a ref to a commit the hub had.
 # Each change is made only from the value read, in one transaction. Refuses, changing
 # nothing, when a ref is symbolic, its target gone or not, or is at a commit its tip
-# does not descend from, as when the member moved it.
+# does not descend from, as when the member moved it. Whether a ref is symbolic is
+# what the plan saw: a ref the member makes symbolic after that, still at the value
+# read, is replaced by a plain ref at the new tip, which is still a forward move.
 # $1 the base (empty without one), $2 the number of refs, then the hub's tips.
 _FETCH_APPLY = r"""
 set -u
@@ -783,9 +806,14 @@ if [ -n "$base" ] && ! git rev-list --objects --no-walk "$base" -- > /dev/null 2
 fi
 git rev-list --objects "$@" ${base:+--not "$base"} -- > /dev/null || exit 1
 shallow=$(git rev-parse --git-path shallow) || exit 1
-if [ -s "$shallow" ] && git rev-list "$@" ${base:+--not "$base"} -- | grep -qxF -f "$shallow"; then
-  echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"
-  exit 3
+if [ -s "$shallow" ]; then
+  after=$(git rev-list "$@" ${base:+--not "$base"} --) || exit 1
+  printf '%s\n' "$after" | grep -qxF -f "$shallow"
+  case $? in
+    0) echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"; exit 3 ;;
+    1) ;;
+    *) exit 1 ;;
+  esac
 fi
 current=$(git for-each-ref --format='h %(refname) %(objectname) %(symref)' refs/remotes/origin/) || exit 1
 # symbolic refs whose target is gone, which git does not list; such a ref is a loose
@@ -798,11 +826,19 @@ if [ -d "$loose" ]; then
 fi
 # each wanted ref, its tip, its current value (- when missing) and whether it is
 # symbolic; a line without a whole tip is left out, and then the count below fails
-plan=$({ printf '%s\n' "$current"; printf '%s\n' "$dangling" | sed -n 's|^\./\(..*\)|s refs/remotes/origin/\1|p'; printf '%s\n' "$input" | sed 's/^/w /'; } | awk '
+# every input of the plan is made, and checked, before the plan reads it
+symbolic=$(printf '%s\n' "$dangling" | sed -n 's|^\./\(..*\)|s refs/remotes/origin/\1|p') || exit 1
+wanted=$(printf '%s\n' "$input" | sed 's/^/w /') || exit 1
+plan=$(awk '
   $1 == "h" { old[$2] = $3; sym[$2] = $4; next }
   $1 == "s" { sym[$2] = "dangling"; next }
   $1 == "w" && NF == 3 && index($2, "refs/remotes/origin/") == 1 && length($3) == 40 && $3 !~ /[^0-9a-f]/ {
-    print $2, $3, ($2 in old ? old[$2] : "-"), ($2 in sym && sym[$2] != "" ? "sym" : "-") }') || exit 1
+    print $2, $3, ($2 in old ? old[$2] : "-"), ($2 in sym && sym[$2] != "" ? "sym" : "-") }' <<EOF
+$current
+$symbolic
+$wanted
+EOF
+) || exit 1
 if [ "$(printf '%s\n' "$plan" | grep -c .)" != "$count" ]; then
   echo "the fetch's request reached git incomplete, so the fetch changed nothing; fetch again" >&2
   exit 1
@@ -934,16 +970,17 @@ git for-each-ref --format='common %(objectname)' refs/heads/ refs/remotes/origin
 """
 
 # Packs the commits from the tip that the hub commits on stdin do not reach, with their
-# objects, into a new temporary directory. Prints the directory and the pack's size.
+# objects, into a new temporary directory outside the clone's working tree. Prints the
+# directory and the pack's size.
 # $1 the temporary directory's name, $2 the tip.
 _PUSH_PACK = (
     _SCRATCH_ROOT
     + r"""
 set -u
-root=$(scratch_root "") || { echo "no temporary directory: $root"; exit 1; }
+root=$(scratch_root .) || { printf '%s\n' "no temporary directory: $root"; exit 1; }
 tmp=$root/$1 tip=$2
 mkdir -m 700 "$tmp" || exit 1
-echo "tmp $tmp"
+printf '%s\n' "tmp $tmp"
 # without bitmaps, which would leave out every object the base reaches, history
 # before it included, which the shared repository does not hold
 not=$(sed 's/^/^/') || exit 1
@@ -1103,7 +1140,7 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
             "push",
         )
     finally:
-        await _remove(target.sandbox, target.user, name, cwd=target.dir)
+        await _remove(target.sandbox, target.user, name, outside=".", cwd=target.dir)
 
 
 # The final write
@@ -1128,7 +1165,7 @@ _FINAL = (
 set -u
 umask 022
 path=$2 seed=$3 result=$4
-root=$(scratch_root "$path") || { echo "no temporary directory: $root"; exit 1; }
+root=$(scratch_root "$path") || { printf '%s\n' "no temporary directory: $root"; exit 1; }
 tmp=$root/$1
 mkdir -m 700 "$tmp" || exit 1
 for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -1164,7 +1201,7 @@ for p; do
   dir=. rest=$p
   while :; do
     if [ ! -x "$dir" ]; then
-      echo "could not check that $p, which the result deletes, is gone: $dir cannot be searched" >&2
+      printf '%s\n' "could not check that $p, which the result deletes, is gone: $dir cannot be searched" >&2
       exit 1
     fi
     case $rest in
@@ -1174,7 +1211,7 @@ for p; do
     if [ -n "$rest" ]; then
       if [ -L "$entry" ] \
         && [ "$(git --literal-pathspecs ls-tree "$RESULT" -- "${entry#./}" | cut -c1-7)" != "120000 " ]; then
-        echo "could not remove $p, which the result deletes: ${entry#./} is a symbolic link the result does not have" >&2
+        printf '%s\n' "could not remove $p, which the result deletes: ${entry#./} is a symbolic link the result does not have" >&2
         exit 1
       fi
       if [ -L "$entry" ] || [ ! -d "$entry" ]; then break; fi
@@ -1182,11 +1219,11 @@ for p; do
       continue
     fi
     if [ -L "$entry" ] || { [ -e "$entry" ] && [ ! -d "$entry" ]; }; then
-      echo "could not remove $p, which the result deletes" >&2
+      printf '%s\n' "could not remove $p, which the result deletes" >&2
       exit 1
     fi
     if [ -d "$entry" ] && [ "$(git cat-file -t "$RESULT:$p" 2>/dev/null)" != tree ]; then
-      echo "a directory is at $p, which the result deletes" >&2
+      printf '%s\n' "a directory is at $p, which the result deletes" >&2
       exit 1
     fi
     break

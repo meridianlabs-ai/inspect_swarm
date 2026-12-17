@@ -375,6 +375,23 @@ async def test_seeding_refuses_a_repository_another_user_owns(
         await seed_hub(sandbox, "task", "main")
 
 
+@pytest.mark.skipif(os.geteuid() != 0, reason="needs root to mount a file system")
+async def test_seeding_refuses_a_mount_inside_a_repository(
+    sandbox: LocalSandboxEnvironment,
+) -> None:
+    make_task(sandbox)
+    inner = root(sandbox) / "task" / "mnt"
+    inner.mkdir()
+    if subprocess.run(["mount", "-t", "tmpfs", "tmpfs", str(inner)]).returncode != 0:
+        pytest.skip("this sandbox cannot mount a file system")
+    try:
+        (inner / "f").write_text("f\n")
+        with pytest.raises(RuntimeError, match="lies inside the git repository at"):
+            await seed_hub(sandbox, "task/mnt", "main")
+    finally:
+        subprocess.run(["umount", str(inner)], check=True)
+
+
 async def test_staging_keeps_line_endings_the_indexed_content_has(
     sandbox: LocalSandboxEnvironment,
 ) -> None:
@@ -576,6 +593,35 @@ async def test_seeding_refuses_files_a_clean_filter_would_stage(
         hub = await seed_hub(sandbox, "task", "main")
         hub.close()
     assert not marker.exists()
+
+
+class _FilterLookupFails(LocalSandboxEnvironment):
+    """A sandbox whose git fails when the seed looks up the configured clean filters."""
+
+    async def exec(self, cmd: list[str], *args: Any, **kwargs: Any) -> ExecResult[str]:
+        lookup = "git config --name-only --get-regexp '^filter"
+        cmd = [
+            part.replace(lookup, "git config --no-such-option '^filter") for part in cmd
+        ]
+        return await super().exec(cmd, *args, **kwargs)
+
+
+async def test_seeding_fails_when_it_cannot_look_up_the_clean_filters(
+    tmp_path: Path,
+) -> None:
+    sandbox = _FilterLookupFails()
+    try:
+        make_task(sandbox)
+        task = root(sandbox) / "task"
+        marker = tmp_path / "marker"
+        git(task, "config", "filter.mark.clean", f"touch {marker}; cat")
+        (task / "x.bin").write_text("x\n")
+        (task / ".gitattributes").write_text("*.bin filter=mark\n")
+        with pytest.raises(RuntimeError, match="could not seed the hub"):
+            await seed_hub(sandbox, "task", "main")
+        assert not marker.exists()
+    finally:
+        sandbox.directory.cleanup()
 
 
 async def test_seeding_runs_no_clean_filter_on_files_git_takes_from_the_index(
@@ -803,34 +849,37 @@ async def test_a_clone_of_a_shallow_repository_keeps_its_boundary(
 
 
 @pytest.mark.parametrize(
-    "kind", ["identity", "member_name", "repository", "git_file", "no_repository"]
+    "kind", ["identity", "member_name", "repository", "git_file", "based"]
 )
 async def test_member_directories_the_channel_cannot_use_are_refused(
     sandbox: LocalSandboxEnvironment,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    make_task(sandbox)
+    if kind == "based":
+        make_task(sandbox)
+    else:
+        # a task without a repository, which a member's own sandbox can take
+        (root(sandbox) / "task").mkdir()
+        (root(sandbox) / "task" / "a").write_text("a\n")
     hub = await seed_hub(sandbox, "task", "main")
     own = LocalSandboxEnvironment()
     member = "bob"
     try:
         work = root(own) / "task"
-        if kind == "no_repository":
-            # the image's files without a repository, which cannot hold the base
-            work.mkdir()
-            (work / "a").write_text("a\n")
-            error = "has no git repository, and the shared repository's base is"
-        elif kind == "git_file":
+        if kind == "git_file":
             # a separate git directory, as a linked worktree has
             work.mkdir()
             (work / ".git").write_text("gitdir: ../elsewhere\n")
-            error = "already has a .git, and the git channel does not yet support"
         else:
-            # the image's copy of the task's repository
-            shutil.copytree(root(sandbox) / "task", work, symlinks=True)
-            error = "already has a .git, and the git channel does not yet support"
-        if kind == "identity":
+            # the image's repository
+            work.mkdir()
+            git(work, "init", "-q")
+            commit(work, {"a": "image\n"})
+        error = "already has a .git, and the git channel does not yet support"
+        if kind == "based":
+            error = "is in a member's own sandbox, which the git channel does not yet support for a task with a base"
+        elif kind == "identity":
             # git environment the sandbox's commands inherit
             monkeypatch.setenv("GIT_COMMITTER_EMAIL", "image@example.com")
             error = "gives commits another committer"
@@ -861,21 +910,23 @@ async def test_the_channels_git_reads_no_configuration_from_outside_the_reposito
     task = root(sandbox) / "task"
     (task / "link").symlink_to("a")
     commit(task, {})
-    # untracked input that only an account ignore file leaves out
+    # untracked inputs that only an account ignore rule leaves out
     (task / "input.txt").write_text("input\n")
-    # account configuration that would run a hook refusing every ref the clone writes
-    # and a file system monitor, and write the seed's links as plain files
+    (task / "global.txt").write_text("global\n")
+    # each source with an effect of its own. The account's configuration: a hook
+    # refusing every ref the clone writes, a file system monitor and an ignore file.
     marker = tmp_path / "marker"
     hooks = tmp_path / "hooks"
     hooks.mkdir()
     (hooks / "reference-transaction").write_text("#!/bin/sh\nexit 1\n")
     (hooks / "reference-transaction").chmod(0o755)
+    excludes = tmp_path / "excludes"
+    excludes.write_text("global.txt\n")
     config = tmp_path / "gitconfig"
     config.write_text(
-        f'[core]\n\thooksPath = {hooks}\n\tsymlinks = false\n\tfsmonitor = "touch {marker}; false"\n'
+        f'[core]\n\thooksPath = {hooks}\n\texcludesFile = {excludes}\n\tfsmonitor = "touch {marker}; false"\n'
     )
-    # the account's ignore and attributes files, and settings given through the
-    # environment, which would write the link as a plain file and convert line endings
+    # the account's ignore and attributes files under XDG_CONFIG_HOME
     xdg = tmp_path / "xdg"
     (xdg / "git").mkdir(parents=True)
     (xdg / "git" / "ignore").write_text("input.txt\n")
@@ -883,10 +934,12 @@ async def test_the_channels_git_reads_no_configuration_from_outside_the_reposito
     with monkeypatch.context() as env:
         env.setenv("GIT_CONFIG_GLOBAL", str(config))
         env.setenv("XDG_CONFIG_HOME", str(xdg))
+        # settings given through the environment: links written as plain files, and
+        # every text file's line endings converted
         env.setenv("GIT_CONFIG_COUNT", "1")
         env.setenv("GIT_CONFIG_KEY_0", "core.symlinks")
         env.setenv("GIT_CONFIG_VALUE_0", "false")
-        env.setenv("GIT_CONFIG_PARAMETERS", f"'core.hooksPath={hooks}'")
+        env.setenv("GIT_CONFIG_PARAMETERS", "'core.autocrlf=true'")
         hub = await seed_hub(sandbox, "task", "main")
         try:
             alice = await clone(hub, sandbox, "alice")
@@ -895,10 +948,12 @@ async def test_the_channels_git_reads_no_configuration_from_outside_the_reposito
             raise
     try:
         assert hub_git(hub, "show", f"{hub.seed}:input.txt") == "input"
+        assert hub_git(hub, "show", f"{hub.seed}:global.txt") == "global"
         assert not marker.exists()
         work = root(sandbox) / alice.dir
         assert (work / "link").is_symlink()
         assert (work / "a").read_bytes() == b"a\n"
+        assert (work / "b").read_bytes() == b"b\n"
         assert git(work, "status", "--porcelain") == ""
     finally:
         hub.close()
@@ -911,22 +966,24 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    make_task(sandbox)
+    # a task without a repository, which a member's own sandbox can otherwise take
     task = root(sandbox) / "task"
     pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
     unreadable = kind == "unreadable"
     attributes = "*.txt text\n" if unreadable else "*.bin filter=lfs\n"
     # a name that a file system that ignores case also opens as .gitattributes
     name = "d/.GitAttributes" if kind == "case" else "d/.gitattributes"
-    commit(task, {name: attributes, "x.bin": pointer})
+    (task / "d").mkdir(parents=True)
+    (task / name).write_text(attributes)
+    (task / "x.bin").write_text(pointer)
     hub = await seed_hub(sandbox, "task", "main")
     own = LocalSandboxEnvironment()
     work = root(own) / "task"
     try:
-        shutil.copytree(task, work, symlinks=True)
         # the image's content for the file, which its smudge filter put in place
+        work.mkdir()
         (work / "x.bin").write_text("asset\n")
-        error = f"'own': the seed's '{name}' mentions filter"
+        error = f"'own' is in a member's own sandbox, and the seed's '{name}' mentions filter"
         if unreadable:
             # a host git that cannot read the seed's attributes
             bin = tmp_path / "bin"
@@ -947,8 +1004,8 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
                 tips=hub.initial_tips(),
                 sandbox_name="own",
             )
+        assert os.listdir(work) == ["x.bin"]
         assert (work / "x.bin").read_text() == "asset\n"
-        assert (work / ".git" / "HEAD").exists()
     finally:
         hub.close()
         own.directory.cleanup()
@@ -1087,6 +1144,21 @@ async def test_a_shared_clone_whose_source_lacks_the_base_leaves_the_directory_a
                 sandbox_name="default",
             )
         assert (list(work.iterdir()) == []) if existed else not work.exists()
+
+
+async def test_a_clone_needs_the_hubs_branch_among_its_tips(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    with pytest.raises(ValueError, match="branch 'main' among the branches"):
+        await make_clone(
+            hub,
+            GitTarget(sandbox, "scratch/alice/work"),
+            source="task",
+            member="alice",
+            tips={"other": hub.seed},
+            sandbox_name="default",
+        )
+    assert not (root(sandbox) / "scratch").exists()
 
 
 async def test_a_clone_outside_the_local_sample_directory_is_refused(
@@ -1324,7 +1396,7 @@ class _Truncated(LocalSandboxEnvironment):
         return await super().exec(cmd, *args, **kwargs)
 
 
-@pytest.mark.parametrize("kind", ["no_awk", "truncated", "read_error"])
+@pytest.mark.parametrize("kind", ["no_awk", "truncated", "read_error", "producer"])
 async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -1344,6 +1416,13 @@ async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
                 # a sandbox whose awk fails, as when there is none
                 (bin / "awk").write_text("#!/bin/sh\nexit 127\n")
                 (bin / "awk").chmod(0o755)
+            elif kind == "producer":
+                # a step that writes the whole request into the plan, then fails
+                (bin / "sed").write_text(
+                    f'#!/bin/sh\nif [ "$1" = "s/^/w /" ]; then {shutil.which("sed")} "$@"; exit 1; fi\n'
+                    f'exec {shutil.which("sed")} "$@"\n'
+                )
+                (bin / "sed").chmod(0o755)
             else:
                 # a reader that passes the whole request on, then fails
                 (bin / "cat").write_text(
@@ -1382,8 +1461,9 @@ async def test_a_fetch_that_succeeds_has_moved_every_ref_it_was_given(
     assert git(work, "rev-parse", "origin/peer") == hub.seed
 
 
+@pytest.mark.parametrize("kind", ["replace", "graft"])
 async def test_a_fetch_moves_origin_refs_by_history_without_replacements(
-    sandbox: LocalSandboxEnvironment, hub: Hub
+    sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
@@ -1391,8 +1471,13 @@ async def test_a_fetch_moves_origin_refs_by_history_without_replacements(
     tip = commit(work, {"a": "2\n"})
     check = await receive_push(hub, alice, None, hub.initial_tips())
     assert check.new == tip
-    # a replacement the member made, by which the tip would not build on origin/main
-    git(work, "replace", "--graft", middle)
+    # a replacement or graft the member made, by which the tip would not build on
+    # origin/main
+    if kind == "replace":
+        git(work, "replace", "--graft", middle)
+    else:
+        (work / ".git" / "info").mkdir(exist_ok=True)
+        (work / ".git" / "info" / "grafts").write_text(f"{middle}\n")
     await fetch(hub, alice, {"main": tip})
     assert git(work, "rev-parse", "origin/main") == tip
 
@@ -1414,6 +1499,40 @@ async def test_a_push_whose_exclusions_fail_sends_nothing(
     with pytest.raises(ToolError, match="git_push failed"):
         await receive_push(hub, alice, None, hub.initial_tips())
     assert sorted((hub.git_dir / "objects" / "pack").iterdir()) == packs
+
+
+@pytest.mark.parametrize("kind", ["escape", "inside"])
+async def test_a_push_makes_its_scratch_directory_where_it_checked(
+    sandbox: _Recording,
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    work = root(sandbox) / alice.dir
+    tip = commit(work, {"a": "alice\n"})
+    if kind == "escape":
+        # a name that some shells' echo would rewrite
+        scratch = tmp_path / "a\\tb"
+        expected = scratch
+    else:
+        # inside the clone's working tree, where the member's own git would see it,
+        # in directories no other user can change
+        scratch = work / "tmp"
+        expected = Path("/tmp")
+        for directory in (work.parent.parent, work.parent, work):
+            directory.chmod(0o755)
+    # writable by no other user, so that the push may use it
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    name = f"inspect-swarm-test-{os.urandom(8).hex()}"
+    monkeypatch.setattr(git_channel, "_scratch_name", lambda: name)
+    sandbox.probes = [scratch / name, Path("/tmp") / name]
+    check = await receive_push(hub, alice, None, hub.initial_tips())
+    assert check.new == tip
+    assert sandbox.seen == {expected / name}
+    assert not (expected / name).exists()
 
 
 async def test_a_push_restoring_a_file_from_before_the_base_works_with_bitmaps(
