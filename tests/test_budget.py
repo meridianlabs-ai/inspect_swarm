@@ -264,7 +264,14 @@ _NESTED_WORKING_LIMIT_ENFORCED = tuple(
 
 def test_pinned_nested_working_limit(tmp_path: Path) -> None:
     [log] = eval(
-        Task(dataset=[Sample(input="x")], solver=_nested_working_limit(0.2, 1.5)),
+        Task(
+            dataset=[Sample(input="x")],
+            # the monitor first polls a second after it starts and run() makes no final
+            # check, so an enforced limit gets a sleep long enough to interrupt
+            solver=_nested_working_limit(
+                0.2, 30.0 if _NESTED_WORKING_LIMIT_ENFORCED else 1.5
+            ),
+        ),
         model="mockllm/model",
         log_dir=str(tmp_path),
         display="none",
