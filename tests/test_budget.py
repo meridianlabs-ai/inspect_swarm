@@ -69,6 +69,7 @@ from inspect_ai.util._checkpoint.checkpointer_impl import (
 from inspect_ai.util._concurrency import init_concurrency
 from inspect_ai.util._limit import (
     UnmeteredCallError,
+    _TokenLimit,  # pyright: ignore[reportPrivateUsage]
     check_cost_limit,
     check_limits,
     check_message_limit,
@@ -1816,6 +1817,22 @@ def test_the_watch_holds_the_sample_nodes_own_error(
     [event] = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
     assert sample.limit is not None
     assert (sample.limit.type, sample.limit.reason) == (kind, event.message)
+
+
+@pytest.mark.anyio
+async def test_the_watch_meters_nothing_after_the_token_limit_is_cleared() -> None:
+    # a solver can clear the sample's token limit and leave its formula, which at zero
+    # output divides by zero; as the sample's own check, the watch then meters nothing
+    held: list[LimitExceededError] = []
+    meter = MeterNodes(owner=None)
+    with _sample(tokens=100, token_type="1 / output"):
+        token = sample_limits().token
+        assert isinstance(token, _TokenLimit)
+        token.limit = None
+        with _entered(meter.nodes):
+            meter.watch(held.append)
+            _pre_dispatch()
+    assert held == []
 
 
 def test_without_derived_caps_a_call_completing_after_a_stop_is_charged_to_the_sample(
