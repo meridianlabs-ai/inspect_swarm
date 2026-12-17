@@ -26,13 +26,13 @@ It builds on the sibling designs and uses their terms:
 
 Nothing here depends on the ORBIT port ([swarm-orbit.md](swarm-orbit.md)).
 
-Code references are to inspect_ai at `aa20052a`, the commit swarm.md cites, and to inspect_swe at `a54461e7`. The spikes below ran against inspect_ai `fccfb298`, whose only source change from `aa20052a` is in `log/_convert.py`, so the line numbers hold for both. The bridge's limit routing ([Bridged generations](#bridged-generations)) is cited at inspect_ai `3c753749`. Paths are relative to the inspect_ai root unless noted.
+Code references are to inspect_ai at `aa20052a`, the commit swarm.md cites, and to inspect_swe at `a54461e7`. The spikes below ran against inspect_ai `fccfb298` unless a different version is stated, whose only source change from `aa20052a` is in `log/_convert.py`, so the line numbers hold for both. The bridge's limit routing ([Bridged generations](#bridged-generations)) is cited at inspect_ai `3c753749`. Paths are relative to the inspect_ai root unless noted.
 
 ## Why
 
 swarm.md settled the principles: a swarm-wide cap set the same way as a single agent's limit, caps as soft stopping rules, a realized-cost ledger for comparisons, an orderly stop with room for the final answer. It left the mechanics open, and checking them against the code turned up behaviour the high-level design did not account for:
 
-- **Working limits behave unlike token and cost.** A nested `working_limit()` is never checked, and the sample's working time collapses when members wait on each other's model connections.
+- **Working limits behave unlike token and cost.** Inspect measures waiting for the whole sample, so a member's working time includes the time it spends queued behind other members' model calls, and a nested `working_limit()` is checked only once a second, while the sample's monitor runs.
 - **A cap's error does not always reach the member wrapper.** Background work ends alone on it when its owner contains it, and agent code can catch it, so the swarm's stop cannot wait for the wrapper to see it ([Stopping](#stopping), Triggers).
 - **Cancelling members to stop them loses their in-flight usage.** A cancelled call records nothing, so the ledger can only mark it unknown.
 - **Per-member attribution from model events missed native compaction** before inspect-ai 0.3.296 (inspect_ai#6939), and the ledger still cannot prove that no native compaction went unobserved.
@@ -64,7 +64,7 @@ Each of these changes what the swarm's budget code must do. The users who need i
 
 ## Current behaviour
 
-This section covers only what the design depends on. Claims marked *spike* were checked by running code against inspect_ai `fccfb298` with `mockllm` returning 50 tokens per call; the scripts are summarised with each claim and become tests ([Testing](#testing)).
+This section covers only what the design depends on. Claims marked *spike* were checked by running code against inspect_ai `fccfb298`, unless a different version is stated, with `mockllm` returning 50 tokens per call; the scripts are summarised with each claim and become tests ([Testing](#testing)).
 
 ### Limit trees
 
@@ -83,11 +83,11 @@ This section covers only what the design depends on. Claims marked *spike* were 
 | turn | once per generation, before the check | as cost | Works. `turn_limit(N)` allows N generations and refuses the next one before dispatch. |
 | message | not recorded | the leaf only, against the calling conversation's length (`_limit.py:743-757`, `:1336-1357`), before each generate with `>=` (`_model.py:1027-1029`) and on every append to an `AgentState` or `TaskState` message list (`src/inspect_ai/util/_limited_conversation.py:8-24`) | Per conversation. A member's own `message_limit` replaces the sample's for that member; a node above the members is never checked when members have their own. |
 | time | wall clock from entry | a cancel scope with a deadline; on expiry everything inside is cancelled and the error is raised where the `with` was opened (`_limit.py:1384-1436`) | Works. Calls in flight are cancelled. |
-| working | waiting time is reported by whichever task ends a sample-wide wait, into that task's working node and its ancestors (`src/inspect_ai/_util/working.py:41-48`, `:88-113`) | only by `monitor_working_limit()`, which polls the sample's root node once a second from the sample's task group (`_limit.py:912-947`, `src/inspect_ai/_eval/task/run.py:2824`), and at checkpoint resume | **Never enforced.** *Spike:* `run(agent, limits=[working_limit(0.5)])` ran six 0.2-second calls (1.2 s) and returned no error. |
+| working | a node's usage is its wall clock less the sample's waiting time in that interval. Inspect deducts a known wait only while no known work overlaps it anywhere in the sample (inspect-ai 0.3.283, inspect_ai#5880). Known waits include connection slots, model retries, pauses and `suspend_working_limit()` blocks; known work includes model calls, sandbox commands and tool calls. Inspect tracks direct sandbox executions. It does not track the lifetime of an `exec_remote()` process or a launcher inside `sandbox_agent_bridge()`. Bridged host tool calls count separately. Code Inspect does not track is charged when no wait is open and goes uncharged during a deducted one. | by `monitor_working_limit()`, which while it runs polls the sample's root node and every working limit still open in the sample's solvers once a second, from the sample's task group (inspect-ai 0.3.298, inspect_ai#7268); a normal checkpoint resume checks the root. A scope that closes between ticks is not checked, and neither is solver cleanup after the monitor exits. Hooks, scorers and standalone runs follow [`working_limit()`](https://inspect.aisi.org.uk/reference/inspect_ai.util.html#working_limit)'s own rules. | Works, to the second, while the monitor runs. A reached nested limit cancels its scope, and `LimitExceededError` is raised where its `with` was opened. The sample limit takes precedence. If nested unshielded scopes expire together, only the outermost raises `LimitExceededError`. |
 
 Two more facts about working time:
 
-- **It collapses under contention.** Sample waiting time counts wall clock during which *at least one* task waits for a connection, counting overlaps once (`_util/working.py:88-113`). *Spike:* three members sharing `max_connections=1`, five 0.2-second calls each, ran for 3.04 s of wall clock and logged 0.19 s of working time; one member alone logged 1.32 s of 1.40 s. A sample `working_limit` therefore barely advances while members queue for connections.
+- **It is measured for the whole sample, not per member.** Inspect deducts a known wait only while no known work overlaps it anywhere in the sample. *Spike* (inspect-ai 0.3.298): three members sharing `max_connections=1`, five 0.2-second calls each, ran for 3.06 s of wall clock and logged 3.02 s of working time; each member inside its own `working_limit()` was charged 2.6 to 3.0 s for 1.0 s of its own calls. A member's working time therefore includes the time it spends queued behind other members' calls, and under contention a member working limit behaves like a time limit.
 - **A sample working limit ends the sample by cancellation.** The monitor calls `ActiveSample.limit_exceeded()`, which cancels the sample's task group (`src/inspect_ai/log/_samples.py:432-440`); the runner records the limit (`run.py:2894-2922`). Code inside the sample sees only a cancellation.
 
 ### Overshoot and connection slots
@@ -182,7 +182,7 @@ This is what makes the cap a sample-level number: each arm reads its budget from
 
 - a sample **turn limit** already applies swarm-wide, because turns are recorded on every ancestor;
 - a sample **message limit** applies to each member's conversation separately (leaf-only), unless a member's own message limit or an enclosing message scope is the active one ([Stopping](#stopping), Member wrapper and statuses);
-- a sample **working limit** is accepted but is unreliable under a swarm ([Each limit kind](#each-limit-kind)), so the swarm logs a warning at start when one is set.
+- a sample **working limit** ends the swarm by cancellation, as its time limit does ([Each limit kind](#each-limit-kind)).
 
 **Cost data.** When a cost cap applies, or under `derive=False` a sample cost limit, the swarm checks at start that every member's configured model has cost data (`_get_model_info_direct(model).cost`), mirroring Inspect's own check for the task's models, and raises `PrerequisiteError` otherwise. A model a member resolves at run time (a subagent's model, for example) cannot be checked in advance. While a swarm cost cap, cost share or member cost limit is active, Inspect refuses its calls with `UnmeteredCallError`, which is not a limit error. Under meters and levers alone, whose limit is `None`, its calls are counted as unpriced ([The ledger](#the-ledger)).
 
@@ -246,7 +246,7 @@ The sample's own nodes are untouched: the swarm reads them, through the watch an
 | time | yes (`Budget.time`, a runtime timer) | yes | no | A member time limit cancels the member, so its in-flight calls are unknown. From M2-5 it cancels the member's agent only; its background children then get the drain's grace ([swarm-background-members.md](swarm-background-members.md#budget-member-limits-and-the-ledger)). |
 | turn | no | yes | no | A sample turn limit is swarm-wide. |
 | message | no | yes | no | Per conversation: a member without its own message limit is checked against the enclosing one, conversation by conversation. There is no pooled swarm-wide message cap. |
-| working | no | rejected (`ValueError`) | no | Never enforced below the sample, and collapses under contention. |
+| working | no | rejected (`ValueError`) | no | Waiting is measured for the whole sample, so a member would be charged for the time it spends queued behind other members' calls. |
 
 - **Member limits** come from `member(agent_or_factory, limits=[...])`, a field of swarm-api.md's `Member` record, which logs each limit by kind and value (with the metering type, for tokens) and rebuilds it with the matching Inspect factory on replay ([swarm-api.md](swarm-api.md#members)). `member()` raises `ValueError` for a `working_limit`. The runtime reads each object's value (and metering type, for tokens) and creates fresh nodes from them on every invocation, which the member wrapper enters before it builds the member's conversation ([Stopping](#stopping), "Member wrapper and statuses"): a `SwarmCostNode` for cost; a `SwarmTokenNode`, `SwarmTurnNode` or `SwarmMessageNode` for tokens, turns and messages; and a `SwarmTimeNode` for time (above).
 - **The task's objects are never entered.** Limits are single-use ([Limit trees](#limit-trees)), so entering the task's objects would fail on a second member from `member(..., count=k)`, on the next sample, or on a second invocation. Re-creating them per invocation is what deepagent does for its subagents.
@@ -483,7 +483,7 @@ In every arm, analysis uses realized cost from the ledger and the sample, not th
 **Bus channels (M2) and messages (later).** swarm-communication.md leaves to this design how limits treat its channels.
 - Its storm controls (payload size, rate, inbox cap) are bus rules, not Inspect limits. They never raise `LimitExceededError` and never touch a swarm node.
 - The swarm's communication tools make no model calls, so no swarm node is checked inside them, and a message costs its sender and its reader only the generations around the tool calls.
-- **Waiting in `swarm_wait`** (M2, [swarm-wait.md](swarm-wait.md#time)) is wall-clock time inside a tool call. It counts towards the member's time limit, the swarm's time cap and the sample's time limit, as any tool call does. Inspect reports waiting time only for connection slots, model retries and pauses (`src/inspect_ai/_util/working.py`, its callers in `util/_concurrency.py` and `model/_model.py`), not for a tool blocked on an event, so the wait also counts as working time at a sample `working_limit`. This design keeps it so: a wait reported as sample waiting time would collapse with the other members' waits, as connection waits do ([Each limit kind](#each-limit-kind)), and member working limits are rejected anyway. The idle-time metric measures these waits separately ([swarm-wait.md Metrics](swarm-wait.md#metrics)).
+- **Waiting in `swarm_wait`** (M2, [swarm-wait.md](swarm-wait.md#time)) is wall-clock time inside a tool call. It counts towards the member's time limit, the swarm's time cap and the sample's time limit, as any tool call does. Inspect reports known waits for connection slots, model retries, pauses and `suspend_working_limit()` blocks, for example (`src/inspect_ai/_util/working.py`, its callers in `util/_concurrency.py` and `model/_model.py`), not for a tool blocked on an event, and a running tool call is known work, so the wait also counts as working time at a sample `working_limit`. This design keeps it so: Inspect deducts a known wait only while no known work overlaps it anywhere in the sample, so a wait reported as one would still be charged while another member, a verifier or a callback does known work ([Each limit kind](#each-limit-kind)), and member working limits are rejected anyway. The idle-time metric measures these waits separately ([swarm-wait.md Metrics](swarm-wait.md#metrics)).
 - A stop releases every wait at once (step 0 of [Stopping](#stopping)), so a waiting member neither blocks the grace period nor needs the hard stop.
 
 **Compaction.**
@@ -587,7 +587,7 @@ In every arm, analysis uses realized cost from the ledger and the sample, not th
 All runtime tests use mockllm with scripted outputs, usage and `ModelCost` set through `set_model_info()`. They need no network or Docker and run on asyncio and trio. They go in `tests/test_budget.py` (nodes, derivation, ledger) and `tests/test_swarm_limits.py` (controller behaviour through `swarm()`).
 
 - **Pinned inspect_ai behaviour** (each spike above, as a test, so a change upstream fails here):
-  - nested `working_limit` is not enforced;
+  - nested `working_limit` is enforced;
   - `turn_limit(N)` makes N generations;
   - a call that trips a token limit is charged to cost nodes too (inspect_ai#6349, 0.3.288), and a child call that exhausts its token limit and crosses an enclosing `cost_limit()` raises one error holding both, the cost limit first;
   - an unpriced model is refused under a swarm cost node with a limit;
@@ -600,7 +600,7 @@ All runtime tests use mockllm with scripted outputs, usage and `ModelCost` set t
 - **Derivation:**
   - caps from the sample's cost and token (with metering type, rounded down) limits minus usage so far, and from its time limit minus the reserve and usage so far;
   - derived caps without a reserve, the scorer's-swarm exception and the start-time refusal, in `tests/test_budget.py` and `tests/test_swarm_limits.py`; a 60-second sample time limit derives a cap and does not fail;
-  - a warning for an explicit cap above the sample's remaining limit, and for a sample working limit;
+  - a warning for an explicit cap above the sample's remaining limit;
   - `PrerequisiteError` for a member model without cost data under a cost cap.
 - **Nodes:**
   - swarm nodes raise with their own messages, once for a call that crosses them, and write no `SampleLimitEvent`, a member's `SwarmTimeNode` excepted ([Swarm nodes](#swarm-nodes), Messages);
@@ -673,8 +673,8 @@ In M2 the communication deep dive's bus is closed from step 0 of `stop()` (M2-6)
 
 Adjacent problems noticed and left out, for Ransom to file if wanted:
 
-- **Nested `working_limit()` is never enforced** (inspect_ai). Only the sample's root node is polled (`_limit.py:912-947`), so `run(agent, limits=[working_limit(t)])` silently does nothing.
-- **Sample working time under concurrency** (inspect_ai). Waiting counts whenever any task waits, so concurrent agents queueing for connections drive working time towards zero. This affects deepagent's background subagents as well as swarms.
+- **Nested `working_limit()` was never enforced** (inspect_ai), fixed in 0.3.298 by inspect_ai#7268: while it runs, the working-limit monitor also polls every working limit still open in a sample's solvers once a second.
+- **Sample working time under concurrency** (inspect_ai), fixed in 0.3.283 by inspect_ai#5880: Inspect deducts a known wait only while no known work overlaps it anywhere in the sample, so concurrent agents queueing for connections no longer drive working time towards zero.
 - **Native compaction events** (inspect_ai), shipped in 0.3.296 by inspect_ai#6939: `Model.compact()` now records a model event per attempt, completed with its usage, error or cancellation. The ledger still treats every run whose swarm generated with a native-compaction provider as incomplete; judging native compactions per call from these events is [open question 2](#open-questions).
 - **Errored model events keep no status code** (inspect_ai). Recording the provider's HTTP status, and whether any output streamed, would let the ledger count a verified pre-inference rejection (such as HTTP 429) as zero spend instead of unknown.
 - **Cost nodes missed every call that trips a token node** (inspect_ai), fixed in 0.3.288 by inspect_ai#6349, which records cost before the token check. From 0.3.295 (inspect_ai#6886) Inspect also checks cost nodes in the same check as token nodes, so a cost node raises on the call that reaches it.
