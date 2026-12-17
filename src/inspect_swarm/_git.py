@@ -654,6 +654,16 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
             raise RuntimeError(
                 f"{where} holds a submodule or nested repository ({gitlink!r}), and submodules are not supported."
             )
+        # on every file system, since a clone or the final write may be on one that
+        # takes the two names for one entry
+        names = await _host_git(
+            hub_dir, "ls-tree", "-r", "-t", "-z", "--name-only", seed, bounded=False
+        )
+        twins = _folding_twins(names)
+        if twins is not None:
+            raise RuntimeError(
+                f"{where} has {twins[0]!r} and {twins[1]!r}, which match under Unicode case folding or normalization and are one entry on a file system that ignores letter case, and the git channel does not support that."
+            )
         return Hub(root, branch, base, seed, sandbox, path, fields.get("dir"))
     except (_GitError, TimeoutError, OSError) as ex:
         shutil.rmtree(root, ignore_errors=True)
@@ -711,9 +721,11 @@ def _tool_target(target: GitTarget, action: str) -> GitTarget:
 # whose configuration the channel writes alone. Refuses first, changing nothing, a
 # member name git would change, environment that gives commits another identity, and a
 # directory that exists but that this user cannot list or does not own. In a shared sandbox (a source
-# given) the directory must be absent or empty, and with a base the repository reads
+# given) the directory must be absent or empty, and neither the task's directory nor
+# inside it, and with a base the repository reads
 # the objects of `path`'s repository, and its shallow boundary; a source without the
-# base is refused, and the git directory made for it removed. In a member's own sandbox
+# base is refused, and the git directory made for it removed, with the clone's
+# directory when this call made it (not the directories above it git made). In a member's own sandbox
 # a task with a base is refused, since its clone could not hold the base, and so is a
 # git repository at the directory, which the channel does not yet support there; the
 # directory may hold the image's files. Then, in either layout, refuses with $7 when it
@@ -747,9 +759,25 @@ if [ -e "$dir" ] || [ -L "$dir" ]; then
   # git uses no repository whose directory another user owns
   [ -O "$dir" ] || refuse "already exists and belongs to another user, and git does not use a repository there"
 fi
+# a path as it resolves, the part of it that does not exist yet included
+physical() {
+  p=$1 rest=
+  while [ ! -e "$p" ] && [ ! -L "$p" ]; do
+    rest=/$(basename -- "$p")$rest
+    p=$(dirname -- "$p")
+  done
+  p=$(cd "$p" && pwd -P && echo x) || return 1
+  p=${p%?x}
+  printf '%s\n' "${p%/}$rest"
+}
 objects= shallow=
 if [ -n "$source" ]; then
   [ -z "$existed" ] || [ "$entries" = x ] || refuse "already exists and is not an empty directory"
+  # the scorer reads the task's directory, which must not hold a clone
+  at=$(physical "$dir") && task=$(physical "$source") || exit 1
+  case $at/ in
+    "$task"/*) refuse "is the task's directory ($task) or lies inside it, which must hold the task's files alone; give the clone a directory outside it" ;;
+  esac
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
     objects=$(cd "$src/.git/objects" && pwd -P) || exit 1
@@ -762,7 +790,8 @@ elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
 fi
 [ -z "$7" ] || refuse "$7"
 git init -q --template= --object-format=sha1 "$dir" || exit 1
-# refuses, removing the git directory made here, which leaves the directory as it was
+# refuses, removing the git directory made here, and the clone's directory when this
+# call made it; directories git init made above it stay
 abandon() {
   rm -rf -- "${dir:?}/.git" || exit 1
   [ -n "$existed" ] || rmdir -- "$dir" || exit 1
@@ -846,14 +875,19 @@ async def make_clone(
     filtered = await _seed_filters(hub) if source is None else None
     links = await _seed_has_links(hub)
     unreadable = links if isinstance(links, str) else None
+    # where seeding found the task, whatever directory the member's commands start in;
+    # a task directory that did not exist then, resolved as seeding resolved it
+    task = (
+        hub.task_dir or _check_local_path(target.sandbox, source, where) or source
+        if source
+        else ""
+    )
     result = await _start_call(
         _sh(
             target.sandbox,
             _CLONE,
             _shell_path(bound.dir),
-            # where seeding found the task, whatever directory the member's commands
-            # start in
-            _shell_path(hub.task_dir or source) if source else "",
+            _shell_path(task) if task else "",
             hub.base or "",
             member,
             f"{member}@inspect-swarm.invalid",
@@ -862,8 +896,10 @@ async def make_clone(
             "1" if links is True else "",
             user=target.user,
             # from /, since the sandbox's working directory may be one the member cannot
-            # enter; a relative clone directory lies in that working directory
-            cwd="/" if bound.dir.startswith("/") else None,
+            # enter; a relative path lies in that working directory
+            cwd="/"
+            if bound.dir.startswith("/") and (not task or task.startswith("/"))
+            else None,
         ),
         f"{where} could not be made",
     )
@@ -1185,19 +1221,28 @@ git for-each-ref --format='common %(objectname)' refs/heads/ refs/remotes/origin
 
 # Packs the commits from the tip that the hub commits on stdin do not reach, with their
 # objects, into a new temporary directory outside the clone's working tree. Prints the
-# directory and the pack's size.
-# $1 the temporary directory's name, $2 the tip.
+# directory and the pack's size. Fails, packing nothing, unless it reads all the
+# request's lines, each a whole commit ID.
+# $1 the temporary directory's name, $2 the tip, $3 the number of hub commits.
 _PUSH_PACK = (
     _SCRATCH_ROOT
     + r"""
 set -u
 root=$(scratch_root .) || { printf '%s\n' "no temporary directory: $root"; exit 1; }
 tmp=$root/$1 tip=$2
+input=$(cat) || exit 1
+# a line without a whole commit ID is left out, and then the count below fails
+not=$(printf '%s\n' "$input" | awk 'length($0) == 40 && $0 !~ /[^0-9a-f]/ { print "^" $0 }') || exit 1
+held=$(printf '%s\n' "$not" | grep -c .)
+[ $? -le 1 ] || exit 1
+if [ "$held" != "$3" ]; then
+  echo "the push's request reached git incomplete, so the push sent nothing; push again" >&2
+  exit 1
+fi
 mkdir -m 700 "$tmp" || exit 1
 printf '%s\n' "tmp $tmp"
 # without bitmaps, which would leave out every object the base reaches, history
 # before it included, which the shared repository does not hold
-not=$(sed 's/^/^/') || exit 1
 git -c pack.useBitmaps=false pack-objects -q --revs --stdout > "$tmp/push.pack" <<EOF || exit 1
 $tip
 $not
@@ -1340,6 +1385,7 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
             _PUSH_PACK,
             name,
             tip,
+            str(len(held)),
             input="".join(f"{c}\n" for c in held),
             action="push",
         )
@@ -1371,15 +1417,10 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # `path` has a directory replaces the directory, with whatever it holds. Fails when git
 # fails, and when an entry the result deletes is still there or cannot be inspected
 # (git does not fail when it cannot remove a file); a directory is left there only
-# where the result has one. Refuses, before it changes `path`, a path the result
-# deletes that is one entry in `path` with a path it keeps, as on a file system that
-# ignores letter case, where deleting one would delete the other. Every file and
-# directory it creates is created without group or other write permission. The pack
-# of the trees' objects comes on stdin.
+# where the result has one. Every file and directory it creates is created without
+# group or other write permission. The pack of the trees' objects comes on stdin.
 # $1 the temporary directory's name, $2 path, $3 the seed's tree, $4 the result's tree,
-# $5 1 when `path`'s repository holds the base, whose objects the git directory borrows,
-# then pairs of a path the result deletes and one it keeps that match under case
-# folding.
+# $5 1 when `path`'s repository holds the base, whose objects the git directory borrows.
 _FINAL = (
     _SCRATCH_ROOT
     + r"""
@@ -1403,16 +1444,6 @@ if [ "$5" = 1 ]; then
 fi
 git index-pack --stdin --fix-thin > /dev/null || exit 1
 mkdir -p "$path" || exit 1
-shift 5
-while [ $# -ge 2 ]; do
-  gone=$(ls -di -- "$path/$1" 2> /dev/null | sed -n '1s/^ *\([0-9]*\) .*/\1/p')
-  kept=$(ls -di -- "$path/$2" 2> /dev/null | sed -n '1s/^ *\([0-9]*\) .*/\1/p')
-  if [ -n "$gone" ] && [ "$gone" = "$kept" ]; then
-    printf '%s\n' "the result deletes $1 but keeps $2, which is the same entry in this file system, so the final write cannot delete the one and keep the other"
-    exit 3
-  fi
-  shift 2
-done
 git read-tree "$seed" || exit 1
 git --work-tree="$path" read-tree --reset -u "$seed" "$result" || exit 1
 git diff-tree -r -z --name-only --no-renames --diff-filter=D "$seed" "$result" > "$tmp/deleted" || exit 1
@@ -1520,7 +1551,7 @@ async def _final_write(hub: Hub, result: str, name: str, sent: anyio.Event) -> N
     )
     if seed_tree == result_tree:
         return
-    aliases = await _check_case_renames(hub, result)
+    await _check_case_renames(hub, result)
     # the two trees' objects that the base's tree does not hold, and no commit
     pack = await _host_git(
         hub.git_dir,
@@ -1543,7 +1574,6 @@ async def _final_write(hub: Hub, result: str, name: str, sent: anyio.Event) -> N
         seed_tree,
         result_tree,
         "1" if hub.base else "0",
-        *aliases,
         env={"GONE": _GONE},
         input=pack,
         timeout=_remaining(),
@@ -1555,29 +1585,25 @@ async def _final_write(hub: Hub, result: str, name: str, sent: anyio.Event) -> N
 # Raises RuntimeError when the result has a path the seed does not that is the same as
 # another path the seed or the result has under full Unicode case folding and
 # canonical normalization: on a file system that ignores letter case, as macOS's
-# usually does, the two name one entry. Returns, flattened, the pairs of a path the
-# result deletes and one it keeps that match in the same way. The comparison runs in a
-# worker thread, so that the caller's deadline ends it on time whatever the trees' size.
-async def _check_case_renames(hub: Hub, result: str) -> list[str]:
+# usually does, the two name one entry. The comparison runs in a worker thread, so
+# that the caller's deadline ends it on time whatever the trees' size.
+async def _check_case_renames(hub: Hub, result: str) -> None:
     seed, kept = [
         await _host_git(
             hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", tree, bounded=False
         )
         for tree in (hub.seed, result)
     ]
-    error, aliases = await anyio.to_thread.run_sync(
+    error = await anyio.to_thread.run_sync(
         _case_rename_error, seed, kept, abandon_on_cancel=True
     )
     if error is not None:
         raise RuntimeError(error)
-    return aliases
 
 
 # the refusal for two trees' paths, each as `git ls-tree -r -t -z --name-only` lists
-# them, or None, and the pairs, flattened, of a deleted path and a kept one that match
-def _case_rename_error(
-    seed_names: bytes, kept_names: bytes
-) -> tuple[str | None, list[str]]:
+# them, or None
+def _case_rename_error(seed_names: bytes, kept_names: bytes) -> str | None:
     seed, kept = [
         {name.decode(errors="surrogateescape") for name in names.split(b"\0") if name}
         for names in (seed_names, kept_names)
@@ -1592,22 +1618,20 @@ def _case_rename_error(
         old = other.encode(errors="surrogateescape").decode(errors="replace")
         new = name.encode(errors="surrogateescape").decode(errors="replace")
         if other in kept:
-            return (
-                f"the result adds {new!r} beside {old!r}, which matches it under Unicode case folding or normalization, and the final write does not support that.",
-                [],
-            )
-        return (
-            f"the result renames {old!r} to {new!r}, a change that only Unicode case folding or normalization tells apart, which the final write does not support.",
-            [],
-        )
-    aliases = [
-        name
-        for gone in sorted(seed - kept)
-        for other in folded[_folded(gone)]
-        if other in kept
-        for name in (gone, other)
-    ]
-    return None, aliases
+            return f"the result adds {new!r} beside {old!r}, which matches it under Unicode case folding or normalization, and the final write does not support that."
+        return f"the result renames {old!r} to {new!r}, a change that only Unicode case folding or normalization tells apart, which the final write does not support."
+    return None
+
+
+# the first two of `git ls-tree -r -t -z --name-only`'s paths that match under the
+# folding below, or None
+def _folding_twins(names: bytes) -> tuple[str, str] | None:
+    seen: dict[str, bytes] = {}
+    for name in filter(None, names.split(b"\0")):
+        other = seen.setdefault(_folded(name.decode(errors="surrogateescape")), name)
+        if other != name:
+            return other.decode(errors="replace"), name.decode(errors="replace")
+    return None
 
 
 # a path as a file system that ignores letter case and Unicode normalization sees it:
@@ -1677,6 +1701,11 @@ _OWN_GIT = (
     + r"""
 if [ ! -d .git ] || [ -L .git ]; then
   printf '%s\n' "this clone has no .git directory of its own, so the channel will not run git there"
+  exit 3
+fi
+# git reads refs, objects and settings from the repository a commondir file names
+if [ -e .git/commondir ] || [ -L .git/commondir ]; then
+  printf '%s\n' "this clone's .git takes its refs and objects from another repository (.git/commondir), so the channel will not run git there; remove that file"
   exit 3
 fi
 here=$(pwd -P && echo x) || exit 1

@@ -901,6 +901,27 @@ async def test_seeding_refuses_a_repository_inside_git_files_git_cannot_inspect(
         head.chmod(0o644)
 
 
+@pytest.mark.parametrize(
+    "first,second",
+    [("README", "readme"), ("d/e\u0301", "d/\u00e9"), ("D/x", "d/y")],
+    ids=["case", "normalization", "directory"],
+)
+async def test_seeding_refuses_two_paths_that_one_case_folding_entry_would_hold(
+    sandbox: LocalSandboxEnvironment, first: str, second: str
+) -> None:
+    if _ignores_case(root(sandbox)):
+        pytest.skip("the file system takes the two names for one entry")
+    task = root(sandbox) / "task"
+    for name in (first, second):
+        (task / name).parent.mkdir(parents=True, exist_ok=True)
+        (task / name).write_text(f"{name}\n")
+    twins = [first, second] if first != "D/x" else ["D", "d"]
+    with pytest.raises(
+        RuntimeError, match=f"has {twins[0]!r} and {twins[1]!r}, which match"
+    ):
+        await seed_hub(sandbox, "task", "main")
+
+
 async def test_seeding_refuses_a_repository_whose_index_is_not_a_file(
     sandbox: LocalSandboxEnvironment,
 ) -> None:
@@ -1302,13 +1323,39 @@ async def test_a_clone_where_git_cannot_make_symbolic_links_is_refused_when_the_
             f'  exec {real} --git-dir="$d/.git" config core.symlinks false\nfi\nexec {real} "$@"\n'
         )
         (bin / "git").chmod(0o755)
-        monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-        with pytest.raises(
-            RuntimeError, match="cannot hold symbolic links, which the seed has"
-        ):
-            await clone(hub, sandbox, "alice")
-        monkeypatch.undo()
+        with monkeypatch.context() as env:
+            env.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+            with pytest.raises(
+                RuntimeError, match="cannot hold symbolic links, which the seed has"
+            ):
+                await clone(hub, sandbox, "alice")
         assert not (root(sandbox) / "scratch" / "alice" / "work").exists()
+    finally:
+        hub.close()
+
+
+@pytest.mark.parametrize("task,where", [(True, "task/sub/clone"), (False, "task")])
+async def test_a_shared_clone_in_the_tasks_directory_is_refused(
+    sandbox: LocalSandboxEnvironment, task: bool, where: str
+) -> None:
+    # a task with a repository, or a task directory that does not exist yet
+    if task:
+        make_task(sandbox)
+    hub = await seed_hub(sandbox, "task", "main")
+    try:
+        before = snapshot(root(sandbox))
+        with pytest.raises(
+            RuntimeError, match="is the task's directory .* or lies inside it"
+        ):
+            await make_clone(
+                hub,
+                GitTarget(sandbox, where),
+                source="task",
+                member="alice",
+                tips=hub.initial_tips(),
+                sandbox_name="default",
+            )
+        assert snapshot(root(sandbox)) == before
     finally:
         hub.close()
 
@@ -1498,6 +1545,21 @@ async def test_transfers_refuse_a_clone_the_member_made_a_partial_clone(
     assert git(work, "for-each-ref") == refs
 
 
+async def test_transfers_refuse_a_clone_whose_git_directory_names_another_repository(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    bob = await clone(hub, sandbox, "bob")
+    # alice's git directory taking its refs and objects from bob's
+    (root(sandbox) / alice.dir / ".git" / "commondir").write_text(
+        str(root(sandbox) / bob.dir / ".git") + "\n"
+    )
+    refs = git(root(sandbox) / bob.dir, "for-each-ref")
+    with pytest.raises(ToolError, match=r"\(\.git/commondir\)"):
+        await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
+    assert git(root(sandbox) / bob.dir, "for-each-ref") == refs
+
+
 async def test_a_clone_whose_directory_ends_in_a_line_break_runs_git_only_there(
     sandbox: LocalSandboxEnvironment, hub: Hub
 ) -> None:
@@ -1566,9 +1628,9 @@ async def test_a_clone_is_checked_out_whatever_work_tree_setting_it_inherits(
 ) -> None:
     # git environment the sandbox's commands inherit, saying a repository named by
     # GIT_DIR has no working tree
-    monkeypatch.setenv("GIT_IMPLICIT_WORK_TREE", "0")
-    alice = await clone(hub, sandbox, "alice")
-    monkeypatch.undo()
+    with monkeypatch.context() as env:
+        env.setenv("GIT_IMPLICIT_WORK_TREE", "0")
+        alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
     assert git(work, "rev-parse", "HEAD") == hub.seed
     assert git(work, "status", "--porcelain") == ""
@@ -1879,6 +1941,24 @@ async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
         )
 
 
+async def test_a_push_whose_request_reaches_git_incomplete_sends_nothing(
+    sandbox: LocalSandboxEnvironment, hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    commit(root(sandbox) / alice.dir, {"a": "team\n"})
+    run = sandbox.exec
+
+    # the packer's input cut short, as an early end of input would leave it
+    async def cut(cmd: list[str], *args: Any, **kwargs: Any) -> ExecResult[str]:
+        if "push.pack" in _script(cmd) and kwargs.get("input"):
+            kwargs["input"] = kwargs["input"][:20]
+        return await run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox, "exec", cut)
+    with pytest.raises(ToolError, match="the push's request reached git incomplete"):
+        await receive_push(hub, alice, None, hub.initial_tips())
+
+
 async def test_a_push_whose_pack_size_cannot_be_counted_fails(
     sandbox: LocalSandboxEnvironment,
     hub: Hub,
@@ -2026,6 +2106,7 @@ async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
         alice = await clone(hub, sandbox, "alice")
         work = root(sandbox) / alice.dir
         refs = git(work, "for-each-ref", "refs/heads/", "refs/remotes/")
+        path = os.environ["PATH"]
         if kind == "truncated":
             sandbox.cut = True
         else:
@@ -2058,7 +2139,8 @@ async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
             monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
         with pytest.raises(ToolError, match="git_fetch failed"):
             await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
-        monkeypatch.undo()
+        # the sandbox's own tools again, and nothing else the test set undone
+        monkeypatch.setenv("PATH", path)
         assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
     finally:
         hub.close()
@@ -2084,16 +2166,19 @@ async def test_a_fetch_whose_probe_fails_moves_no_ref(
         f'#!/bin/sh\ncase "$*" in *--git-dir*) ;; *--batch-check*) exit 1 ;; esac\nexec {shutil.which("git")} "$@"\n'
     )
     (bin / "git").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+    with monkeypatch.context() as env:
+        env.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+        if kind == "fetch":
+            with pytest.raises(ToolError, match="git_fetch failed"):
+                await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
+        else:
+            with pytest.raises(
+                RuntimeError, match="could not receive the hub's commits"
+            ):
+                await clone(hub, sandbox, "bob")
     if kind == "fetch":
-        with pytest.raises(ToolError, match="git_fetch failed"):
-            await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
-        monkeypatch.undo()
         assert git(work, "for-each-ref") == refs
     else:
-        with pytest.raises(RuntimeError, match="could not receive the hub's commits"):
-            await clone(hub, sandbox, "bob")
-        monkeypatch.undo()
         bob = root(sandbox) / "scratch" / "bob" / "work"
         assert git(bob, "for-each-ref") == ""
 
@@ -2114,9 +2199,9 @@ async def test_a_fetch_that_succeeds_has_moved_every_ref_it_was_given(
         f'#!/bin/sh\n[ "$1" != "/^$/d" ] || exit 1\nexec {shutil.which("sed")} "$@"\n'
     )
     (bin / "sed").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-    await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
-    monkeypatch.undo()
+    with monkeypatch.context() as env:
+        env.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+        await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
     assert git(work, "rev-parse", "origin/peer") == hub.seed
 
 
@@ -2165,13 +2250,13 @@ async def test_a_push_whose_exclusions_fail_sends_nothing(
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     commit(root(sandbox) / alice.dir, {"a": "alice\n"})
-    # a sandbox whose sed fails when it marks the commits the hub holds
+    # a sandbox whose awk fails when it marks the commits the hub holds
     bin = tmp_path / "bin"
     bin.mkdir()
-    (bin / "sed").write_text(
-        f'#!/bin/sh\n[ "$1" != "s/^/^/" ] || exit 1\nexec {shutil.which("sed")} "$@"\n'
+    (bin / "awk").write_text(
+        f'#!/bin/sh\ncase "$*" in *\'print "^"\'*) exit 1 ;; esac\nexec {shutil.which("awk")} "$@"\n'
     )
-    (bin / "sed").chmod(0o755)
+    (bin / "awk").chmod(0o755)
     packs = sorted((hub.git_dir / "objects" / "pack").iterdir())
     monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
     with pytest.raises(ToolError, match="git_push failed"):
@@ -2776,50 +2861,6 @@ async def test_a_result_with_the_seeds_files_writes_nothing(
         hub.close()
 
 
-@pytest.mark.parametrize("folded", [False, True], ids=["sensitive", "folded"])
-async def test_the_final_write_deletes_one_of_two_spellings_only_where_they_are_two_entries(
-    sandbox: LocalSandboxEnvironment, folded: bool
-) -> None:
-    # a task without a repository whose files have both spellings
-    task = root(sandbox) / "task"
-    task.mkdir()
-    (task / "A").write_text("upper\n")
-    (task / "a").write_text("lower\n")
-    hub = await seed_hub(sandbox, "task", "main")
-    mounted = False
-    try:
-        alice = await clone(hub, sandbox, "alice")
-        result = commit(root(sandbox) / alice.dir, {"a": None})
-        await receive_push(hub, alice, None, hub.initial_tips())
-        if folded:
-            # the task's directory on a file system that ignores letter case, where
-            # the two spellings are one entry
-            if os.geteuid() != 0:
-                pytest.skip("needs root to mount a file system")
-            shutil.rmtree(task)
-            task.mkdir()
-            mount = ["mount", "-t", "tmpfs", "-o", "casefold", "tmpfs", str(task)]
-            if subprocess.run(mount).returncode != 0:
-                pytest.skip("this sandbox cannot mount a file system that ignores case")
-            mounted = True
-            if subprocess.run(["chattr", "+F", str(task)]).returncode != 0:
-                pytest.skip("this sandbox cannot make a directory ignore case")
-            (task / "A").write_text("upper\n")
-            with pytest.raises(
-                RuntimeError, match="deletes a but keeps A, which is the same entry"
-            ):
-                await final_write(hub, result, timeout=60)
-            assert os.listdir(task) == ["A"]
-        else:
-            await final_write(hub, result, timeout=60)
-            assert sorted(os.listdir(task)) == ["A"]
-        assert (task / "A").read_text() == "upper\n"
-    finally:
-        if mounted:
-            subprocess.run(["umount", str(task)], check=True)
-        hub.close()
-
-
 # whether the file system holding `directory` takes names that differ only in letter
 # case for one entry
 def _ignores_case(directory: Path) -> bool:
@@ -2917,31 +2958,18 @@ async def test_the_final_write_ends_at_its_deadline_while_checking_paths(
     assert not (root(sandbox) / "task" / "new").exists()
 
 
-@pytest.mark.parametrize("kind", ["file_to_directory", "case_variant_deleted"])
-async def test_the_final_write_writes_changes_that_keep_names_with_their_letter_case(
-    sandbox: LocalSandboxEnvironment, kind: str
+async def test_the_final_write_writes_a_file_that_becomes_a_directory_of_its_name(
+    sandbox: LocalSandboxEnvironment,
 ) -> None:
     make_task(sandbox)
     task = root(sandbox) / "task"
-    if kind == "case_variant_deleted":
-        if _ignores_case(task):
-            pytest.skip("the file system takes the two names for one entry")
-        (task / "A").write_text("A\n")
     hub = await seed_hub(sandbox, "task", "main")
     try:
         alice = await clone(hub, sandbox, "alice")
-        work = root(sandbox) / alice.dir
-        if kind == "file_to_directory":
-            result = commit(work, {"a": None, "a/x": "x\n"})
-        else:
-            result = commit(work, {"a": None})
+        result = commit(root(sandbox) / alice.dir, {"a": None, "a/x": "x\n"})
         await receive_push(hub, alice, None, hub.initial_tips())
         await final_write(hub, result, timeout=60)
-        if kind == "file_to_directory":
-            assert (task / "a" / "x").read_text() == "x\n"
-        else:
-            assert "a" not in os.listdir(task)
-            assert (task / "A").read_text() == "A\n"
+        assert (task / "a" / "x").read_text() == "x\n"
     finally:
         hub.close()
 
@@ -3045,7 +3073,9 @@ class _Crafted(LocalSandboxEnvironment):
 
     async def exec(self, cmd: list[str], *args: Any, **kwargs: Any) -> ExecResult[str]:
         if "pack-objects -q --revs" in _script(cmd):
-            kwargs["input"] = ""  # the tip alone: every commit it reaches
+            # the tip alone: every commit it reaches
+            kwargs["input"] = ""
+            cmd = [*cmd[:-1], "0"]
         result = await super().exec(cmd, *args, **kwargs)
         if "rev-list --boundary" in _script(cmd):
             lines = [
