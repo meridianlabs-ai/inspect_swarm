@@ -392,6 +392,33 @@ async def test_seeding_refuses_a_mount_inside_a_repository(
         subprocess.run(["umount", str(inner)], check=True)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+async def test_seeding_refuses_a_path_below_a_git_directory_it_cannot_read(
+    sandbox: LocalSandboxEnvironment,
+) -> None:
+    make_task(sandbox, "outer")
+    outer = root(sandbox) / "outer"
+    (outer / "task").mkdir()
+    (outer / "task" / "f").write_text("f\n")
+    before = snapshot(outer / ".git")
+    (outer / ".git").chmod(0o000)
+    try:
+        with pytest.raises(RuntimeError, match="whose .git git cannot read"):
+            await seed_hub(sandbox, "outer/task", "main")
+    finally:
+        (outer / ".git").chmod(0o755)
+    assert snapshot(outer / ".git") == before
+
+
+async def test_seeding_refuses_a_path_whose_existing_part_resolves_to_a_line_break(
+    sandbox: LocalSandboxEnvironment,
+) -> None:
+    (root(sandbox) / "a\nb").mkdir()
+    (root(sandbox) / "link").symlink_to("a\nb")
+    with pytest.raises(RuntimeError, match="a path with a line break"):
+        await seed_hub(sandbox, "link/new", "main")
+
+
 async def test_staging_keeps_line_endings_the_indexed_content_has(
     sandbox: LocalSandboxEnvironment,
 ) -> None:
@@ -959,7 +986,7 @@ async def test_the_channels_git_reads_no_configuration_from_outside_the_reposito
         hub.close()
 
 
-@pytest.mark.parametrize("kind", ["plain", "case", "unreadable"])
+@pytest.mark.parametrize("kind", ["plain", "case", "unreadable", "layout"])
 async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mention_filter(
     sandbox: LocalSandboxEnvironment,
     tmp_path: Path,
@@ -969,7 +996,7 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
     # a task without a repository, which a member's own sandbox can otherwise take
     task = root(sandbox) / "task"
     pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
-    unreadable = kind == "unreadable"
+    unreadable = kind in ("unreadable", "layout")
     attributes = "*.txt text\n" if unreadable else "*.bin filter=lfs\n"
     # a name that a file system that ignores case also opens as .gitattributes
     name = "d/.GitAttributes" if kind == "case" else "d/.gitattributes"
@@ -994,7 +1021,11 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
             )
             (bin / "git").chmod(0o755)
             monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-            error = "'own': git on the host could not read the seed's attributes"
+            error = "'own' is in a member's own sandbox, which cannot take the seed unchecked, and git on the host could not read the seed's attributes"
+        if kind == "layout":
+            # a layout the channel does not support, whose refusal says what to do
+            (work / ".git").mkdir()
+            error = "'own' already has a .git, and the git channel does not yet support"
         with pytest.raises(RuntimeError, match=error):
             await make_clone(
                 hub,
@@ -1004,7 +1035,9 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
                 tips=hub.initial_tips(),
                 sandbox_name="own",
             )
-        assert os.listdir(work) == ["x.bin"]
+        assert sorted(os.listdir(work)) == (
+            [".git", "x.bin"] if kind == "layout" else ["x.bin"]
+        )
         assert (work / "x.bin").read_text() == "asset\n"
     finally:
         hub.close()
@@ -1159,6 +1192,65 @@ async def test_a_clone_needs_the_hubs_branch_among_its_tips(
             sandbox_name="default",
         )
     assert not (root(sandbox) / "scratch").exists()
+
+
+@pytest.mark.parametrize("kind", ["no_git", "moved"])
+async def test_transfers_run_git_only_in_the_clones_own_repository(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    work = root(sandbox) / alice.dir
+    if kind == "no_git":
+        # the clone's repository is gone, and a repository above it would serve
+        shutil.rmtree(work / ".git")
+        other = root(sandbox) / "scratch"
+        error = "has no .git directory of its own"
+    else:
+        # the clone's directory now leads outside the sample's directory
+        other = tmp_path / "work"
+        shutil.move(work, other)
+        work.symlink_to(other)
+        error = "must be relative and resolve"
+    if not (other / ".git").exists():
+        git(other, "init", "-q")
+        commit(other, {"f": "f\n"})
+    refs = git(other, "for-each-ref")
+    with pytest.raises(ToolError, match=error):
+        await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
+    with pytest.raises(ToolError, match=error):
+        await receive_push(hub, alice, None, hub.initial_tips())
+    assert git(other, "for-each-ref") == refs
+
+
+async def test_a_clone_is_made_in_the_sample_directory_whatever_the_callers_working_directory(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    proxy = SandboxEnvironmentProxy(sandbox)
+    elsewhere = root(sandbox) / "elsewhere"
+    elsewhere.mkdir()
+    environments = sandbox_environments_context_var.set({"default": proxy})
+    default = sandbox_default_context_var.set("default")
+    try:
+        with sandbox_identity(str(os.getuid()), cwd=str(elsewhere)):
+            target = GitTarget(proxy, "scratch/alice/work")
+            await make_clone(
+                hub,
+                target,
+                source="task",
+                member="alice",
+                tips=hub.initial_tips(),
+                sandbox_name="default",
+            )
+            await fetch(hub, target, {**hub.initial_tips(), "peer": hub.seed})
+    finally:
+        sandbox_default_context_var.reset(default)
+        sandbox_environments_context_var.reset(environments)
+    work = root(sandbox) / "scratch" / "alice" / "work"
+    assert git(work, "rev-parse", "HEAD", "origin/peer").split() == [hub.seed] * 2
+    assert list(elsewhere.iterdir()) == []
 
 
 async def test_a_clone_outside_the_local_sample_directory_is_refused(
@@ -1358,7 +1450,7 @@ async def test_fetch_moves_origin_refs_forward_and_leaves_the_rest_alone(
     assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
 
 
-@pytest.mark.parametrize("kind", ["rewritten", "symbolic", "dangling"])
+@pytest.mark.parametrize("kind", ["rewritten", "symbolic", "dangling", "link"])
 async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
     sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
 ) -> None:
@@ -1372,6 +1464,15 @@ async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
         other = commit(work, {"a": "mine\n"})
         git(work, "update-ref", "refs/remotes/origin/main", other)
         error = f"origin/main is at {other}, which the shared branch's tip .* does not build on"
+    elif kind == "link":
+        # a symbolic ref stored as a symbolic link, as git can store one, whose
+        # target is gone
+        ref = work / ".git" / "refs" / "remotes" / "origin" / "main"
+        git(work, "pack-refs", "--all")
+        git(work, "update-ref", "-d", "refs/remotes/origin/main")
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        ref.symlink_to(f"refs/heads/{target}")
+        error = "origin/main is a symbolic ref"
     else:
         git(work, "symbolic-ref", "refs/remotes/origin/main", f"refs/heads/{target}")
         error = "origin/main is a symbolic ref"
@@ -1396,7 +1497,9 @@ class _Truncated(LocalSandboxEnvironment):
         return await super().exec(cmd, *args, **kwargs)
 
 
-@pytest.mark.parametrize("kind", ["no_awk", "truncated", "read_error", "producer"])
+@pytest.mark.parametrize(
+    "kind", ["no_awk", "truncated", "read_error", "producer", "count"]
+)
 async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -1416,6 +1519,13 @@ async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
                 # a sandbox whose awk fails, as when there is none
                 (bin / "awk").write_text("#!/bin/sh\nexit 127\n")
                 (bin / "awk").chmod(0o755)
+            elif kind == "count":
+                # a counter that gives the right count and then fails
+                (bin / "grep").write_text(
+                    f'#!/bin/sh\nif [ "$1" = "-c" ]; then {shutil.which("grep")} "$@"; exit 2; fi\n'
+                    f'exec {shutil.which("grep")} "$@"\n'
+                )
+                (bin / "grep").chmod(0o755)
             elif kind == "producer":
                 # a step that writes the whole request into the plan, then fails
                 (bin / "sed").write_text(
@@ -1437,6 +1547,39 @@ async def test_a_fetch_whose_request_git_cannot_read_whole_changes_nothing(
     finally:
         hub.close()
         sandbox.directory.cleanup()
+
+
+@pytest.mark.parametrize("kind", ["fetch", "clone"])
+async def test_a_fetch_whose_probe_fails_moves_no_ref(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    work = root(sandbox) / alice.dir
+    refs = git(work, "for-each-ref")
+    # a sandbox whose git fails when the probe asks which commits the clone holds; the
+    # host's git, which names the hub with --git-dir, still works
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "git").write_text(
+        f'#!/bin/sh\ncase "$*" in *--git-dir*) ;; *--batch-check*) exit 1 ;; esac\nexec {shutil.which("git")} "$@"\n'
+    )
+    (bin / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+    if kind == "fetch":
+        with pytest.raises(ToolError, match="git_fetch failed"):
+            await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
+        monkeypatch.undo()
+        assert git(work, "for-each-ref") == refs
+    else:
+        with pytest.raises(RuntimeError, match="could not receive the hub's commits"):
+            await clone(hub, sandbox, "bob")
+        monkeypatch.undo()
+        bob = root(sandbox) / "scratch" / "bob" / "work"
+        assert git(bob, "for-each-ref") == ""
 
 
 async def test_a_fetch_that_succeeds_has_moved_every_ref_it_was_given(
@@ -1480,6 +1623,25 @@ async def test_a_fetch_moves_origin_refs_by_history_without_replacements(
         (work / ".git" / "info" / "grafts").write_text(f"{middle}\n")
     await fetch(hub, alice, {"main": tip})
     assert git(work, "rev-parse", "origin/main") == tip
+
+
+async def test_a_push_whose_boundary_cannot_be_read_sends_nothing(
+    sandbox: _Recording, hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    commit(root(sandbox) / alice.dir, {"a": "alice\n"})
+    # a sandbox whose sed fails when it reads the commits a push builds on
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "sed").write_text(
+        f'#!/bin/sh\n[ "$2" != "s/^-/boundary /p" ] || exit 1\nexec {shutil.which("sed")} "$@"\n'
+    )
+    (bin / "sed").chmod(0o755)
+    packs = sorted((hub.git_dir / "objects" / "pack").iterdir())
+    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(ToolError, match="git_push failed"):
+        await receive_push(hub, alice, None, hub.initial_tips())
+    assert sorted((hub.git_dir / "objects" / "pack").iterdir()) == packs
 
 
 async def test_a_push_whose_exclusions_fail_sends_nothing(
@@ -2119,6 +2281,42 @@ async def test_the_final_write_refuses_a_change_of_letter_case_alone(
         await final_write(hub, result, timeout=60)
     assert (root(sandbox) / "task" / "a").read_text() == "a\n"
     assert "A" not in os.listdir(root(sandbox) / "task")
+
+
+async def test_the_final_write_ends_at_its_deadline_while_comparing_paths(
+    sandbox: LocalSandboxEnvironment, hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    result = commit(root(sandbox) / alice.dir, {"new": "new\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    # a comparison as slow as a very large tree's
+    folded = git_channel._folded
+
+    def slow(name: str) -> str:
+        time.sleep(0.5)
+        return folded(name)
+
+    monkeypatch.setattr(git_channel, "_folded", slow)
+    ticks = 0
+    elapsed = 0.0
+
+    async def tick() -> None:
+        nonlocal ticks
+        while True:
+            await anyio.sleep(0.01)
+            ticks += 1
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(tick)
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match="did not finish within 0.5 seconds"):
+            await final_write(hub, result, timeout=0.5)
+        elapsed = time.monotonic() - start
+        tg.cancel_scope.cancel()
+    assert elapsed < 1.5
+    # the event loop ran meanwhile
+    assert ticks >= 10
+    assert not (root(sandbox) / "task" / "new").exists()
 
 
 @pytest.mark.parametrize("kind", ["file_to_directory", "case_variant_deleted"])

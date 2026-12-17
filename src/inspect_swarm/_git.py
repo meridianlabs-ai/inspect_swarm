@@ -9,7 +9,7 @@ import tempfile
 import unicodedata
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Literal, TypeVar
 
@@ -232,6 +232,24 @@ scratch_root() {
 }
 """
 
+# A shell function for the seed's script: succeeds when the directory $1 has a .git
+# whose verdict git cannot give, because it is not a directory or this user cannot
+# read it, or the HEAD, objects or refs git looks for in it.
+_UNREADABLE_GIT = r"""
+unreadable_git() {
+  g=$1/.git
+  { [ -e "$g" ] || [ -L "$g" ]; } || return 1
+  { [ -d "$g" ] && [ ! -L "$g" ] && [ -r "$g" ] && [ -x "$g" ]; } || return 0
+  for f in HEAD objects refs; do
+    if { [ -e "$g/$f" ] || [ -L "$g/$f" ]; } \
+      && ! { [ -r "$g/$f" ] && { [ -f "$g/$f" ] || [ -x "$g/$f" ]; }; }; then
+      return 0
+    fi
+  done
+  return 1
+}
+"""
+
 # A shell function for the seed's script, run in the task repository's working tree:
 # prints the first git setting in effect there that the channel does not support, or
 # nothing. The channel stages as a plain repository does, so a task repository that
@@ -308,6 +326,7 @@ export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_ATTR_NOSYSTEM XDG_CONFIG_HOME \
 _SEED = (
     _SCRATCH_ROOT
     + _UNSUPPORTED
+    + _UNREADABLE_GIT
     + r"""
 set -u
 path=$1
@@ -340,10 +359,25 @@ elif top=$(git -C "$probe" rev-parse --show-toplevel 2>&1); then
 else
   # only git's word that no repository holds it makes it a plain directory
   case $top in
-    "fatal: not a git repository"*) ;;
+    "fatal: not a git repository"*)
+      # git passes over a .git it cannot read, so one above that this user cannot
+      # read is a repository git could not inspect
+      d=$(cd "$probe" && pwd -P) || exit 1
+      while :; do
+        if unreadable_git "$d"; then
+          refuse "lies below $d, whose .git git cannot read, so the git channel cannot tell whether that repository holds it"
+        fi
+        [ "$d" != / ] || break
+        d=$(dirname -- "$d")
+      done ;;
     *) printf '%s\n' "could not tell whether it lies inside a git repository: $top" >&2; exit 1 ;;
   esac
 fi
+# the physical path of what exists, trailing line breaks included
+real=$(cd "$probe" && pwd -P && echo x) || exit 1
+real=${real%?x}
+case $real in *"
+"*) refuse "$line_break" ;; esac
 [ "$probe" = "$path" ] || { echo absent; exit 0; }
 root=$(scratch_root "$path") || refuse "has no temporary directory: $root"
 cd "$path" || exit 1
@@ -570,15 +604,35 @@ async def _start_call(call: Awaitable[_T], failure: str) -> _T:
         raise RuntimeError(f"{failure}: {type(ex).__name__}: {ex}") from ex
 
 
-def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> None:
+# In the local sandbox, `path` resolved, symbolic links included, against the sample's
+# directory, which it must lie inside; None in any other sandbox.
+def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> str | None:
     if not _is_local(sandbox):
-        return
+        return None
     root = os.path.realpath(sandbox.as_type(LocalSandboxEnvironment).directory.name)
     resolved = os.path.realpath(os.path.join(root, path))
     if posixpath.isabs(path) or not (resolved == root or _inside(resolved, root)):
         raise RuntimeError(
             f"{where}: in the local sandbox the path must be relative and resolve, symbolic links included, inside the sample's directory."
         )
+    return resolved
+
+
+# The target with the directory its commands run in: in the local sandbox, the
+# clone's directory checked again and resolved to an absolute path, so that neither a
+# directory moved since nor a sandbox identity's working directory changes where git
+# runs.
+def _bound(target: GitTarget, where: str) -> GitTarget:
+    resolved = _check_local_path(target.sandbox, target.dir, where)
+    return target if resolved is None else replace(target, dir=resolved)
+
+
+# the clone, bound for a member's tool call, any refusal a ToolError
+def _tool_target(target: GitTarget, action: str) -> GitTarget:
+    try:
+        return _bound(target, f"git_{action} failed: the clone {target.dir!r}")
+    except RuntimeError as ex:
+        raise ToolError(str(ex)) from ex
 
 
 # Clones
@@ -698,14 +752,17 @@ async def make_clone(
             f"git channel: a clone needs the hub's branch {hub.branch!r} among the branches it fetches."
         )
     where = f"git channel: the clone {target.dir!r} in sandbox {sandbox_name!r}"
-    _check_local_path(target.sandbox, target.dir, where)
-    filtered = await _seed_filters(hub, where) if source is None else None
+    bound = _bound(target, where)
+    # refused, if at all, only once the layout checks have passed
+    filtered = await _seed_filters(hub) if source is None else None
     result = await _start_call(
         _sh(
             target.sandbox,
             _CLONE,
-            _shell_path(target.dir),
-            _shell_path(source) if source else "",
+            _shell_path(bound.dir),
+            _shell_path(_check_local_path(bound.sandbox, source, where) or source)
+            if source
+            else "",
             hub.base or "",
             member,
             f"{member}@inspect-swarm.invalid",
@@ -727,11 +784,11 @@ async def make_clone(
     result = await _start_call(
         _sh(
             target.sandbox,
-            _CHECKOUT,
+            _OWN_GIT + _CHECKOUT,
             hub.branch,
             hub.seed,
-            user=target.user,
-            cwd=target.dir,
+            user=bound.user,
+            cwd=bound.dir,
         ),
         failure,
     )
@@ -742,9 +799,9 @@ async def make_clone(
 # Why a member's own sandbox cannot take the seed, or None: the text `filter` appears
 # in one of the seed's `.gitattributes` files, in any letter case. The sandbox's files
 # may hold content its image put in place through a filter, as Git LFS's assets are,
-# which the clone's checkout would replace with the files as committed. Raises
-# RuntimeError when the host cannot read them.
-async def _seed_filters(hub: Hub, where: str) -> str | None:
+# which the clone's checkout would replace with the files as committed. When the host
+# cannot read them, that is the reason.
+async def _seed_filters(hub: Hub) -> str | None:
     try:
         names = await _host_git(
             hub.git_dir, "ls-tree", "-r", "-z", "--name-only", hub.seed
@@ -761,9 +818,7 @@ async def _seed_filters(hub: Hub, where: str) -> str | None:
                 return f"is in a member's own sandbox, and the seed's {path!r} mentions filter: the sandbox may hold content its image put in place through a filter such as Git LFS's, which the clone would replace with the files as committed; give the member a shared sandbox"
         return None
     except (_GitError, TimeoutError, OSError) as ex:
-        raise RuntimeError(
-            f"{where}: git on the host could not read the seed's attributes: {type(ex).__name__}: {ex}"
-        ) from ex
+        return f"is in a member's own sandbox, which cannot take the seed unchecked, and git on the host could not read the seed's attributes: {type(ex).__name__}: {ex}"
 
 
 # Fetch
@@ -779,8 +834,13 @@ if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
   echo "this clone no longer holds the shared repository's base commit $base, so it cannot fetch or push"
   exit 3
 fi
-{ printf '%s\n' "$@"; git for-each-ref --format='%(objectname)' refs/heads/ refs/remotes/origin/; } \
-  | git cat-file --batch-check='%(objectname) %(objecttype)' | sed -n 's/^\(.*\) commit$/have \1/p' | sort -u
+tips=$(git for-each-ref --format='%(objectname)' refs/heads/ refs/remotes/origin/) || exit 1
+list=$(printf '%s\n' "$@")
+[ -z "$tips" ] || list="$list
+$tips"
+types=$(printf '%s\n' "$list" | git cat-file --batch-check='%(objectname) %(objecttype)') || exit 1
+have=$(printf '%s\n' "$types" | sed -n 's/^\(.*\) commit$/have \1/p') || exit 1
+[ -z "$have" ] || printf '%s\n' "$have"
 """
 
 # Refuses when the base's objects or the history after it are incomplete (a shallow
@@ -819,15 +879,17 @@ current=$(git for-each-ref --format='h %(refname) %(objectname) %(symref)' refs/
 # symbolic refs whose target is gone, which git does not list; such a ref is a loose
 # file, never a packed ref
 loose=$(git rev-parse --git-path refs/remotes/origin) || exit 1
-dangling=
+dangling= links=
 if [ -d "$loose" ]; then
   dangling=$(cd "$loose" && grep -rl '^ref: ' .)
   [ $? -le 1 ] || exit 1
+  # git can store a symbolic ref as a symbolic link
+  links=$(cd "$loose" && find . -type l) || exit 1
 fi
 # each wanted ref, its tip, its current value (- when missing) and whether it is
 # symbolic; a line without a whole tip is left out, and then the count below fails
 # every input of the plan is made, and checked, before the plan reads it
-symbolic=$(printf '%s\n' "$dangling" | sed -n 's|^\./\(..*\)|s refs/remotes/origin/\1|p') || exit 1
+symbolic=$(printf '%s\n%s\n' "$dangling" "$links" | sed -n 's|^\./\(..*\)|s refs/remotes/origin/\1|p') || exit 1
 wanted=$(printf '%s\n' "$input" | sed 's/^/w /') || exit 1
 plan=$(awk '
   $1 == "h" { old[$2] = $3; sym[$2] = $4; next }
@@ -839,7 +901,9 @@ $symbolic
 $wanted
 EOF
 ) || exit 1
-if [ "$(printf '%s\n' "$plan" | grep -c .)" != "$count" ]; then
+planned=$(printf '%s\n' "$plan" | grep -c .)
+[ $? -le 1 ] || exit 1
+if [ "$planned" != "$count" ]; then
   echo "the fetch's request reached git incomplete, so the fetch changed nothing; fetch again" >&2
   exit 1
 fi
@@ -881,6 +945,7 @@ EOF
 async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
     if not tips:
         raise ValueError("git channel: a fetch needs the hub's branches; it got none.")
+    target = _tool_target(target, "fetch")
     # the branches as they are now, for the whole fetch
     tips = dict(tips)
     wants = sorted(set(tips.values()))
@@ -964,8 +1029,11 @@ for c in "$@"; do
   if git cat-file -e "$c^{commit}" 2>/dev/null; then echo "have $c"; not="$not ^$c"; fi
 done
 out=$(git rev-list --boundary "$tip" $not --) || exit 1
-echo "new $(printf '%s\n' "$out" | grep -c '^[^-]')"
-printf '%s\n' "$out" | sed -n 's/^-/boundary /p'
+new=$(printf '%s\n' "$out" | grep -c '^[^-]')
+[ $? -le 1 ] || exit 1
+boundary=$(printf '%s\n' "$out" | sed -n 's/^-/boundary /p') || exit 1
+echo "new $new"
+[ -z "$boundary" ] || printf '%s\n' "$boundary"
 git for-each-ref --format='common %(objectname)' refs/heads/ refs/remotes/origin/ || exit 1
 """
 
@@ -1005,6 +1073,7 @@ echo "size $(($(wc -c < "$tmp/push.pack")))"
 async def receive_push(
     hub: Hub, target: GitTarget, branch: str | None, tips: Mapping[str, str]
 ) -> PushCheck:
+    target = _tool_target(target, "push")
     # the branches as they are now, for the whole push
     tips = dict(tips)
     if branch is not None:
@@ -1319,11 +1388,32 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
         raise RuntimeError(_message(written))
 
 
-# Raises RuntimeError when the result has a path the seed does not that differs only in
-# letter case or Unicode normalization from another path the seed or the result has:
-# on a file system that ignores those, as macOS's usually does, the two name one entry.
+# Raises RuntimeError when the result has a path the seed does not that is the same as
+# another path the seed or the result has under full Unicode case folding and
+# canonical normalization: on a file system that ignores letter case, as macOS's
+# usually does, the two name one entry. The comparison runs in a worker thread, so
+# that the caller's deadline ends it on time whatever the trees' size.
 async def _check_case_renames(hub: Hub, result: str) -> None:
-    seed, kept = [await _tree_paths(hub, tree) for tree in (hub.seed, result)]
+    seed, kept = [
+        await _host_git(
+            hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", tree, bounded=False
+        )
+        for tree in (hub.seed, result)
+    ]
+    error = await anyio.to_thread.run_sync(
+        _case_rename_error, seed, kept, abandon_on_cancel=True
+    )
+    if error is not None:
+        raise RuntimeError(error)
+
+
+# the refusal for two trees' paths, each as `git ls-tree -r -t -z --name-only` lists
+# them, or None
+def _case_rename_error(seed_names: bytes, kept_names: bytes) -> str | None:
+    seed, kept = [
+        {name.decode(errors="surrogateescape") for name in names.split(b"\0") if name}
+        for names in (seed_names, kept_names)
+    ]
     folded: dict[str, list[str]] = {}
     for name in sorted(seed | kept):
         folded.setdefault(_folded(name), []).append(name)
@@ -1334,27 +1424,16 @@ async def _check_case_renames(hub: Hub, result: str) -> None:
         old = other.encode(errors="surrogateescape").decode(errors="replace")
         new = name.encode(errors="surrogateescape").decode(errors="replace")
         if other in kept:
-            raise RuntimeError(
-                f"the result adds {new!r} beside {old!r}, which differs from it only in letter case or Unicode normalization, and the final write does not support that."
-            )
-        raise RuntimeError(
-            f"the result renames {old!r} to {new!r}, a change of letter case or Unicode normalization only, which the final write does not support."
-        )
+            return f"the result adds {new!r} beside {old!r}, which matches it under Unicode case folding or normalization, and the final write does not support that."
+        return f"the result renames {old!r} to {new!r}, a change that only Unicode case folding or normalization tells apart, which the final write does not support."
+    return None
 
 
-# a path as a file system that ignores letter case and Unicode normalization sees it
+# a path as a file system that ignores letter case and Unicode normalization sees it:
+# full Unicode case folding, which can map one character to several, of its canonical
+# decomposition
 def _folded(name: str) -> str:
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
-
-
-# every path of `tree`, its directories included
-async def _tree_paths(hub: Hub, tree: str) -> set[str]:
-    names = await _host_git(
-        hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", tree, bounded=False
-    )
-    return {
-        name.decode(errors="surrogateescape") for name in names.split(b"\0") if name
-    }
 
 
 # the seconds left before the innermost deadline, as a sandbox command's timeout
@@ -1406,6 +1485,19 @@ async def _default_sh(
     )
 
 
+# The start of every script run in a clone: refuses a clone with no git directory of
+# its own, and points git at that one, so that git never looks for a repository above
+# the clone's directory.
+_OWN_GIT = r"""
+if [ ! -d .git ] || [ -L .git ]; then
+  printf '%s\n' "this clone has no .git directory of its own, so the channel will not run git there"
+  exit 3
+fi
+GIT_DIR=$(pwd -P)/.git || exit 1
+export GIT_DIR
+"""
+
+
 # a script run in a member's clone during its tool call, any failure a ToolError
 async def _tool_sh(
     target: GitTarget,
@@ -1417,7 +1509,7 @@ async def _tool_sh(
     result = await _tool_call(
         _sh(
             target.sandbox,
-            script,
+            _OWN_GIT + script,
             *args,
             user=target.user,
             cwd=target.dir,
