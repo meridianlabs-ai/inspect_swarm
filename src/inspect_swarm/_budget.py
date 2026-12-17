@@ -128,10 +128,6 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
             f"Budget.split has {len(budget.split)} weights but the swarm has {member_count} members."
         )
     limits = sample_limits()
-    if limits.working.limit is not None:
-        logger.warning(
-            "The sample has a working limit, which is unreliable under a swarm: members waiting on each other's model connections barely advance it. Use a time limit to bound the swarm."
-        )
 
     sample_tokens = limits.token
     sample_token_type = (
