@@ -175,13 +175,13 @@ async def check_sandbox_git(
     *,
     default: bool = False,
 ) -> None:
-    script = "command -v git >/dev/null 2>&1 || exit 3; git --version"
+    script = f"command -v git >/dev/null 2>&1 || {{ echo {_NO_GIT}; exit 3; }}; git --version"
     failure = f"git channel: could not run git in sandbox {name!r}"
     result = await _start_call(
         _default_sh(sandbox, script) if default else _sh(sandbox, script, user=user),
         failure,
     )
-    if result.returncode == _REFUSED:
+    if result.returncode == _REFUSED and _lines(result.stdout) == [_NO_GIT]:
         where = f" in the system directories ({SYSTEM_PATH})" if default else ""
         raise RuntimeError(
             f"git channel: git is not installed in sandbox {name!r}{where}."
@@ -189,6 +189,10 @@ async def check_sandbox_git(
     if not result.success:
         raise RuntimeError(f"{failure}: {_message(result)}")
     _check_version(result.stdout, f"in sandbox {name!r}")
+
+
+# what the sandbox check prints when it finds no git, which git itself never prints
+_NO_GIT = "inspect-swarm-no-git"
 
 
 def _check_version(text: str, where: str) -> None:
@@ -438,15 +442,20 @@ if [ $repo = 1 ]; then
   fi
   setting=$(unsupported)
   [ -z "$setting" ] || refuse "holds a repository that uses $setting, which the git channel does not support"
-  if ! base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}'); then
-    # an unborn branch, a local one that does not exist yet, has no commit; any other
-    # HEAD must name one
-    base=
-    head=$(git --git-dir=.git symbolic-ref -q HEAD) || head=
-    case $head in
-      refs/heads/?*) ! git --git-dir=.git rev-parse -q --verify "$head" > /dev/null ;;
-      *) false ;;
-    esac || refuse "holds a repository whose HEAD names no commit git can read"
+  # the checkout's own ref, by its full name, or its detached commit, and never another
+  # ref git's revision rules would take for HEAD when the branch does not exist
+  no_commit="holds a repository whose HEAD names no commit git can read"
+  base=
+  if head=$(git --git-dir=.git symbolic-ref -q HEAD); then
+    git --git-dir=.git show-ref --verify -q "$head" 2> /dev/null
+    case $? in
+      0) base=$(git --git-dir=.git rev-parse -q --verify "$head^{commit}") || refuse "$no_commit" ;;
+      # an unborn branch, a local one that does not exist yet, has no commit
+      1) case $head in refs/heads/?*) ;; *) refuse "$no_commit" ;; esac ;;
+      *) refuse "$no_commit" ;;
+    esac
+  else
+    base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}') || refuse "$no_commit"
   fi
 fi
 tmp=$root/$3
@@ -698,8 +707,8 @@ def _tool_target(target: GitTarget, action: str) -> GitTarget:
 # directory may hold the image's files. Then refuses with $7 when it is not empty. Then
 # sets the member's identity as author and
 # committer, `origin`'s URL, which does not exist, the standard mapping of its branches
-# to `origin/*`, and the repository's own hooks directory. Prints `made` when it made
-# the directory.
+# to `origin/*`, and the repository's own hooks directory. Before it makes the git
+# directory it prints `init`, and `made` when it is about to make the clone's directory.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
 # (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 why a
 # member's own sandbox cannot take the seed (empty when it can), $8 1 when the seed
@@ -742,6 +751,8 @@ elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
 elif [ -n "$7" ]; then
   refuse "$7"
 fi
+echo init
+[ -n "$existed" ] || echo made
 git init -q --template= --object-format=sha1 "$dir" || exit 1
 # refuses, removing the git directory made here, which leaves the directory as it was
 abandon() {
@@ -773,15 +784,14 @@ git config remote.origin.url "$6" || exit 1
 git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
 here=$(pwd -P && echo x) || exit 1
 git config core.hooksPath "${here%?x}/.git/hooks" || exit 1
-[ -n "$existed" ] || echo made
 """
 
 # Removes the git directory clone setup made, and the clone's directory when setup made
-# it, which leaves the directory as it was before setup.
+# it and it is still there; directories git made above it stay.
 # $1 the clone's directory, $2 1 when setup made it (empty otherwise).
 _UNMAKE = r"""
 rm -rf -- "${1:?}/.git" || exit 1
-[ -z "$2" ] || rmdir -- "$1"
+[ -z "$2" ] || [ ! -d "$1" ] || rmdir -- "$1"
 """
 
 # Checks the clone's `branch` out at the seed, with `refs/remotes/origin/<branch>` as
@@ -810,8 +820,9 @@ git config branch."$branch".merge "refs/heads/$branch" || exit 1
 # repository's objects the clone reads where seeding found it, or None in the member's
 # own sandbox, whose directory may hold the image's files but no git repository.
 # Refuses a member's own sandbox when an attributes file of the seed mentions `filter`.
-# When the first fetch fails, removes the git directory it made, and the clone's
-# directory if it made that. Raises RuntimeError naming the sandbox and the clone's
+# When setup fails or is cancelled after making the git directory and before the
+# checkout, removes that git directory, and the clone's directory if it made that; a
+# checkout that fails leaves the clone as it is. Raises RuntimeError naming the sandbox and the clone's
 # directory, and ValueError when `tips` lacks the hub's branch or `source` is another
 # path.
 async def make_clone(
@@ -853,28 +864,32 @@ async def make_clone(
         ),
         f"{where} could not be made",
     )
-    if not result.success:
-        raise RuntimeError(f"{where} {_message(result)}")
+    marks = _lines(result.stdout)
     try:
-        await fetch(hub, target, tips)
-    except ToolError as ex:
-        # nothing is checked out yet, so the clone's directory can be left as it was
+        if not result.success:
+            # the marks are not part of the refusal
+            shown = "".join(f"{m}\n" for m in marks if m not in ("init", "made"))
+            raise RuntimeError(f"{where} {_message(replace(result, stdout=shown))}")
         try:
-            removed = await _sh(
-                target.sandbox,
-                _UNMAKE,
-                _shell_path(bound.dir),
-                "1" if _lines(result.stdout) == ["made"] else "",
-                user=target.user,
-            )
-            left = "" if removed.success else _message(removed)
-        except Exception as cleanup:
-            left = f"{type(cleanup).__name__}: {cleanup}"
+            await fetch(hub, target, tips)
+        except ToolError as ex:
+            raise RuntimeError(
+                f"{where} could not receive the hub's commits: {ex.message}"
+            ) from ex
+    except Exception as ex:
+        # nothing is checked out yet, so what setup made can go
+        left = (
+            await _unmake(target, bound.dir, "made" in marks) if "init" in marks else ""
+        )
         if left:
-            left = f" The git directory made for it is left there: {left}"
-        raise RuntimeError(
-            f"{where} could not receive the hub's commits: {ex.message}{left}"
-        ) from ex
+            raise RuntimeError(
+                f"{ex} The git directory made for it is left there: {left}"
+            ) from ex
+        raise
+    except BaseException:
+        if "init" in marks:
+            await _unmake(target, bound.dir, "made" in marks)
+        raise
     failure = f"{where} could not check out {hub.branch!r}"
     result = await _start_call(
         _sh(
@@ -888,7 +903,30 @@ async def make_clone(
         failure,
     )
     if not result.success:
-        raise RuntimeError(f"{failure}: {_message(result)}")
+        raise RuntimeError(
+            f"{failure}: {_message(result)}\nThe clone keeps its git directory, and the checkout may have changed files in it."
+        )
+
+
+# Removes what clone setup made before its checkout, best effort, within its own bound
+# whatever cancels the caller: the reason it could not, or "". A command the provider
+# leaves running after its call was cancelled can still write there afterwards.
+async def _unmake(target: GitTarget, directory: str, made: bool) -> str:
+    left = f"its removal did not finish within {_CLEANUP_TIMEOUT} seconds"
+    with anyio.move_on_after(_CLEANUP_TIMEOUT, shield=True):
+        try:
+            removed = await _sh(
+                target.sandbox,
+                _UNMAKE,
+                _shell_path(directory),
+                "1" if made else "",
+                user=target.user,
+                timeout=_CLEANUP_TIMEOUT,
+            )
+            left = "" if removed.success else _message(removed)
+        except Exception as ex:
+            left = f"{type(ex).__name__}: {ex}"
+    return left
 
 
 # Why a member's own sandbox cannot take the seed, or None: the text `filter` appears
@@ -1035,10 +1073,16 @@ while read -r ref tip old sym; do
   elif [ "$old" = "$tip" ]; then
     updates=${updates:+$updates$nl}"verify $ref $tip"
   else
-    if ! git merge-base --is-ancestor "$old" "$tip" 2> /dev/null; then
-      echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; fetch again, and if it still fails, delete it (git update-ref -d $ref) and fetch"
-      exit 3
-    fi
+    # git exits 1 for history that does not build on the ref, and otherwise fails with
+    # its own reason
+    errors=$(git merge-base --is-ancestor "$old" "$tip" 2>&1)
+    case $? in
+      0) ;;
+      1)
+        echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; fetch again, and if it still fails, delete it (git update-ref -d $ref) and fetch"
+        exit 3 ;;
+      *) printf '%s\n' "could not tell whether this clone's $ref ($old) is on the shared branch's history: $errors" >&2; exit 1 ;;
+    esac
     updates=${updates:+$updates$nl}"update $ref $tip $old"
   fi
 done <<EOF
