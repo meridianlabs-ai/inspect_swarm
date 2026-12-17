@@ -107,7 +107,7 @@ Everything else the deep dives place after M2 or later is future work.
 
 ## M1 pull requests
 
-IDs: `AI-n` are inspect_ai pull requests (opened on the Meridian fork and promoted to `UKGovernmentBEIS/inspect_ai` as usual); `M1-n` are inspect_swarm. An inspect_swarm pull request that depends on an inspect_ai one waits for it to merge on inspect_ai `main`, never for an inspect_ai PyPI release; only an inspect_swarm PyPI release (M2-12) needs a released inspect_ai (decision: Ransom, 2026-10-20). [AGENTS.md](../AGENTS.md) says how the dependency on inspect_ai is declared meanwhile. inspect_ai's changelog is written by Release Please from the pull request title, so no inspect_ai pull request edits `CHANGELOG.md`.
+IDs: `AI-n` are inspect_ai pull requests (opened on the Meridian fork and promoted to `UKGovernmentBEIS/inspect_ai` as usual); `M1-n` are inspect_swarm. The optional AI-3 and AI-4 keep `AI-n` ids though their owners differ: each names the repository that owns it, and either may need work in both. An inspect_swarm pull request that depends on an inspect_ai one waits for it to merge on inspect_ai `main`, never for an inspect_ai PyPI release; only an inspect_swarm PyPI release (M2-12) needs a released inspect_ai (decision: Ransom, 2026-10-20). [AGENTS.md](../AGENTS.md) says how the dependency on inspect_ai is declared meanwhile. inspect_ai's changelog is written by Release Please from the pull request title, so no inspect_ai pull request edits `CHANGELOG.md`.
 
 ### Graph
 
@@ -174,6 +174,7 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 - Implements: the "Judging native compactions per call" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design). The question is undecided; this plan carries it as optional.
 
 **AI-4 (optional). Proving that an errored attempt cost nothing.** A signal beyond the HTTP status that model events can already record, showing that the provider ran no inference and billed nothing, would let the ledger count a verified pre-inference rejection (an HTTP 429) as zero spend instead of unknown.
+- Owner: inspect_ai for the signal, inspect_swarm for the ledger's use of it.
 - Depends on: nothing. Nothing in M1 depends on it.
 - Implements: the "Proving that an errored attempt cost nothing" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design); undecided.
 
