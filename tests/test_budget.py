@@ -69,6 +69,7 @@ from inspect_ai.util._checkpoint.checkpointer_impl import (
 from inspect_ai.util._concurrency import init_concurrency
 from inspect_ai.util._limit import (
     UnmeteredCallError,
+    _TokenLimit,  # pyright: ignore[reportPrivateUsage]
     check_cost_limit,
     check_limits,
     check_message_limit,
@@ -235,28 +236,31 @@ def _generate_once(model: Model) -> Agent:
 
 
 @agent
-def _sleeper(seconds: float) -> Agent:
+def _sleeper() -> Agent:
     async def execute(state: AgentState) -> AgentState:
-        await anyio.sleep(seconds)
+        await anyio.sleep_forever()
         return state
 
     return execute
 
 
 @solver
-def _nested_working_limit(limit: float, seconds: float) -> Solver:
+def _nested_working_limit(limit: float) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        _, error = await run(_sleeper(seconds), "go", limits=[working_limit(limit)])
-        state.metadata["error"] = None if error is None else error.type
+        # a limit that is never enforced leaves the marker after 10 seconds
+        state.metadata["error"] = "not enforced"
+        with anyio.move_on_after(10):
+            _, error = await run(_sleeper(), "go", limits=[working_limit(limit)])
+            state.metadata["error"] = None if error is None else error.type
         return state
 
     return solve
 
 
-def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
-    # the sample's monitor polls only the root node, so a nested working limit never fires
+def test_pinned_nested_working_limit_is_enforced(tmp_path: Path) -> None:
+    # the sample's monitor also checks nested working limits on its once-a-second tick
     [log] = eval(
-        Task(dataset=[Sample(input="x")], solver=_nested_working_limit(0.2, 1.5)),
+        Task(dataset=[Sample(input="x")], solver=_nested_working_limit(0.2)),
         model="mockllm/model",
         log_dir=str(tmp_path),
         display="none",
@@ -265,7 +269,7 @@ def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
     assert log.samples is not None
     sample = log.samples[0]
     assert sample.limit is None
-    assert sample.metadata["error"] is None
+    assert sample.metadata["error"] == "working"
 
 
 @pytest.mark.anyio
@@ -677,7 +681,6 @@ async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
         ),
         ({"tokens": 1000}, Budget(tokens="output:2000"), None),
         ({"cost": 10.0}, Budget(cost=5.0), None),
-        ({"working": 100.0}, Budget(), "working limit"),
     ],
 )
 async def test_derive_caps_warnings(
@@ -1790,6 +1793,46 @@ def test_without_derived_caps_an_explicit_cap_reached_with_the_sample_limit_stop
     )
     statuses = {m.name: m.status for m in ledger.members}
     assert statuses == {"spender": "submitted", "waiter": "cancelled"}
+
+
+@pytest.mark.parametrize(
+    "limits, kind",
+    [
+        pytest.param({"cost_limit": 1.5}, "cost", id="cost"),
+        pytest.param({"token_limit": TOKENS_PER_CALL - 1}, "token", id="token"),
+    ],
+)
+def test_the_watch_holds_the_sample_nodes_own_error(
+    tmp_path: Path, limits: dict[str, Any], kind: str
+) -> None:
+    # one call exceeds the sample's limit; the member consumes the sample's error, so
+    # the limit the sample records is the one the watch held, which is the error of
+    # the sample's own node: the message of its limit event
+    gc.collect()
+    model = scripted_model(cost=2.0)
+    agent_swarm = swarm(
+        _consuming(model), channels=[], budget=Budget(derive=False, grace=0)
+    )
+    sample = _eval_then_mark(tmp_path, agent_swarm, model, **limits)
+    [event] = [e for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert sample.limit is not None
+    assert (sample.limit.type, sample.limit.reason) == (kind, event.message)
+
+
+@pytest.mark.anyio
+async def test_the_watch_meters_nothing_after_the_token_limit_is_cleared() -> None:
+    # a solver can clear the sample's token limit and leave its formula, which at zero
+    # output divides by zero; as the sample's own check, the watch then meters nothing
+    held: list[LimitExceededError] = []
+    meter = MeterNodes(owner=None)
+    with _sample(tokens=100, token_type="1 / output"):
+        token = sample_limits().token
+        assert isinstance(token, _TokenLimit)
+        token.limit = None
+        with _entered(meter.nodes):
+            meter.watch(held.append)
+            _pre_dispatch()
+    assert held == []
 
 
 def test_without_derived_caps_a_call_completing_after_a_stop_is_charged_to_the_sample(

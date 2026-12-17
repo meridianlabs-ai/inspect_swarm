@@ -248,7 +248,7 @@ These caveats apply to using limit nodes as a budget. [swarm-limits.md](swarm-li
 
 - **They do not bound spend.** Checks are cooperative and happen before dispatch and after a call completes (`src/inspect_ai/model/_model.py`), so while a reached cap refuses new calls, the calls in flight across all members and their descendants can still add usage past it ([swarm-limits.md Overshoot and connection slots](swarm-limits.md#overshoot-and-connection-slots) bounds that usage; see [Eval questions](#eval-questions-and-the-experimental-design-they-imply)).
 - **Who raises what depends on the group size.** When only one member raises, `collect()` re-raises that exception bare instead of as a group (`src/inspect_ai/util/_collect.py:44-48`). Ancestor limits are checked first, so an outer sample limit can win over the swarm's own (`_limit.py:1082-1092`).
-- **Working limits do not work below the sample.** A nested `working_limit()` is never checked, and the sample's working time collapses while members queue for model connections ([swarm-limits.md](swarm-limits.md#each-limit-kind)).
+- **Working time is not per member.** Inspect measures waiting for the whole sample, so a member is charged for the time it spends queued behind other members' model calls ([swarm-limits.md](swarm-limits.md#each-limit-kind)).
 - **A limit reached inside a bridged agent is raised in that agent's own task** once the agent has unwound, as a native agent's is (inspect_ai `3c753749`, `src/inspect_ai/agent/_bridge/sandbox/bridge.py:320-346`). The swarm's own nodes therefore stop a bridged member as they stop a native one ([swarm-limits.md](swarm-limits.md#bridged-generations)).
 
 What the log keeps:
