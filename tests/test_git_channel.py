@@ -11,8 +11,12 @@ from typing import IO, Any, TypeVar, cast
 
 import anyio
 import pytest
+from inspect_ai import Task, eval  # pyright: ignore[reportUnknownVariableType]
+from inspect_ai.dataset import Sample
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import ToolError
 from inspect_ai.util import ExecResult, SandboxEnvironment
+from inspect_ai.util import sandbox as sample_sandbox
 from inspect_ai.util._concurrency import init_concurrency
 from inspect_ai.util._sandbox.context import (
     sandbox_default_context_var,
@@ -57,6 +61,8 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # nor the account's ignore and attributes files, which git finds below it
+    monkeypatch.setenv("XDG_CONFIG_HOME", os.devnull)
     # the registry's limiters are bound to the async backend that created them
     init_concurrency()
 
@@ -586,6 +592,20 @@ async def test_an_unborn_branch_seeds_without_a_base_beside_a_tag_named_head(
         hub.close()
 
 
+async def test_seeding_refuses_a_head_that_names_a_malformed_ref_beside_a_tag_named_head(
+    sandbox: LocalSandboxEnvironment,
+) -> None:
+    task = root(sandbox) / "task"
+    task.mkdir()
+    git(task, "init", "-q", "-b", "main")
+    first = commit(task, {"f": "f\n"})
+    git(task, "update-ref", "refs/tags/HEAD", first)
+    # a ref name git cannot read, so that HEAD is neither a branch nor detached
+    (task / ".git" / "HEAD").write_text("ref: refs/heads/../../x\n")
+    with pytest.raises(RuntimeError, match="HEAD names no commit git can read"):
+        await seed_hub(sandbox, "task", "main")
+
+
 async def test_temporary_files_stay_outside_path_when_tmpdir_lies_inside_it(
     sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -863,6 +883,24 @@ async def test_seeding_refuses_a_repository_inside_another_repositorys_own_files
         await seed_hub(sandbox, "task/.git/inner", "main")
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+async def test_seeding_refuses_a_repository_inside_git_files_git_cannot_inspect(
+    sandbox: LocalSandboxEnvironment,
+) -> None:
+    make_task(sandbox)
+    inner = root(sandbox) / "task" / ".git" / "inner"
+    inner.mkdir()
+    git(inner, "init", "-q")
+    commit(inner, {"f": "f\n"})
+    head = root(sandbox) / "task" / ".git" / "HEAD"
+    head.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match="that git cannot inspect"):
+            await seed_hub(sandbox, "task/.git/inner", "main")
+    finally:
+        head.chmod(0o644)
+
+
 async def test_seeding_refuses_a_repository_whose_index_is_not_a_file(
     sandbox: LocalSandboxEnvironment,
 ) -> None:
@@ -1118,7 +1156,7 @@ async def test_the_channels_git_reads_no_configuration_from_outside_the_reposito
         hub.close()
 
 
-@pytest.mark.parametrize("kind", ["plain", "case", "unreadable", "layout"])
+@pytest.mark.parametrize("kind", ["plain", "case", "unreadable", "layout", "seed"])
 async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mention_filter(
     sandbox: LocalSandboxEnvironment,
     tmp_path: Path,
@@ -1128,7 +1166,7 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
     # a task without a repository, which a member's own sandbox can otherwise take
     task = root(sandbox) / "task"
     pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
-    unreadable = kind in ("unreadable", "layout")
+    unreadable = kind in ("unreadable", "layout", "seed")
     attributes = "*.txt text\n" if unreadable else "*.bin filter=lfs\n"
     # a name that a file system that ignores case also opens as .gitattributes
     name = "d/.GitAttributes" if kind == "case" else "d/.gitattributes"
@@ -1147,14 +1185,16 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
             # a host git that cannot read the seed's attributes
             bin = tmp_path / "bin"
             bin.mkdir()
+            # or, for `seed`, any of the seed's entries
+            failing = "*ls-tree*" if kind == "seed" else "*:d/.gitattributes*"
             (bin / "git").write_text(
-                '#!/bin/sh\ncase "$*" in *:d/.gitattributes*) exit 1 ;; esac\n'
+                f'#!/bin/sh\ncase "$*" in {failing}) exit 1 ;; esac\n'
                 f'exec {shutil.which("git")} "$@"\n'
             )
             (bin / "git").chmod(0o755)
             monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
             error = "'own' is in a member's own sandbox, which cannot take the seed unchecked, and git on the host could not read the seed's attributes"
-        if kind == "layout":
+        if kind in ("layout", "seed"):
             # a layout the channel does not support, whose refusal says what to do
             (work / ".git").mkdir()
             error = "'own' already has a .git, and the git channel does not yet support"
@@ -1168,7 +1208,7 @@ async def test_a_members_own_sandbox_is_refused_when_the_seeds_attributes_mentio
                 sandbox_name="own",
             )
         assert sorted(os.listdir(work)) == (
-            [".git", "x.bin"] if kind == "layout" else ["x.bin"]
+            [".git", "x.bin"] if kind in ("layout", "seed") else ["x.bin"]
         )
         assert (work / "x.bin").read_text() == "asset\n"
     finally:
@@ -1839,6 +1879,23 @@ async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
         )
 
 
+async def test_a_push_whose_pack_size_cannot_be_counted_fails(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    commit(root(sandbox) / alice.dir, {"a": "team\n"})
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "wc").write_text("#!/bin/sh\necho 'wc failed' >&2\nexit 1\n")
+    (bin / "wc").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(ToolError, match="wc failed"):
+        await receive_push(hub, alice, None, hub.initial_tips())
+
+
 @pytest.mark.parametrize("kind", ["blob", "tag"])
 async def test_a_fetch_refuses_an_origin_ref_at_an_object_that_is_not_a_commit(
     sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
@@ -1864,12 +1921,12 @@ async def test_a_fetch_refuses_an_origin_ref_at_an_object_that_is_not_a_commit(
     assert git(work, "for-each-ref") == refs
 
 
-async def test_a_fetch_gives_gits_reason_when_it_cannot_compare_an_origin_ref(
+async def test_a_fetch_gives_gits_reason_when_it_cannot_read_an_origin_refs_object(
     sandbox: LocalSandboxEnvironment, hub: Hub
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
-    # a commit whose stored object is corrupt, which git cannot read to compare
+    # a commit whose stored object is corrupt, which git cannot read to check its type
     old = git(work, "commit-tree", "-m", "lost", f"{hub.seed}^{{tree}}")
     git(work, "update-ref", "refs/remotes/origin/main", old)
     stored = work / ".git" / "objects" / old[:2] / old[2:]
@@ -1882,7 +1939,8 @@ async def test_a_fetch_gives_gits_reason_when_it_cannot_compare_an_origin_ref(
     refs = git(work, "for-each-ref", listing)
     with pytest.raises(
         ToolError,
-        match=f"(?s)could not tell whether this clone's refs/remotes/origin/main \\({old}\\) is on the shared branch's history: .*is corrupt",
+        # git's own words differ between versions
+        match=f"could not read the object this clone's refs/remotes/origin/main is at \\({old}\\): \\S",
     ):
         await fetch(hub, alice, {"main": second, "peer": hub.seed})
     assert git(work, "for-each-ref", listing) == refs
@@ -2334,6 +2392,16 @@ async def test_pushes_that_fail_a_check_are_refused_and_change_nothing(
         with pytest.raises(ToolError, match="the clone has no branch named other"):
             await receive_push(hub, alice, "other", tips)
 
+        # a branch that names an annotated tag, which git's revision rules would peel
+        git(work, "tag", "-a", "-m", "t", "annotated", hub.seed)
+        tag = git(work, "rev-parse", "refs/tags/annotated")
+        git(work, "symbolic-ref", "refs/heads/tagged", "refs/tags/annotated")
+        with pytest.raises(
+            ToolError,
+            match=f"branch tagged is at {tag}, which is a tag and not a commit",
+        ):
+            await receive_push(hub, alice, "tagged", tips)
+
         # over the file-read limit
         git(work, "reset", "-q", "--hard", hub.seed)
         commit(work, {"big": "x" * 1000})
@@ -2681,7 +2749,7 @@ async def test_the_final_write_sends_only_the_files_of_the_seed_and_the_result(
 
 
 async def test_a_result_with_the_seeds_files_writes_nothing(
-    sandbox: LocalSandboxEnvironment,
+    sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hub = await seed_hub(sandbox, "task", "main")
     try:
@@ -2690,9 +2758,65 @@ async def test_a_result_with_the_seeds_files_writes_nothing(
         git(work, "commit", "-q", "--allow-empty", "-m", "nothing")
         result = git(work, "rev-parse", "HEAD")
         await receive_push(hub, alice, None, hub.initial_tips())
+        ran: list[list[str]] = []
+        run = sandbox.exec
+
+        async def recorded(
+            cmd: list[str], *args: Any, **kwargs: Any
+        ) -> ExecResult[str]:
+            ran.append(cmd)
+            return await run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(sandbox, "exec", recorded)
         await final_write(hub, result, timeout=60)
         assert not (root(sandbox) / "task").exists()
+        # no command, not even one to remove scratch the write never made
+        assert ran == []
     finally:
+        hub.close()
+
+
+@pytest.mark.parametrize("folded", [False, True], ids=["sensitive", "folded"])
+async def test_the_final_write_deletes_one_of_two_spellings_only_where_they_are_two_entries(
+    sandbox: LocalSandboxEnvironment, folded: bool
+) -> None:
+    # a task without a repository whose files have both spellings
+    task = root(sandbox) / "task"
+    task.mkdir()
+    (task / "A").write_text("upper\n")
+    (task / "a").write_text("lower\n")
+    hub = await seed_hub(sandbox, "task", "main")
+    mounted = False
+    try:
+        alice = await clone(hub, sandbox, "alice")
+        result = commit(root(sandbox) / alice.dir, {"a": None})
+        await receive_push(hub, alice, None, hub.initial_tips())
+        if folded:
+            # the task's directory on a file system that ignores letter case, where
+            # the two spellings are one entry
+            if os.geteuid() != 0:
+                pytest.skip("needs root to mount a file system")
+            shutil.rmtree(task)
+            task.mkdir()
+            mount = ["mount", "-t", "tmpfs", "-o", "casefold", "tmpfs", str(task)]
+            if subprocess.run(mount).returncode != 0:
+                pytest.skip("this sandbox cannot mount a file system that ignores case")
+            mounted = True
+            if subprocess.run(["chattr", "+F", str(task)]).returncode != 0:
+                pytest.skip("this sandbox cannot make a directory ignore case")
+            (task / "A").write_text("upper\n")
+            with pytest.raises(
+                RuntimeError, match="deletes a but keeps A, which is the same entry"
+            ):
+                await final_write(hub, result, timeout=60)
+            assert os.listdir(task) == ["A"]
+        else:
+            await final_write(hub, result, timeout=60)
+            assert sorted(os.listdir(task)) == ["A"]
+        assert (task / "A").read_text() == "upper\n"
+    finally:
+        if mounted:
+            subprocess.run(["umount", str(task)], check=True)
         hub.close()
 
 
@@ -3229,3 +3353,75 @@ async def test_repositories_the_channel_makes_are_sha1_whatever_the_default(
         assert (root(sandbox) / "task" / "g").read_text() == "g\n"
     finally:
         hub.close()
+
+
+# the image of the users-isolation Docker tests, which has git; its working directory
+# is root's, which no other user can enter
+_DOCKER_COMPOSE = """\
+services:
+  default:
+    build:
+      context: {context}
+    image: inspect-swarm-isolation-test
+    command: tail -f /dev/null
+    init: true
+    network_mode: none
+    working_dir: /root
+"""
+
+
+@solver
+def _member_clone() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        env = sample_sandbox()
+        await check_sandbox_git(env, "default", default=True)
+        await check_sandbox_git(env, "default", user="member")
+        hub = await seed_hub(env, "/task", "main")
+        try:
+            await make_clone(
+                hub,
+                GitTarget(env, "/work/clone", user="member"),
+                source="/task",
+                member="alice",
+                tips=hub.initial_tips(),
+                sandbox_name="default",
+            )
+        finally:
+            hub.close()
+        listed = await env.exec(
+            ["sh", "-c", "stat -c %U /work/clone/.git && cat /work/clone/f"],
+            cwd="/",
+        )
+        state.metadata["clone"] = listed.stdout
+        return state
+
+    return solve
+
+
+@pytest.mark.slow
+def test_a_member_clone_is_made_when_the_services_working_directory_is_roots_own(
+    tmp_path: Path,
+) -> None:
+    compose = tmp_path / "compose.yaml"
+    compose.write_text(
+        _DOCKER_COMPOSE.format(context=Path(__file__).parent / "isolation")
+    )
+    setup = (
+        "useradd -m member && mkdir /work && chown member /work"
+        " && mkdir /task && cd /task && git init -q -b main && echo f > f"
+        " && git add f && git -c user.name=t -c user.email=t@x commit -qm f"
+    )
+    [log] = eval(
+        Task(
+            dataset=[Sample(input="x", setup=setup)],
+            solver=_member_clone(),
+            sandbox=("docker", str(compose)),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None, sample.error.message
+    assert sample.metadata["clone"].split() == ["member", "f"]

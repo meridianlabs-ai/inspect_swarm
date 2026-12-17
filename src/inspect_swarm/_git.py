@@ -178,7 +178,10 @@ async def check_sandbox_git(
     script = f"command -v git >/dev/null 2>&1 || {{ echo {_NO_GIT}; exit 3; }}; git --version"
     failure = f"git channel: could not run git in sandbox {name!r}"
     result = await _start_call(
-        _default_sh(sandbox, script) if default else _sh(sandbox, script, user=user),
+        # from /, since the sandbox's working directory may be one the user cannot enter
+        _default_sh(sandbox, script)
+        if default
+        else _sh(sandbox, script, user=user, cwd="/"),
         failure,
     )
     if result.returncode == _REFUSED and _lines(result.stdout) == [_NO_GIT]:
@@ -391,6 +394,11 @@ while [ "$d" != / ]; do
   if git --git-dir="$d" rev-parse --git-dir > /dev/null 2>&1; then
     refuse "lies inside a git repository's own files, at $d"
   fi
+  # git takes a git directory it cannot inspect, such as one whose HEAD this user
+  # cannot read, for none
+  if [ -d "$d/objects" ] && [ -d "$d/refs" ] && { [ -e "$d/HEAD" ] || [ -L "$d/HEAD" ]; }; then
+    refuse "lies inside $d, which has a git repository's own files that git cannot inspect, so the git channel cannot tell whether it lies inside them"
+  fi
 done
 repo=0
 if [ "$probe" = "$path" ] && { [ -e "$path/.git" ] || [ -L "$path/.git" ]; }; then
@@ -446,17 +454,20 @@ if [ $repo = 1 ]; then
   # ref git's revision rules would take for HEAD when the branch does not exist
   no_commit="holds a repository whose HEAD names no commit git can read"
   base=
-  if head=$(git --git-dir=.git symbolic-ref -q HEAD); then
-    git --git-dir=.git show-ref --verify -q "$head" 2> /dev/null
-    case $? in
-      0) base=$(git --git-dir=.git rev-parse -q --verify "$head^{commit}") || refuse "$no_commit" ;;
-      # an unborn branch, a local one that does not exist yet, has no commit
-      1) case $head in refs/heads/?*) ;; *) refuse "$no_commit" ;; esac ;;
-      *) refuse "$no_commit" ;;
-    esac
-  else
-    base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}') || refuse "$no_commit"
-  fi
+  head=$(git --git-dir=.git symbolic-ref -q HEAD 2> /dev/null)
+  case $? in
+    0)
+      git --git-dir=.git show-ref --verify -q "$head" 2> /dev/null
+      case $? in
+        0) base=$(git --git-dir=.git rev-parse -q --verify "$head^{commit}") || refuse "$no_commit" ;;
+        # an unborn branch, a local one that does not exist yet, has no commit
+        1) case $head in refs/heads/?*) ;; *) refuse "$no_commit" ;; esac ;;
+        *) refuse "$no_commit" ;;
+      esac ;;
+    # only a detached HEAD, which names its commit
+    1) base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}') || refuse "$no_commit" ;;
+    *) refuse "$no_commit" ;;
+  esac
 fi
 tmp=$root/$3
 mkdir -m 700 "$tmp" || exit 1
@@ -528,7 +539,8 @@ git pack-objects -q --stdout < "$tmp/list" > "$tmp/seed.pack" || exit 1
 printf '%s\n' "dir $here"
 echo "base $base"
 echo "seed $seed"
-echo "size $(($(wc -c < "$tmp/seed.pack")))"
+size=$(wc -c < "$tmp/seed.pack") || exit 1
+echo "size $((size))"
 """
 )
 
@@ -704,13 +716,13 @@ def _tool_target(target: GitTarget, action: str) -> GitTarget:
 # base is refused, and the git directory made for it removed. In a member's own sandbox
 # a task with a base is refused, since its clone could not hold the base, and so is a
 # git repository at the directory, which the channel does not yet support there; the
-# directory may hold the image's files. Then refuses with $7 when it is not empty. Then
-# sets the member's identity as author and
+# directory may hold the image's files. Then, in either layout, refuses with $7 when it
+# is not empty. Then sets the member's identity as author and
 # committer, `origin`'s URL, which does not exist, the standard mapping of its branches
 # to `origin/*`, and the repository's own hooks directory.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
-# (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 why a
-# member's own sandbox cannot take the seed (empty when it can), $8 1 when the seed
+# (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 why the
+# clone cannot take the seed (empty when it can), $8 1 when the seed
 # has symbolic links (empty otherwise).
 _CLONE = r"""
 set -u
@@ -747,9 +759,8 @@ elif [ -n "$base" ]; then
   refuse "is in a member's own sandbox, which the git channel does not yet support for a task with a base ($base); give the member a shared sandbox"
 elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
   refuse "already has a .git, and the git channel does not yet support a git repository in a member's own sandbox; remove it from the image or give the member a shared sandbox"
-elif [ -n "$7" ]; then
-  refuse "$7"
 fi
+[ -z "$7" ] || refuse "$7"
 git init -q --template= --object-format=sha1 "$dir" || exit 1
 # refuses, removing the git directory made here, which leaves the directory as it was
 abandon() {
@@ -833,6 +844,8 @@ async def make_clone(
     bound = _bound(target, where)
     # refused, if at all, only once the layout checks have passed
     filtered = await _seed_filters(hub) if source is None else None
+    links = await _seed_has_links(hub)
+    unreadable = links if isinstance(links, str) else None
     result = await _start_call(
         _sh(
             target.sandbox,
@@ -845,9 +858,12 @@ async def make_clone(
             member,
             f"{member}@inspect-swarm.invalid",
             ORIGIN_URL,
-            filtered or "",
-            "1" if await _seed_has_links(hub, where) else "",
+            filtered or unreadable or "",
+            "1" if links is True else "",
             user=target.user,
+            # from /, since the sandbox's working directory may be one the member cannot
+            # enter; a relative clone directory lies in that working directory
+            cwd="/" if bound.dir.startswith("/") else None,
         ),
         f"{where} could not be made",
     )
@@ -900,14 +916,13 @@ async def _seed_filters(hub: Hub) -> str | None:
         return f"is in a member's own sandbox, which cannot take the seed unchecked, and git on the host could not read the seed's attributes: {type(ex).__name__}: {ex}"
 
 
-# whether the seed has a symbolic link
-async def _seed_has_links(hub: Hub, where: str) -> bool:
+# whether the seed has a symbolic link, or, when git on the host cannot read the seed,
+# why the clone cannot take it
+async def _seed_has_links(hub: Hub) -> bool | str:
     try:
         entries = await _host_git(hub.git_dir, "ls-tree", "-r", "-z", hub.seed)
     except (_GitError, TimeoutError, OSError) as ex:
-        raise RuntimeError(
-            f"{where}: git on the host could not read the seed: {type(ex).__name__}: {ex}"
-        ) from ex
+        return f"cannot take the seed unchecked: git on the host could not read the seed: {type(ex).__name__}: {ex}"
     return any(entry.startswith(b"120000 ") for entry in entries.split(b"\0"))
 
 
@@ -944,7 +959,8 @@ have=$(printf '%s\n' "$types" | sed -n 's/^\(.*\) commit$/have \1/p') || exit 1
 # that each ref already at its tip is still there; when git fails it, the refusal
 # gives git's reason. Refuses, changing nothing, when a ref is symbolic, its target
 # gone or not, is at an object that is not a commit, or is at a commit its tip does not
-# descend from, as when the member moved it. Whether a ref is symbolic is what the plan
+# descend from, as when the member moved it; fails with git's reason, changing nothing,
+# when git cannot read a ref's object or compare it with its tip. Whether a ref is symbolic is what the plan
 # saw: a ref the member makes symbolic after that, still at the value read, is
 # replaced by a plain ref at the new tip, which is still a forward move.
 # $1 the base (empty without one), $2 the number of refs, then the hub's tips.
@@ -1021,8 +1037,11 @@ while read -r ref tip old sym; do
     updates=${updates:+$updates$nl}"verify $ref $tip"
   else
     # git would compare the commit a tag names, and the fetch would replace the tag
-    kind=$(git cat-file -t "$old" 2> /dev/null) || kind=
-    if [ -n "$kind" ] && [ "$kind" != commit ]; then
+    if ! kind=$(git cat-file -t "$old" 2>&1); then
+      printf '%s\n' "could not read the object this clone's $ref is at ($old): $kind" >&2
+      exit 1
+    fi
+    if [ "$kind" != commit ]; then
       echo "this clone's $ref is at $old, which is a $kind and not a commit, so the fetch, which only moves origin's refs forward, cannot move it; delete it (git update-ref -d $ref) and fetch again"
       exit 3
     fi
@@ -1143,8 +1162,12 @@ fi
 refs=$(git for-each-ref --format='%(objectname) %(refname)' "refs/heads/$branch") || exit 1
 ref=$(printf '%s\n' "$refs" | want="refs/heads/$branch" awk '$2 == ENVIRON["want"] { print $1 }') \
   || exit 1
-[ -n "$ref" ] && tip=$(git rev-parse -q --verify "$ref^{commit}") \
-  || { echo "the clone has no branch named $branch"; exit 3; }
+[ -n "$ref" ] || { echo "the clone has no branch named $branch"; exit 3; }
+# the object the branch names, which git's revision rules would peel when it is a tag
+kind=$(git cat-file -t "$ref") || exit 1
+[ "$kind" = commit ] \
+  || { echo "the clone's branch $branch is at $ref, which is a $kind and not a commit; point it at a commit"; exit 3; }
+tip=$ref
 echo "branch $branch"
 echo "tip $tip"
 not=
@@ -1179,7 +1202,8 @@ git -c pack.useBitmaps=false pack-objects -q --revs --stdout > "$tmp/push.pack" 
 $tip
 $not
 EOF
-echo "size $(($(wc -c < "$tmp/push.pack")))"
+size=$(wc -c < "$tmp/push.pack") || exit 1
+echo "size $((size))"
 """
 )
 
@@ -1347,10 +1371,15 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # `path` has a directory replaces the directory, with whatever it holds. Fails when git
 # fails, and when an entry the result deletes is still there or cannot be inspected
 # (git does not fail when it cannot remove a file); a directory is left there only
-# where the result has one. Every file and directory it creates is created without
-# group or other write permission. The pack of the trees' objects comes on stdin.
+# where the result has one. Refuses, before it changes `path`, a path the result
+# deletes that is one entry in `path` with a path it keeps, as on a file system that
+# ignores letter case, where deleting one would delete the other. Every file and
+# directory it creates is created without group or other write permission. The pack
+# of the trees' objects comes on stdin.
 # $1 the temporary directory's name, $2 path, $3 the seed's tree, $4 the result's tree,
-# $5 1 when `path`'s repository holds the base, whose objects the git directory borrows.
+# $5 1 when `path`'s repository holds the base, whose objects the git directory borrows,
+# then pairs of a path the result deletes and one it keeps that match under case
+# folding.
 _FINAL = (
     _SCRATCH_ROOT
     + r"""
@@ -1374,6 +1403,16 @@ if [ "$5" = 1 ]; then
 fi
 git index-pack --stdin --fix-thin > /dev/null || exit 1
 mkdir -p "$path" || exit 1
+shift 5
+while [ $# -ge 2 ]; do
+  gone=$(ls -di -- "$path/$1" 2> /dev/null | sed -n '1s/^ *\([0-9]*\) .*/\1/p')
+  kept=$(ls -di -- "$path/$2" 2> /dev/null | sed -n '1s/^ *\([0-9]*\) .*/\1/p')
+  if [ -n "$gone" ] && [ "$gone" = "$kept" ]; then
+    printf '%s\n' "the result deletes $1 but keeps $2, which is the same entry in this file system, so the final write cannot delete the one and keep the other"
+    exit 3
+  fi
+  shift 2
+done
 git read-tree "$seed" || exit 1
 git --work-tree="$path" read-tree --reset -u "$seed" "$result" || exit 1
 git diff-tree -r -z --name-only --no-renames --diff-filter=D "$seed" "$result" > "$tmp/deleted" || exit 1
@@ -1437,10 +1476,12 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
     where = f"git channel: the final write into {hub.path!r} in the default sandbox"
     name = _scratch_name()
     deadline = anyio.current_time() + timeout
+    # set once the write's sandbox command is sent, which alone makes scratch there
+    sent = anyio.Event()
     with anyio.CancelScope(shield=True):
         try:
             with anyio.fail_after(timeout):
-                await _final_write(hub, result, name)
+                await _final_write(hub, result, name, sent)
             # a provider can finish a command it was asked to cancel and report success
             if anyio.current_time() >= deadline:
                 raise TimeoutError()
@@ -1452,7 +1493,7 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
             raise RuntimeError(f"{where} failed: {ex}") from ex
         finally:
             left = deadline - anyio.current_time()
-            if left > 0:
+            if sent.is_set() and left > 0:
                 await _remove(
                     hub.sandbox,
                     None,
@@ -1463,7 +1504,7 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
                 )
 
 
-async def _final_write(hub: Hub, result: str, name: str) -> None:
+async def _final_write(hub: Hub, result: str, name: str, sent: anyio.Event) -> None:
     seed_tree, result_tree = (
         (
             await _host_git(
@@ -1479,7 +1520,7 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
     )
     if seed_tree == result_tree:
         return
-    await _check_case_renames(hub, result)
+    aliases = await _check_case_renames(hub, result)
     # the two trees' objects that the base's tree does not hold, and no commit
     pack = await _host_git(
         hub.git_dir,
@@ -1493,6 +1534,7 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
         ),
         bounded=False,
     )
+    sent.set()
     written = await _default_sh(
         hub.sandbox,
         _FINAL,
@@ -1501,6 +1543,7 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
         seed_tree,
         result_tree,
         "1" if hub.base else "0",
+        *aliases,
         env={"GONE": _GONE},
         input=pack,
         timeout=_remaining(),
@@ -1512,25 +1555,29 @@ async def _final_write(hub: Hub, result: str, name: str) -> None:
 # Raises RuntimeError when the result has a path the seed does not that is the same as
 # another path the seed or the result has under full Unicode case folding and
 # canonical normalization: on a file system that ignores letter case, as macOS's
-# usually does, the two name one entry. The comparison runs in a worker thread, so
-# that the caller's deadline ends it on time whatever the trees' size.
-async def _check_case_renames(hub: Hub, result: str) -> None:
+# usually does, the two name one entry. Returns, flattened, the pairs of a path the
+# result deletes and one it keeps that match in the same way. The comparison runs in a
+# worker thread, so that the caller's deadline ends it on time whatever the trees' size.
+async def _check_case_renames(hub: Hub, result: str) -> list[str]:
     seed, kept = [
         await _host_git(
             hub.git_dir, "ls-tree", "-r", "-t", "-z", "--name-only", tree, bounded=False
         )
         for tree in (hub.seed, result)
     ]
-    error = await anyio.to_thread.run_sync(
+    error, aliases = await anyio.to_thread.run_sync(
         _case_rename_error, seed, kept, abandon_on_cancel=True
     )
     if error is not None:
         raise RuntimeError(error)
+    return aliases
 
 
 # the refusal for two trees' paths, each as `git ls-tree -r -t -z --name-only` lists
-# them, or None
-def _case_rename_error(seed_names: bytes, kept_names: bytes) -> str | None:
+# them, or None, and the pairs, flattened, of a deleted path and a kept one that match
+def _case_rename_error(
+    seed_names: bytes, kept_names: bytes
+) -> tuple[str | None, list[str]]:
     seed, kept = [
         {name.decode(errors="surrogateescape") for name in names.split(b"\0") if name}
         for names in (seed_names, kept_names)
@@ -1545,9 +1592,22 @@ def _case_rename_error(seed_names: bytes, kept_names: bytes) -> str | None:
         old = other.encode(errors="surrogateescape").decode(errors="replace")
         new = name.encode(errors="surrogateescape").decode(errors="replace")
         if other in kept:
-            return f"the result adds {new!r} beside {old!r}, which matches it under Unicode case folding or normalization, and the final write does not support that."
-        return f"the result renames {old!r} to {new!r}, a change that only Unicode case folding or normalization tells apart, which the final write does not support."
-    return None
+            return (
+                f"the result adds {new!r} beside {old!r}, which matches it under Unicode case folding or normalization, and the final write does not support that.",
+                [],
+            )
+        return (
+            f"the result renames {old!r} to {new!r}, a change that only Unicode case folding or normalization tells apart, which the final write does not support.",
+            [],
+        )
+    aliases = [
+        name
+        for gone in sorted(seed - kept)
+        for other in folded[_folded(gone)]
+        if other in kept
+        for name in (gone, other)
+    ]
+    return None, aliases
 
 
 # a path as a file system that ignores letter case and Unicode normalization sees it:
