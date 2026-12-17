@@ -266,23 +266,30 @@ unsupported() {
 
 # The start of every script the channel runs in a sandbox: clears the git environment
 # variables that choose a repository, its objects, its index or the file git config
-# writes; turns off the account's and the system's git configuration, so that the
-# channel's git reads only the repository's own; and fixes the locale, so that git's
+# writes; turns off every source of git settings, ignore rules and attributes from
+# outside the repository (the account's and the system's files, those under
+# XDG_CONFIG_HOME, which point below /dev/null where nothing can be, and settings given
+# through the environment), so that the channel's git reads only the repository's own;
+# reads history without replacement objects; and fixes the locale, so that git's
 # messages, which some scripts read, and letter case are the same in every sandbox.
 _PROLOGUE = r"""
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SHALLOW_FILE \
-  GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS GIT_QUARANTINE_PATH \
-  GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C
-export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL LC_ALL
+  GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_QUARANTINE_PATH GIT_PREFIX \
+  GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG \
+  GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ATTR_SOURCE
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+  XDG_CONFIG_HOME=/dev/null GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C
+export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_ATTR_NOSYSTEM XDG_CONFIG_HOME \
+  GIT_NO_REPLACE_OBJECTS LC_ALL
 """
 
 # Seeding
 
 # Reads `path` and makes the seed, as the sandbox's default user, writing nothing in
 # `path`: refuses a `path` inside a repository's own files, or one that is absent or not
-# a repository's top level and lies inside a repository; with a commit checked out in
+# a repository's top level and lies inside a repository, and a repository at `path` that
+# user does not own, with its directory; with a commit checked out in
 # `path`'s repository, the base is that commit, and the working tree is staged as
 # `git add -A` stages it (ignore rules, the index's tracked paths and `path`'s own
 # configuration honoured, its hooks and file system monitor not run), into a copy of
@@ -320,6 +327,9 @@ fi
 repo=0
 if [ "$probe" = "$path" ] && { [ -e "$path/.git" ] || [ -L "$path/.git" ]; }; then
   { [ -d "$path/.git" ] && [ ! -L "$path/.git" ]; } || refuse "has a .git that is not a directory"
+  # git reads only a repository its user owns
+  { [ -O "$path" ] && [ -O "$path/.git" ]; } \
+    || refuse "holds a git repository that the sandbox's default user (uid $(id -u)) does not own, and the git channel reads it as that user; give the repository and its directory to that user, or make their owner the sandbox's default user"
   repo=1
 elif top=$(git -C "$probe" rev-parse --show-toplevel 2>&1); then
   refuse "lies inside the git repository at $top but is not its top level"
@@ -563,19 +573,16 @@ def _check_local_path(sandbox: SandboxEnvironment, path: str, where: str) -> Non
 
 # Makes a member's clone, as the member: a new repository at the clone's directory,
 # whose configuration the channel writes alone. Refuses first, changing nothing, a
-# member name git would change and environment that gives commits another identity. In
-# a shared sandbox (a source given) the directory must be absent or an empty directory
-# this user can list, and with a base the repository reads the objects of `path`'s
-# repository, and its shallow boundary. In a member's own sandbox, a repository already
-# at the directory is moved into the new one's git directory as `image`, once it has
-# passed every check: it keeps its git directory there, holds no linked worktrees' files,
-# uses SHA-1, is not a partial clone, reaches other object stores only by absolute path,
-# and holds the base. The new repository reads its objects and shallow boundary, and
-# its index starts as the image's, so that the checkout removes the files the image
-# tracks and the seed does not. With a base, a member's own sandbox needs such a
-# repository. Then sets the member's identity as author and committer, `origin`'s URL,
-# which does not exist, the standard mapping of its branches to `origin/*`, and the
-# repository's own hooks directory. A shared clone without the base is refused too.
+# member name git would change, environment that gives commits another identity, and a
+# directory that exists but that this user cannot list. In a shared sandbox (a source
+# given) the directory must be absent or empty, and with a base the repository reads
+# the objects of `path`'s repository, and its shallow boundary; a source without the
+# base is refused, and the git directory made for it removed. In a member's own sandbox
+# the directory may hold the image's files, but not a git repository, which the channel
+# does not yet support there; with a base, a member's own sandbox is refused, since its
+# clone could not hold the base. Then sets the member's identity as author and
+# committer, `origin`'s URL, which does not exist, the standard mapping of its branches
+# to `origin/*`, and the repository's own hooks directory.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
 # (empty without one), $4 the member's name, $5 its email, $6 origin's URL.
 _CLONE = r"""
@@ -593,67 +600,38 @@ for who in AUTHOR COMMITTER; do
     *) refuse "has git environment that gives commits another $(echo "$who" | tr A-Z a-z) than the member (GIT_${who}_NAME or GIT_${who}_EMAIL)" ;;
   esac
 done
-old=$dir/.git objects= shallow= image=
+existed=
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+  existed=1
+  # x ends the listing, so that an entry whose name is a line break still shows
+  entries=$(ls -A -- "$dir" 2> /dev/null && echo x) || refuse "already exists, and this user cannot list what it holds"
+fi
+objects= shallow=
 if [ -n "$source" ]; then
-  if [ -e "$dir" ] || [ -L "$dir" ]; then
-    entries=$(ls -A -- "$dir" 2> /dev/null) || refuse "already exists, and this user cannot list what it holds"
-    [ -z "$entries" ] || refuse "already exists and is not an empty directory"
-  fi
+  [ -z "$existed" ] || [ "$entries" = x ] || refuse "already exists and is not an empty directory"
   if [ -n "$base" ]; then
     src=$(cd "$source" && pwd -P) || exit 1
     objects=$(cd "$src/.git/objects" && pwd -P) || exit 1
     shallow=$src/.git/shallow
   fi
-elif [ -e "$old" ] || [ -L "$old" ]; then
-  # the image's repository keeps its own files in the clone's directory
-  { [ -d "$old" ] && [ ! -L "$old" ] && [ ! -e "$old/commondir" ]; } \
-    || refuse "has a git repository whose files lie elsewhere (a .git that is a file or link, as a linked worktree or a separate git directory has), which the git channel does not support"
-  if [ -d "$old/worktrees" ] && [ -n "$(ls -A "$old/worktrees")" ]; then
-    refuse "has a git repository with linked worktrees (git worktree add), which would lose their repository when the clone keeps it as .git/image"
-  fi
-  format=$(git --git-dir="$old" rev-parse --show-object-format 2> /dev/null) \
-    || refuse "has a .git directory that git does not read as a repository"
-  [ "$format" = sha1 ] || refuse "has a git repository whose object format is $format, and the git channel supports only SHA-1"
-  # read from the file itself, before any git command that could ask a remote for objects
-  if git config --file "$old/config" --get extensions.partialclone > /dev/null \
-    || git config --file "$old/config" --name-only --get-regexp '^remote\..*\.promisor$' > /dev/null; then
-    refuse "has a git repository that is a partial clone (extensions.partialClone or remote.<name>.promisor), whose missing objects the clone could not fetch"
-  fi
-  # a relative path would lead elsewhere once the repository sits one level deeper;
-  # ../image/objects is a clone's own, made here before, and moves with it
-  if [ -f "$old/objects/info/alternates" ]; then
-    while IFS= read -r line; do
-      case $line in
-        ''|'#'*|/*|../image/objects) ;;
-        *) refuse "has a git repository that reads objects from $line, a relative path, which the git channel does not support" ;;
-      esac
-    done < "$old/objects/info/alternates"
-  fi
-  if [ -n "$base" ]; then
-    git --git-dir="$old" cat-file -e "$base^{commit}" 2> /dev/null \
-      || refuse "has a git repository that lacks the base commit $base"
-  fi
-  image=1
+elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
+  refuse "already has a .git, and the git channel does not yet support a git repository in a member's own sandbox; remove it from the image or give the member a shared sandbox"
 elif [ -n "$base" ]; then
   refuse "has no git repository, and the shared repository's base is $base"
 fi
-if [ -n "$image" ]; then
-  aside=$dir/.git-inspect-swarm-$$
-  mv "$old" "$aside" || exit 1
-  git init -q --template= --object-format=sha1 "$dir" || exit 1
-  mv "$aside" "$old/image" || exit 1
-  # relative to the clone's object directory, so that a later clone made here reaches
-  # this one's image too
-  objects=../image/objects shallow=.git/image/shallow
-else
-  git init -q --template= --object-format=sha1 "$dir" || exit 1
+git init -q --template= --object-format=sha1 "$dir" || exit 1
+if [ -n "$objects" ]; then
+  printf '%s\n' "$objects" > "$dir/.git/objects/info/alternates" || exit 1
+  if [ -f "$shallow" ]; then cp "$shallow" "$dir/.git/shallow" || exit 1; fi
+  if ! git --git-dir="$dir/.git" cat-file -e "$base^{commit}" 2> /dev/null; then
+    # the directory was absent or empty: leave it as it was
+    rm -rf -- "${dir:?}/.git" || exit 1
+    [ -n "$existed" ] || rmdir -- "$dir" || exit 1
+    refuse "has a git repository that lacks the base commit $base"
+  fi
 fi
 # from here on, paths are the clone's own
 cd "$dir" || exit 1
-if [ -n "$objects" ]; then
-  printf '%s\n' "$objects" > .git/objects/info/alternates || exit 1
-  if [ -f "$shallow" ]; then cp "$shallow" .git/shallow || exit 1; fi
-fi
 for who in user author committer; do
   git config "$who.name" "$4" || exit 1
   git config "$who.email" "$5" || exit 1
@@ -661,20 +639,11 @@ done
 git config remote.origin.url "$6" || exit 1
 git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
 git config core.hooksPath "$(pwd -P)/.git/hooks" || exit 1
-if [ -n "$source" ] && [ -n "$base" ]; then
-  git cat-file -e "$base^{commit}" 2> /dev/null || refuse "has a git repository that lacks the base commit $base"
-fi
-if [ -n "$image" ]; then
-  # the paths the image tracks, its staged changes included
-  git --git-dir=.git/image ls-files -s -z > .git/inspect-swarm-index || exit 1
-  git update-index -z --index-info < .git/inspect-swarm-index || exit 1
-  rm -f .git/inspect-swarm-index
-fi
 """
 
 # Checks the clone's `branch` out at the seed, with `refs/remotes/origin/<branch>` as
-# its upstream: writes every file the seed tracks, with its executable bit, and removes
-# those the index tracks and the seed does not. The clone's configuration names no
+# its upstream: writes every file the seed tracks, with its executable bit, over any
+# file already there. The clone's configuration names no
 # filter, so a file such as a Git LFS pointer is written as committed. Fails when git
 # reports an error or warning, which it does without failing when it cannot remove a
 # file.
@@ -694,9 +663,9 @@ git config branch."$branch".merge "refs/heads/$branch" || exit 1
 
 # Makes a member's clone and brings it to the hub's branches (`tips`), with the hub's
 # branch checked out at the seed. `source` is `path` in a shared sandbox, whose
-# repository's objects the clone reads, or None in the member's own sandbox, where the
-# repository at the target's directory, if any, is kept inside the clone's. Refuses a
-# member's own sandbox when an attributes file of the seed mentions `filter`. Raises
+# repository's objects the clone reads, or None in the member's own sandbox, whose
+# directory may hold the image's files but no git repository. Refuses a member's own
+# sandbox when an attributes file of the seed mentions `filter`. Raises
 # RuntimeError naming the sandbox and the clone's directory.
 async def make_clone(
     hub: Hub,
@@ -807,7 +776,7 @@ fi
 _FETCH_APPLY = r"""
 set -u
 base=$1 count=$2; shift 2
-input=$(cat)
+input=$(cat) || exit 1
 if [ -n "$base" ] && ! git rev-list --objects --no-walk "$base" -- > /dev/null 2>&1; then
   echo "this clone lacks objects of the shared repository's base commit $base, so it cannot hold the shared branches"
   exit 3
@@ -838,6 +807,8 @@ if [ "$(printf '%s\n' "$plan" | grep -c .)" != "$count" ]; then
   echo "the fetch's request reached git incomplete, so the fetch changed nothing; fetch again" >&2
   exit 1
 fi
+nl='
+'
 updates=
 while read -r ref tip old sym; do
   [ -n "$ref" ] || continue
@@ -846,21 +817,22 @@ while read -r ref tip old sym; do
     exit 3
   fi
   if [ "$old" = - ]; then
-    updates="$updates
-create $ref $tip"
+    updates=${updates:+$updates$nl}"create $ref $tip"
   elif [ "$old" != "$tip" ]; then
     if ! git merge-base --is-ancestor "$old" "$tip" 2> /dev/null; then
       echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; fetch again, and if it still fails, delete it (git update-ref -d $ref) and fetch"
       exit 3
     fi
-    updates="$updates
-update $ref $tip $old"
+    updates=${updates:+$updates$nl}"update $ref $tip $old"
   fi
 done <<EOF
 $plan
 EOF
 [ -n "$updates" ] || exit 0
-printf '%s\n' "$updates" | sed '/^$/d' | git -c core.hooksPath=/dev/null update-ref --no-deref --stdin || exit 1
+# the commands as checked, from the shell itself, with no other command to fail
+git -c core.hooksPath=/dev/null update-ref --no-deref --stdin <<EOF || exit 1
+$updates
+EOF
 """
 
 
@@ -974,7 +946,11 @@ mkdir -m 700 "$tmp" || exit 1
 echo "tmp $tmp"
 # without bitmaps, which would leave out every object the base reaches, history
 # before it included, which the shared repository does not hold
-{ echo "$tip"; sed 's/^/^/'; } | git -c pack.useBitmaps=false pack-objects -q --revs --stdout > "$tmp/push.pack" || exit 1
+not=$(sed 's/^/^/') || exit 1
+git -c pack.useBitmaps=false pack-objects -q --revs --stdout > "$tmp/push.pack" <<EOF || exit 1
+$tip
+$not
+EOF
 echo "size $(($(wc -c < "$tmp/push.pack")))"
 """
 )
@@ -1507,6 +1483,9 @@ def _host_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GIT_ATTR_NOSYSTEM="1",
+        # nothing can be below it, so git reads no ignore or attributes file there
+        XDG_CONFIG_HOME=os.devnull,
+        GIT_NO_REPLACE_OBJECTS="1",
         LC_ALL="C",
     )
     env.update(extra or {})
