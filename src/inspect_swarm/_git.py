@@ -378,6 +378,16 @@ export GIT_DISCOVERY_ACROSS_FILESYSTEM=1
 if [ "$(git -C "$probe" rev-parse --is-inside-git-dir 2>/dev/null)" = true ]; then
   refuse "lies inside a git repository's own files"
 fi
+# git stops at the nearest repository, which can itself lie inside another's own
+# files, so each directory above is asked whether it is a git directory
+d=$(cd "$probe" && pwd -P && echo x) || exit 1
+d=${d%?x}
+while [ "$d" != / ]; do
+  d=$(dirname -- "$d")
+  if git --git-dir="$d" rev-parse --git-dir > /dev/null 2>&1; then
+    refuse "lies inside a git repository's own files, at $d"
+  fi
+done
 repo=0
 if [ "$probe" = "$path" ] && { [ -e "$path/.git" ] || [ -L "$path/.git" ]; }; then
   { [ -d "$path/.git" ] && [ ! -L "$path/.git" ]; } || refuse "has a .git that is not a directory"
@@ -421,6 +431,11 @@ base=
 if [ $repo = 1 ]; then
   format=$(git --git-dir=.git rev-parse --show-object-format) || exit 1
   [ "$format" = sha1 ] || refuse "holds a repository whose object format is $format, and the git channel supports only SHA-1"
+  # git takes a missing index for an empty one; one that is there but is not a file,
+  # which some probes below would pass over, is refused
+  if [ ! -f .git/index ] && { [ -e .git/index ] || [ -L .git/index ]; }; then
+    refuse "holds a repository whose index (.git/index) is not a file git can read"
+  fi
   setting=$(unsupported)
   [ -z "$setting" ] || refuse "holds a repository that uses $setting, which the git channel does not support"
   if ! base=$(git --git-dir=.git rev-parse -q --verify 'HEAD^{commit}'); then
@@ -683,7 +698,8 @@ def _tool_target(target: GitTarget, action: str) -> GitTarget:
 # directory may hold the image's files. Then refuses with $7 when it is not empty. Then
 # sets the member's identity as author and
 # committer, `origin`'s URL, which does not exist, the standard mapping of its branches
-# to `origin/*`, and the repository's own hooks directory.
+# to `origin/*`, and the repository's own hooks directory. Prints `made` when it made
+# the directory.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
 # (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 why a
 # member's own sandbox cannot take the seed (empty when it can), $8 1 when the seed
@@ -757,6 +773,15 @@ git config remote.origin.url "$6" || exit 1
 git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
 here=$(pwd -P && echo x) || exit 1
 git config core.hooksPath "${here%?x}/.git/hooks" || exit 1
+[ -n "$existed" ] || echo made
+"""
+
+# Removes the git directory clone setup made, and the clone's directory when setup made
+# it, which leaves the directory as it was before setup.
+# $1 the clone's directory, $2 1 when setup made it (empty otherwise).
+_UNMAKE = r"""
+rm -rf -- "${1:?}/.git" || exit 1
+[ -z "$2" ] || rmdir -- "$1"
 """
 
 # Checks the clone's `branch` out at the seed, with `refs/remotes/origin/<branch>` as
@@ -785,8 +810,10 @@ git config branch."$branch".merge "refs/heads/$branch" || exit 1
 # repository's objects the clone reads where seeding found it, or None in the member's
 # own sandbox, whose directory may hold the image's files but no git repository.
 # Refuses a member's own sandbox when an attributes file of the seed mentions `filter`.
-# Raises RuntimeError naming the sandbox and the clone's directory, and ValueError when
-# `tips` lacks the hub's branch or `source` is another path.
+# When the first fetch fails, removes the git directory it made, and the clone's
+# directory if it made that. Raises RuntimeError naming the sandbox and the clone's
+# directory, and ValueError when `tips` lacks the hub's branch or `source` is another
+# path.
 async def make_clone(
     hub: Hub,
     target: GitTarget,
@@ -815,13 +842,7 @@ async def make_clone(
             _shell_path(bound.dir),
             # where seeding found the task, whatever directory the member's commands
             # start in
-            _shell_path(
-                _check_local_path(bound.sandbox, source, where)
-                or hub.task_dir
-                or source
-            )
-            if source
-            else "",
+            _shell_path(hub.task_dir or source) if source else "",
             hub.base or "",
             member,
             f"{member}@inspect-swarm.invalid",
@@ -837,8 +858,22 @@ async def make_clone(
     try:
         await fetch(hub, target, tips)
     except ToolError as ex:
+        # nothing is checked out yet, so the clone's directory can be left as it was
+        try:
+            removed = await _sh(
+                target.sandbox,
+                _UNMAKE,
+                _shell_path(bound.dir),
+                "1" if _lines(result.stdout) == ["made"] else "",
+                user=target.user,
+            )
+            left = "" if removed.success else _message(removed)
+        except Exception as cleanup:
+            left = f"{type(cleanup).__name__}: {cleanup}"
+        if left:
+            left = f" The git directory made for it is left there: {left}"
         raise RuntimeError(
-            f"{where} could not receive the hub's commits: {ex.message}"
+            f"{where} could not receive the hub's commits: {ex.message}{left}"
         ) from ex
     failure = f"{where} could not check out {hub.branch!r}"
     result = await _start_call(
@@ -921,8 +956,9 @@ have=$(printf '%s\n' "$types" | sed -n 's/^\(.*\) commit$/have \1/p') || exit 1
 # other ref as it is. Fails, changing nothing, unless it reads all the request's lines,
 # each with a whole tip. The hub's branches never move back and are never deleted, so
 # a fetch's update that runs late or twice can only move a ref to a commit the hub had.
-# Each change is made only from the value read, in one transaction. Refuses, changing
-# nothing, when a ref is symbolic, its target gone or not, or is at a commit its tip
+# Each change is made only from the value read, in one transaction, which also checks
+# that each ref already at its tip is still there; when git fails it, the refusal
+# gives git's reason. Refuses, changing nothing, when a ref is symbolic, its target gone or not, or is at a commit its tip
 # does not descend from, as when the member moved it. Whether a ref is symbolic is
 # what the plan saw: a ref the member makes symbolic after that, still at the value
 # read, is replaced by a plain ref at the new tip, which is still a forward move.
@@ -996,7 +1032,9 @@ while read -r ref tip old sym; do
   fi
   if [ "$old" = - ]; then
     updates=${updates:+$updates$nl}"create $ref $tip"
-  elif [ "$old" != "$tip" ]; then
+  elif [ "$old" = "$tip" ]; then
+    updates=${updates:+$updates$nl}"verify $ref $tip"
+  else
     if ! git merge-base --is-ancestor "$old" "$tip" 2> /dev/null; then
       echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; fetch again, and if it still fails, delete it (git update-ref -d $ref) and fetch"
       exit 3
@@ -1006,16 +1044,16 @@ while read -r ref tip old sym; do
 done <<EOF
 $plan
 EOF
-[ -n "$updates" ] || exit 0
 # the commands as checked, from the shell itself, with no other command to fail; a ref
-# that moved since the plan read it, as an earlier fetch still running can move one,
-# fails the whole transaction
-if ! git -c core.hooksPath=/dev/null update-ref --no-deref --stdin <<EOF
+# that changed since the plan read it, as an earlier fetch still running can move one,
+# fails the transaction
+if ! errors=$(git -c core.hooksPath=/dev/null update-ref --no-deref --stdin 2>&1 > /dev/null <<EOF
 $updates
 EOF
-then
-  # after git's own error, as the line the tool reports
-  echo "this clone's origin refs changed while the fetch ran, or git could not update them, so the fetch moved none of them; fetch again" >&2
+); then
+  # git's reason, on the one line the tool reports
+  reason=$(printf '%s\n' "$errors" | sed 's/^fatal: //' | tr -s '\n' ' ')
+  echo "git could not update this clone's origin refs: ${reason% }; if one changed while the fetch ran, fetch again" >&2
   exit 3
 fi
 """
@@ -1313,12 +1351,9 @@ async def _push_pack(target: GitTarget, tip: str, held: Sequence[str]) -> bytes:
 # fails, and when an entry the result deletes is still there or cannot be inspected
 # (git does not fail when it cannot remove a file); a directory is left there only
 # where the result has one. Every file and directory it creates is created without
-# group or other write permission. Works from inside `path` once it has entered it, so
-# a name moved after that cannot send the write elsewhere, and refuses a `path` that
-# is not then the directory checked. The pack of the trees' objects comes on stdin.
+# group or other write permission. The pack of the trees' objects comes on stdin.
 # $1 the temporary directory's name, $2 path, $3 the seed's tree, $4 the result's tree,
-# $5 1 when `path`'s repository holds the base, whose objects the git directory borrows,
-# $6 the physical path `path` must have (empty for no check).
+# $5 1 when `path`'s repository holds the base, whose objects the git directory borrows.
 _FINAL = (
     _SCRATCH_ROOT
     + r"""
@@ -1337,20 +1372,15 @@ git config core.bare false || exit 1
 mkdir -p "$GIT_DIR/info" || exit 1
 # every file as committed: no line-ending, encoding or ident conversion
 echo '* -text -eol -crlf -ident -working-tree-encoding' > "$GIT_DIR/info/attributes" || exit 1
-mkdir -p "$path" || exit 1
-cd "$path" || exit 1
-if [ -n "$6" ]; then
-  here=$(pwd -P && echo x) || exit 1
-  [ "${here%?x}" = "$6" ] \
-    || { printf '%s\n' "no longer leads to the directory checked inside the sample's directory"; exit 3; }
-fi
 if [ "$5" = 1 ]; then
-  (cd .git/objects && pwd -P) > "$GIT_DIR/objects/info/alternates" || exit 1
+  (cd "$path/.git/objects" && pwd -P) > "$GIT_DIR/objects/info/alternates" || exit 1
 fi
 git index-pack --stdin --fix-thin > /dev/null || exit 1
+mkdir -p "$path" || exit 1
 git read-tree "$seed" || exit 1
-git --work-tree=. read-tree --reset -u "$seed" "$result" || exit 1
+git --work-tree="$path" read-tree --reset -u "$seed" "$result" || exit 1
 git diff-tree -r -z --name-only --no-renames --diff-filter=D "$seed" "$result" > "$tmp/deleted" || exit 1
+cd "$path" || exit 1
 xargs -0 sh -c "$GONE" sh < "$tmp/deleted" || exit 1
 """
 )
@@ -1411,25 +1441,9 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
     name = _scratch_name()
     deadline = anyio.current_time() + timeout
     with anyio.CancelScope(shield=True):
-        # the path may have changed since the seed: checked within the deadline, and
-        # in the local sandbox the write goes to the directory checked
         try:
             with anyio.fail_after(timeout):
-                checked = await anyio.to_thread.run_sync(
-                    _check_local_path,
-                    hub.sandbox,
-                    hub.path,
-                    where,
-                    abandon_on_cancel=True,
-                )
-        except TimeoutError as ex:
-            raise RuntimeError(
-                f"{where} did not finish within {timeout:g} seconds."
-            ) from ex
-        destination = checked or hub.path
-        try:
-            with anyio.fail_after(deadline - anyio.current_time()):
-                await _final_write(hub, result, name, destination, checked or "")
+                await _final_write(hub, result, name)
             # a provider can finish a command it was asked to cancel and report success
             if anyio.current_time() >= deadline:
                 raise TimeoutError()
@@ -1447,15 +1461,12 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
                     None,
                     name,
                     within=left,
-                    outside=_shell_path(destination),
+                    outside=_shell_path(hub.path),
                     default=True,
                 )
 
 
-# `checked`, when not empty, is the physical path the write must find at `destination`
-async def _final_write(
-    hub: Hub, result: str, name: str, destination: str, checked: str
-) -> None:
+async def _final_write(hub: Hub, result: str, name: str) -> None:
     seed_tree, result_tree = (
         (
             await _host_git(
@@ -1489,11 +1500,10 @@ async def _final_write(
         hub.sandbox,
         _FINAL,
         name,
-        _shell_path(destination),
+        _shell_path(hub.path),
         seed_tree,
         result_tree,
         "1" if hub.base else "0",
-        checked,
         env={"GONE": _GONE},
         input=pack,
         timeout=_remaining(),
