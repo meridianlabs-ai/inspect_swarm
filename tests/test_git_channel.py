@@ -405,6 +405,23 @@ async def test_seeding_refuses_a_mount_inside_a_repository(
         subprocess.run(["umount", str(inner)], check=True)
 
 
+@pytest.mark.skipif(
+    os.geteuid() != 0, reason="needs root to give a directory another owner"
+)
+async def test_a_clone_directory_another_user_owns_is_refused_and_left_as_it_was(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    # a directory the member can write in, which another user owns
+    work = root(sandbox) / "scratch" / "alice" / "work"
+    work.mkdir(parents=True)
+    work.chmod(0o777)
+    os.chown(work, 12345, 12345)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="belongs to another user"):
+            await clone(hub, sandbox, "alice")
+        assert list(work.iterdir()) == []
+
+
 @pytest.mark.skipif(os.geteuid() != 0, reason="needs root to mount a file system")
 async def test_a_push_finds_a_branch_by_its_exact_name_on_a_mount_inside_that_ignores_case(
     sandbox: LocalSandboxEnvironment, hub: Hub
@@ -585,6 +602,7 @@ async def test_temporary_files_stay_outside_path_when_tmpdir_lies_inside_it(
         ("sha256", "task", "object format is sha256"),
         ("sha256_unborn", "task", "object format is sha256"),
         ("bad_head", "task", "HEAD names no commit"),
+        ("head_elsewhere", "task", "HEAD names no commit"),
         ("line_break", "task\n", "a path with a line break"),
         ("absent", "new\nline", "a path with a line break"),
     ],
@@ -595,10 +613,13 @@ async def test_paths_that_cannot_seed_the_hub_are_refused(
     task = root(sandbox) / "task"
     if setup == "file":
         task.write_text("not a directory\n")
-    elif setup in ("repo", "large", "bad_head"):
+    elif setup in ("repo", "large", "bad_head", "head_elsewhere"):
         make_task(sandbox)
         if setup == "bad_head":
             (task / ".git" / "refs" / "heads" / "main").write_text("1" * 40 + "\n")
+        elif setup == "head_elsewhere":
+            # a missing ref that is not a branch, in a repository with history
+            (task / ".git" / "HEAD").write_text("ref: refs/tags/missing\n")
     elif setup == "line_break":
         (root(sandbox) / path).mkdir()
     elif setup == "dotgit_file":
@@ -774,11 +795,20 @@ async def test_a_host_failure_while_seeding_names_the_path(
         await seed_hub(sandbox, "task", "main")
 
 
+@pytest.mark.parametrize("kind", ["missing", "none_usable"])
 async def test_a_host_that_cannot_make_the_hubs_directory_names_the_path(
-    sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+    sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     make_task(sandbox)
-    monkeypatch.setattr(tempfile, "tempdir", str(root(sandbox) / "missing"))
+    if kind == "missing":
+        monkeypatch.setattr(tempfile, "tempdir", str(root(sandbox) / "missing"))
+    else:
+        # the host has no temporary directory it can use, as tempfile reports it
+
+        def none_usable() -> str:
+            raise FileNotFoundError("No usable temporary directory found")
+
+        monkeypatch.setattr(tempfile, "gettempdir", none_usable)
     with pytest.raises(
         RuntimeError,
         match="'task' in the default sandbox: the host could not make a directory for the hub: FileNotFoundError",
@@ -1131,6 +1161,13 @@ async def test_fetches_run_no_hook_of_the_clone(
             ],
             "worktree-scoped configuration",
         ),
+        (
+            [
+                ["config", "remote.elsewhere.url", "/nonexistent"],
+                ["config", "remote.elsewhere.partialCloneFilter", "blob:none"],
+            ],
+            "a partial clone",
+        ),
         ([["config", "includeIf.onbranch:main.path", "x"]], "conditional includes"),
         ([["config", "core.fsmonitor", "true"]], "a file system monitor"),
     ],
@@ -1142,8 +1179,40 @@ async def test_task_repositories_with_git_settings_the_channel_does_not_support_
     task = root(sandbox) / "task"
     for args in setup:
         git(task, *args)
+    objects = snapshot(task / ".git" / "objects")
     with pytest.raises(RuntimeError, match=f"'task'.* uses {named}"):
         await seed_hub(sandbox, "task", "main")
+    assert snapshot(task / ".git" / "objects") == objects
+
+
+async def test_a_clone_where_git_cannot_make_symbolic_links_is_refused_when_the_seed_has_them(
+    sandbox: LocalSandboxEnvironment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_task(sandbox)
+    task = root(sandbox) / "task"
+    (task / "link").symlink_to("a")
+    commit(task, {})
+    hub = await seed_hub(sandbox, "task", "main")
+    try:
+        # a git that finds, as on a file system without them, that the new
+        # repository's directory cannot hold symbolic links
+        real = shutil.which("git")
+        bin = tmp_path / "bin"
+        bin.mkdir()
+        (bin / "git").write_text(
+            f'#!/bin/sh\nif [ "$1" = init ]; then\n  {real} "$@" || exit\n  for d; do :; done\n'
+            f'  exec {real} --git-dir="$d/.git" config core.symlinks false\nfi\nexec {real} "$@"\n'
+        )
+        (bin / "git").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+        with pytest.raises(
+            RuntimeError, match="cannot hold symbolic links, which the seed has"
+        ):
+            await clone(hub, sandbox, "alice")
+        monkeypatch.undo()
+        assert not (root(sandbox) / "scratch" / "alice" / "work").exists()
+    finally:
+        hub.close()
 
 
 async def test_a_clone_whose_checkout_git_warns_about_is_refused(
@@ -1229,11 +1298,12 @@ async def test_a_clone_whose_source_lacks_objects_of_the_base_is_refused(
 async def test_a_shared_clone_whose_source_lacks_the_base_leaves_the_directory_as_it_was(
     sandbox: LocalSandboxEnvironment, hub: Hub, existed: bool
 ) -> None:
-    # a repository with none of the task's history
-    other = root(sandbox) / "other"
-    other.mkdir()
-    git(other, "init", "-q")
-    commit(other, {"z": "z\n"})
+    # the task's directory, since seeding, a repository with none of its history
+    task = root(sandbox) / "task"
+    task.rename(root(sandbox) / "seeded")
+    task.mkdir()
+    git(task, "init", "-q")
+    commit(task, {"z": "z\n"})
     work = root(sandbox) / "scratch" / "alice" / "work"
     if existed:
         work.mkdir(parents=True)
@@ -1243,7 +1313,7 @@ async def test_a_shared_clone_whose_source_lacks_the_base_leaves_the_directory_a
             await make_clone(
                 hub,
                 target,
-                source="other",
+                source="task",
                 member="alice",
                 tips=hub.initial_tips(),
                 sandbox_name="default",
@@ -1297,14 +1367,23 @@ async def test_transfers_run_git_only_in_the_clones_own_repository(
     assert git(other, "for-each-ref") == refs
 
 
+@pytest.mark.parametrize("setting", ["promisor", "filter", "disabled"])
 async def test_transfers_refuse_a_clone_the_member_made_a_partial_clone(
-    sandbox: LocalSandboxEnvironment, hub: Hub
+    sandbox: LocalSandboxEnvironment, hub: Hub, setting: str
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
-    # the settings a filtered fetch from another repository writes
+    # a remote that git fetches missing objects from, as a filtered fetch sets one up,
+    # or one whose promisor setting is turned off, which git does not
     git(work, "config", "remote.elsewhere.url", str(root(sandbox) / "elsewhere"))
-    git(work, "config", "remote.elsewhere.promisor", "true")
+    if setting == "filter":
+        git(work, "config", "remote.elsewhere.partialCloneFilter", "blob:none")
+    else:
+        git(work, "config", "remote.elsewhere.promisor", str(setting == "promisor"))
+    if setting == "disabled":
+        await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
+        assert git(work, "rev-parse", "origin/peer") == hub.seed
+        return
     refs = git(work, "for-each-ref")
     with pytest.raises(ToolError, match="this clone is a partial clone"):
         await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
@@ -1343,6 +1422,39 @@ async def test_a_clone_whose_directory_ends_in_a_line_break_runs_git_only_there(
     assert not (other / "a").exists()
 
 
+async def test_the_channels_git_writes_no_trace_the_sandbox_asks_for(
+    sandbox: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_task(sandbox)
+    task = root(sandbox) / "task"
+    (task / "a").write_text("changed\n")
+    trace = task / "trace.json"
+
+    # tracing the sandbox's commands inherit, to standard error and into the task
+    def traced(env: pytest.MonkeyPatch) -> None:
+        for name in ("GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_SETUP"):
+            env.setenv(name, "1")
+        env.setenv("GIT_TRACE2_EVENT", str(trace))
+
+    with monkeypatch.context() as env:
+        traced(env)
+        hub = await seed_hub(sandbox, "task", "main")
+    try:
+        with monkeypatch.context() as env:
+            traced(env)
+            alice = await clone(hub, sandbox, "alice")
+        result = commit(root(sandbox) / alice.dir, {"new": "new\n"})
+        with monkeypatch.context() as env:
+            traced(env)
+            await receive_push(hub, alice, None, hub.initial_tips())
+            await fetch(hub, alice, {"main": result})
+            await final_write(hub, result, timeout=60)
+        assert (task / "new").read_text() == "new\n"
+    finally:
+        hub.close()
+    assert not trace.exists()
+
+
 async def test_a_clone_is_checked_out_whatever_work_tree_setting_it_inherits(
     sandbox: LocalSandboxEnvironment, hub: Hub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1356,9 +1468,20 @@ async def test_a_clone_is_checked_out_whatever_work_tree_setting_it_inherits(
     assert git(work, "status", "--porcelain") == ""
 
 
+@pytest.mark.parametrize("kind", ["local", "other"])
 async def test_a_clone_is_made_in_the_sample_directory_whatever_the_callers_working_directory(
-    sandbox: LocalSandboxEnvironment, hub: Hub
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
 ) -> None:
+    if kind == "other":
+        # a sandbox other than the local one, where the clone's directory is the
+        # member's to place, and its source is where seeding found the task
+        def other(sandbox: SandboxEnvironment) -> bool:
+            return False
+
+        monkeypatch.setattr(git_channel, "_is_local", other)
     proxy = SandboxEnvironmentProxy(sandbox)
     elsewhere = root(sandbox) / "elsewhere"
     elsewhere.mkdir()
@@ -1379,9 +1502,34 @@ async def test_a_clone_is_made_in_the_sample_directory_whatever_the_callers_work
     finally:
         sandbox_default_context_var.reset(default)
         sandbox_environments_context_var.reset(environments)
-    work = root(sandbox) / "scratch" / "alice" / "work"
+    if kind == "local":
+        work = root(sandbox) / "scratch" / "alice" / "work"
+        assert list(elsewhere.iterdir()) == []
+    else:
+        work = elsewhere / "scratch" / "alice" / "work"
+        alternates = work / ".git" / "objects" / "info" / "alternates"
+        assert (
+            alternates.read_text()
+            == f"{(root(sandbox) / 'task').resolve()}/.git/objects\n"
+        )
     assert git(work, "rev-parse", "HEAD", "origin/peer").split() == [hub.seed] * 2
-    assert list(elsewhere.iterdir()) == []
+
+
+async def test_a_shared_clone_reads_only_the_task_directory(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    with pytest.raises(
+        ValueError, match="reads the task's directory 'task', not 'other'"
+    ):
+        await make_clone(
+            hub,
+            GitTarget(sandbox, "scratch/alice/work"),
+            source="other",
+            member="alice",
+            tips=hub.initial_tips(),
+            sandbox_name="default",
+        )
+    assert not (root(sandbox) / "scratch").exists()
 
 
 async def test_a_clone_outside_the_local_sample_directory_is_refused(
@@ -1623,6 +1771,40 @@ async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
         assert git(work, "symbolic-ref", "refs/remotes/origin/main") == (
             f"refs/heads/{target}"
         )
+
+
+async def test_a_fetch_whose_refs_moved_since_its_plan_moves_none_and_says_to_fetch_again(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    alice_dir = root(sandbox) / alice.dir
+    first = commit(alice_dir, {"a": "1\n"})
+    second = commit(alice_dir, {"a": "2\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    bob = await clone(hub, sandbox, "bob")
+    work = root(sandbox) / bob.dir
+    # origin/main moves forward, to a commit the fetch has just brought, after the
+    # plan read it at the seed, as an earlier fetch still running can move it
+    real = shutil.which("git")
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "git").write_text(
+        f'#!/bin/sh\ncase "$*" in *"update-ref --no-deref --stdin"*)\n'
+        f"  {real} update-ref refs/remotes/origin/main {first} || exit 1 ;;\nesac\n"
+        f'exec {real} "$@"\n'
+    )
+    (bin / "git").chmod(0o755)
+    with monkeypatch.context() as env:
+        env.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+        with pytest.raises(ToolError, match="changed while the fetch ran.*fetch again"):
+            await fetch(hub, bob, {"main": second, "peer": second})
+    assert git(work, "rev-parse", "origin/main") == first
+    assert "origin/peer" not in git(work, "branch", "-r")
+    await fetch(hub, bob, {"main": second, "peer": second})
+    assert git(work, "rev-parse", "origin/main", "origin/peer").split() == [second] * 2
 
 
 class _Truncated(LocalSandboxEnvironment):
@@ -1901,8 +2083,9 @@ async def test_transfers_leave_out_history_both_sides_hold_after_the_tips_move(
     assert sandbox.sent and max(sandbox.sent) < 5_000
 
 
+@pytest.mark.parametrize("marker", ["plain", "uppercase"])
 async def test_a_fetch_refuses_a_clone_whose_history_is_shallow_after_the_base(
-    sandbox: LocalSandboxEnvironment, hub: Hub
+    sandbox: LocalSandboxEnvironment, hub: Hub, marker: str
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     alice_dir = root(sandbox) / alice.dir
@@ -1913,6 +2096,11 @@ async def test_a_fetch_refuses_a_clone_whose_history_is_shallow_after_the_base(
     work = root(sandbox) / target.dir
     # the clone holds the tip, but not the commit before it
     git(work, "fetch", "-q", "--depth=1", f"file://{alice_dir}", "main:peek")
+    if marker == "uppercase":
+        # a mark git reads as the same commit
+        shallow = work / ".git" / "shallow"
+        shallow.write_text(shallow.read_text().upper())
+        assert git(work, "rev-list", "--count", "peek") == "1"
     with pytest.raises(ToolError, match="shallow after the shared repository"):
         await fetch(hub, target, tips)
     assert git(work, "rev-parse", "origin/main") == hub.seed
@@ -2443,6 +2631,33 @@ async def test_the_final_write_refuses_a_change_of_letter_case_alone(
         await final_write(hub, result, timeout=60)
     assert (root(sandbox) / "task" / "a").read_text() == "a\n"
     assert "A" not in os.listdir(root(sandbox) / "task")
+
+
+async def test_the_final_write_refuses_a_path_moved_outside_the_sample_after_its_check(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    result = commit(root(sandbox) / alice.dir, {"new": "new\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    task = root(sandbox) / "task"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    compare = git_channel._check_case_renames
+
+    # the task's name made a link outside the sample once the path has been checked
+    async def moved(*args: Any) -> None:
+        await compare(*args)
+        task.rename(root(sandbox) / "moved")
+        task.symlink_to(outside)
+
+    monkeypatch.setattr(git_channel, "_check_case_renames", moved)
+    with pytest.raises(RuntimeError, match="no longer leads to the directory checked"):
+        await final_write(hub, result, timeout=60)
+    assert list(outside.iterdir()) == []
+    assert not (root(sandbox) / "moved" / "new").exists()
 
 
 @pytest.mark.parametrize("kind", ["compare", "path"])
