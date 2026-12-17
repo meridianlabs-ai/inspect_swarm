@@ -455,9 +455,9 @@ class SwarmNode(Limit):
     # with `hold`, the sample's limit of the node's kind, which the node watches
     watched: _TokenLimit | _CostLimit | None = None
 
-    # The sample-limit watch: checked on every check of the sample's node, later in the
-    # same tree walk and with the same `raise_for_equal`, it asks that node for its
-    # current error and holds it. It raises no limit error itself; a metering error of
+    # The sample-limit watch: when a model-call check reaches the swarm meter, it asks
+    # the sample's node for its current error with the same `raise_for_equal` and
+    # holds any error it returns. It raises no limit error itself; a metering error of
     # the sample's token formula propagates, as from that node's own check.
     def _watch(self, raise_for_equal: bool) -> None:
         assert self.watched is not None and self.hold is not None
