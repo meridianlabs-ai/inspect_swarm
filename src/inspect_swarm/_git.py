@@ -155,7 +155,11 @@ async def check_host_git() -> None:
         )
     if shutil.which("git") is None:
         raise RuntimeError("git channel: git is not installed on the swarm's host.")
-    _check_version((await _host_git(None, "--version")).decode(), "on the swarm's host")
+    version = await _start_call(
+        _host_git(None, "--version"),
+        "git channel: could not run git on the swarm's host",
+    )
+    _check_version(version.decode(), "on the swarm's host")
 
 
 # Refuses a sandbox the channel uses that has no git, or one older than the minimum.
@@ -250,20 +254,30 @@ unreadable_git() {
 }
 """
 
+# A shell function: succeeds when the repository is a partial clone, whose git can
+# fetch missing objects from another repository.
+_PARTIAL_CLONE = r"""
+partial_clone() {
+  git config --get-all extensions.partialClone > /dev/null \
+    || git config --name-only --get-regexp '^remote\..*\.promisor$' > /dev/null
+}
+"""
+
 # A shell function for the seed's script, run in the task repository's working tree:
 # prints the first git setting in effect there that the channel does not support, or
 # nothing. The channel stages as a plain repository does, so a task repository that
 # changes how git stages or reads its objects is refused at the start rather than
 # reproduced.
-_UNSUPPORTED = r"""
+_UNSUPPORTED = (
+    _PARTIAL_CLONE
+    + r"""
 unsupported() {
   git rev-parse --absolute-git-dir > /dev/null || { echo "a git directory git cannot read"; return 0; }
   if [ "$(git config --type=bool core.sparseCheckout)" = true ] || [ "$(git config --type=bool index.sparse)" = true ]; then
     echo "a sparse checkout or sparse index (core.sparseCheckout or index.sparse)"
   elif git config --get-all core.worktree > /dev/null; then
     echo "a working tree elsewhere (core.worktree)"
-  elif git config --get-all extensions.partialClone > /dev/null \
-    || git config --name-only --get-regexp '^remote\..*\.promisor$' > /dev/null; then
+  elif partial_clone; then
     echo "a partial clone (extensions.partialClone or remote.<name>.promisor)"
   elif [ -n "$(git for-each-ref --count=1 --format='%(refname)' refs/replace/)" ]; then
     echo "replacement objects (refs/replace/)"
@@ -273,14 +287,20 @@ unsupported() {
     echo "conditional includes (includeIf)"
   elif git config --get-all core.fsmonitor > /dev/null; then
     echo "a file system monitor (core.fsmonitor)"
-  # the index is read only once no file system monitor can run
-  elif [ "$(git config --type=bool core.splitIndex)" = true ] || [ -n "$(git rev-parse --shared-index-path)" ]; then
+  # the index is read only once no file system monitor can run; with core.splitIndex
+  # true git names the shared index an index split on disk uses, and one of zeros for
+  # an index it would split only on its next write
+  elif [ "$(git config --type=bool core.splitIndex)" = true ] \
+    || case $(git -c core.splitIndex=true rev-parse --shared-index-path) in
+      "" | *sharedindex.0000000000000000000000000000000000000000) false ;;
+    esac; then
     echo "a split index (core.splitIndex, or an index split with update-index --split-index)"
   elif git ls-files -t | grep -q '^S '; then
     echo "skip-worktree entries in the index (update-index --skip-worktree)"
   fi
 }
 """
+)
 
 # The start of every script the channel runs in a sandbox: clears the git environment
 # variables that choose a repository, its objects, its index or the file git config
@@ -292,7 +312,7 @@ unsupported() {
 # /dev/null too); and fixes the locale, so that git's
 # messages, which some scripts read, and letter case are the same in every sandbox.
 _PROLOGUE = r"""
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+unset GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SHALLOW_FILE \
   GIT_REPLACE_REF_BASE GIT_QUARANTINE_PATH GIT_PREFIX \
   GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG \
@@ -480,7 +500,15 @@ _SEED_MESSAGE = "Seed the swarm's shared repository from the task's working tree
 # seed it or git on the host fails.
 async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
     where = f"git channel: {path!r} in the default sandbox"
-    _check_local_path(sandbox, path, where)
+    task = _check_local_path(sandbox, path, where)
+    if task is not None:
+        # in the local sandbox the hub's files must not be among those it seeds from,
+        # checked before the hub's directory is made, which would change the task's
+        temp = os.path.realpath(tempfile.gettempdir())
+        if temp == task or _inside(temp, task):
+            raise RuntimeError(
+                f"{where}: the host's temporary directory {temp!r} lies inside it; set TMPDIR to a directory outside it."
+            )
     try:
         root = Path(tempfile.mkdtemp(prefix="inspect-swarm-hub-"))
     except OSError as ex:
@@ -488,17 +516,6 @@ async def seed_hub(sandbox: SandboxEnvironment, path: str, branch: str) -> Hub:
             f"{where}: the host could not make a directory for the hub: {type(ex).__name__}: {ex}"
         ) from ex
     try:
-        if _is_local(sandbox):
-            # in the local sandbox the hub's files must not be among those it seeds from
-            task = os.path.realpath(
-                os.path.join(
-                    sandbox.as_type(LocalSandboxEnvironment).directory.name, path
-                )
-            )
-            if _inside(os.path.realpath(root), task):
-                raise RuntimeError(
-                    f"{where}: the host's temporary directory {str(root)!r} lies inside it; set TMPDIR to a directory outside it."
-                )
         await _host_git(
             None,
             "init",
@@ -708,7 +725,8 @@ for who in user author committer; do
 done
 git config remote.origin.url "$6" || exit 1
 git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || exit 1
-git config core.hooksPath "$(pwd -P)/.git/hooks" || exit 1
+here=$(pwd -P && echo x) || exit 1
+git config core.hooksPath "${here%?x}/.git/hooks" || exit 1
 """
 
 # Checks the clone's `branch` out at the seed, with `refs/remotes/origin/<branch>` as
@@ -716,7 +734,8 @@ git config core.hooksPath "$(pwd -P)/.git/hooks" || exit 1
 # file already there. The clone's configuration names no
 # filter, so a file such as a Git LFS pointer is written as committed. Fails when git
 # reports an error or warning, which it does without failing when it cannot remove a
-# file.
+# file: any warning, such as one for a pattern git ignores in a committed
+# `.gitattributes` file, which the task must fix.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
@@ -868,20 +887,25 @@ git rev-list --objects "$@" ${base:+--not "$base"} -- > /dev/null || exit 1
 shallow=$(git rev-parse --git-path shallow) || exit 1
 if [ -s "$shallow" ]; then
   after=$(git rev-list "$@" ${base:+--not "$base"} --) || exit 1
-  printf '%s\n' "$after" | grep -qxF -f "$shallow"
-  case $? in
-    0) echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"; exit 3 ;;
-    1) ;;
-    *) exit 1 ;;
-  esac
+  marked=$(printf '%s\n' "$after" | grep -xF -f "$shallow")
+  [ $? -le 1 ] || exit 1
+  # a marked commit with parents, which the commit's own object names, hides them;
+  # a marked root commit hides nothing
+  for c in $marked; do
+    raw=$(git cat-file commit "$c") || exit 1
+    second=$(printf '%s\n' "$raw" | sed -n 2p) || exit 1
+    case $second in
+      "parent "*) echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"; exit 3 ;;
+    esac
+  done
 fi
 current=$(git for-each-ref --format='h %(refname) %(objectname) %(symref)' refs/remotes/origin/) || exit 1
 # symbolic refs whose target is gone, which git does not list; such a ref is a loose
-# file, never a packed ref
+# file, never a packed ref, and git reads any that starts with `ref:` as one
 loose=$(git rev-parse --git-path refs/remotes/origin) || exit 1
 dangling= links=
 if [ -d "$loose" ]; then
-  dangling=$(cd "$loose" && grep -rl '^ref: ' .)
+  dangling=$(cd "$loose" && grep -rl '^ref:' .)
   [ $? -le 1 ] || exit 1
   # git can store a symbolic ref as a symbolic link
   links=$(cd "$loose" && find . -type l) || exit 1
@@ -1018,9 +1042,12 @@ if [ -z "$branch" ]; then
     *) echo "no branch is checked out in the clone; name the branch to push"; exit 3 ;;
   esac
 fi
-# the branch's own ref, never another that git's revision rules would also accept
-ref=$(git show-ref --verify -s "refs/heads/$branch" 2>/dev/null) \
-  && tip=$(git rev-parse -q --verify "$ref^{commit}") \
+# the branch's own ref, never another that git's revision rules would also accept, by
+# its name as stored, which a file system that ignores letter case would not match
+refs=$(git for-each-ref --format='%(objectname) %(refname)' "refs/heads/$branch") || exit 1
+ref=$(printf '%s\n' "$refs" | want="refs/heads/$branch" awk '$2 == ENVIRON["want"] { print $1 }') \
+  || exit 1
+[ -n "$ref" ] && tip=$(git rev-parse -q --verify "$ref^{commit}") \
   || { echo "the clone has no branch named $branch"; exit 3; }
 echo "branch $branch"
 echo "tip $tip"
@@ -1312,13 +1339,25 @@ async def final_write(hub: Hub, result: str, timeout: float) -> None:
     if result == hub.seed:
         return
     where = f"git channel: the final write into {hub.path!r} in the default sandbox"
-    # the path may have changed since the seed
-    _check_local_path(hub.sandbox, hub.path, where)
     name = _scratch_name()
     deadline = anyio.current_time() + timeout
     with anyio.CancelScope(shield=True):
+        # the path may have changed since the seed: checked within the deadline
         try:
             with anyio.fail_after(timeout):
+                await anyio.to_thread.run_sync(
+                    _check_local_path,
+                    hub.sandbox,
+                    hub.path,
+                    where,
+                    abandon_on_cancel=True,
+                )
+        except TimeoutError as ex:
+            raise RuntimeError(
+                f"{where} did not finish within {timeout:g} seconds."
+            ) from ex
+        try:
+            with anyio.fail_after(deadline - anyio.current_time()):
                 await _final_write(hub, result, name)
             # a provider can finish a command it was asked to cancel and report success
             if anyio.current_time() >= deadline:
@@ -1486,16 +1525,28 @@ async def _default_sh(
 
 
 # The start of every script run in a clone: refuses a clone with no git directory of
-# its own, and points git at that one, so that git never looks for a repository above
-# the clone's directory.
-_OWN_GIT = r"""
+# its own, and points git at that one and its working tree at the clone's directory, so
+# that git never looks for a repository above the clone's directory. x ends the
+# directory's name, so that a name ending in a line break is kept whole. Then refuses a
+# partial clone, whose git would fetch the objects the channel asks about from
+# elsewhere.
+_OWN_GIT = (
+    _PARTIAL_CLONE
+    + r"""
 if [ ! -d .git ] || [ -L .git ]; then
   printf '%s\n' "this clone has no .git directory of its own, so the channel will not run git there"
   exit 3
 fi
-GIT_DIR=$(pwd -P)/.git || exit 1
-export GIT_DIR
+here=$(pwd -P && echo x) || exit 1
+here=${here%?x}
+GIT_DIR=$here/.git GIT_WORK_TREE=$here
+export GIT_DIR GIT_WORK_TREE
+if partial_clone; then
+  printf '%s\n' "this clone is a partial clone (extensions.partialClone or remote.<name>.promisor), whose git can fetch objects from elsewhere, so the channel will not run git there; remove those settings"
+  exit 3
+fi
 """
+)
 
 
 # a script run in a member's clone during its tool call, any failure a ToolError
