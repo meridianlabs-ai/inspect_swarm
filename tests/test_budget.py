@@ -6,6 +6,7 @@ import weakref
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -253,8 +254,15 @@ def _nested_working_limit(limit: float, seconds: float) -> Solver:
     return solve
 
 
-def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
-    # the sample's monitor polls only the root node, so a nested working limit never fires
+# inspect_ai#7268 (0.3.298) enforces a nested working limit; before it, the sample's
+# monitor polled only the root node, so one never fired. The older branch goes when the
+# inspect-ai floor reaches 0.3.298.
+_NESTED_WORKING_LIMIT_ENFORCED = tuple(
+    int(part) for part in version("inspect-ai").split(".")[:3]
+) >= (0, 3, 298)
+
+
+def test_pinned_nested_working_limit(tmp_path: Path) -> None:
     [log] = eval(
         Task(dataset=[Sample(input="x")], solver=_nested_working_limit(0.2, 1.5)),
         model="mockllm/model",
@@ -265,7 +273,9 @@ def test_pinned_nested_working_limit_is_not_enforced(tmp_path: Path) -> None:
     assert log.samples is not None
     sample = log.samples[0]
     assert sample.limit is None
-    assert sample.metadata["error"] is None
+    assert sample.metadata["error"] == (
+        "working" if _NESTED_WORKING_LIMIT_ENFORCED else None
+    )
 
 
 @pytest.mark.anyio

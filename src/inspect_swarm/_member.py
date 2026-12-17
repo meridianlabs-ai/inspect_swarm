@@ -998,7 +998,7 @@ def _check_sandbox(sandbox: str | None, visible: Sequence[str]) -> None:
 def _limit_kind(limit: Limit) -> str:
     if isinstance(limit, _WorkingLimit):
         raise ValueError(
-            "member(): a working limit cannot be a member limit, because Inspect enforces working limits only for the whole sample. Use a time limit."
+            "member(): a working limit cannot be a member limit, because Inspect measures every working limit against the whole sample's waiting time, which collapses when members wait on each other's model connections. Use a time limit."
         )
     for kind, cls in _LIMIT_KINDS.items():
         if isinstance(limit, cls):

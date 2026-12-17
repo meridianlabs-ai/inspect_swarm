@@ -32,7 +32,7 @@ Code references are to inspect_ai at `aa20052a`, the commit swarm.md cites, and 
 
 swarm.md settled the principles: a swarm-wide cap set the same way as a single agent's limit, caps as soft stopping rules, a realized-cost ledger for comparisons, an orderly stop with room for the final answer. It left the mechanics open, and checking them against the code turned up behaviour the high-level design did not account for:
 
-- **Working limits behave unlike token and cost.** A nested `working_limit()` is never checked, and the sample's working time collapses when members wait on each other's model connections.
+- **Working limits behave unlike token and cost.** Before inspect-ai 0.3.298 a nested `working_limit()` was never checked, and every working limit, nested ones included since inspect_ai#7268, subtracts the sample's waiting time, which collapses when members wait on each other's model connections.
 - **A cap's error does not always reach the member wrapper.** Background work ends alone on it when its owner contains it, and agent code can catch it, so the swarm's stop cannot wait for the wrapper to see it ([Stopping](#stopping), Triggers).
 - **Cancelling members to stop them loses their in-flight usage.** A cancelled call records nothing, so the ledger can only mark it unknown.
 - **Per-member attribution from model events missed native compaction** before inspect-ai 0.3.296 (inspect_ai#6939), and the ledger still cannot prove that no native compaction went unobserved.
@@ -587,7 +587,7 @@ In every arm, analysis uses realized cost from the ledger and the sample, not th
 All runtime tests use mockllm with scripted outputs, usage and `ModelCost` set through `set_model_info()`. They need no network or Docker and run on asyncio and trio. They go in `tests/test_budget.py` (nodes, derivation, ledger) and `tests/test_swarm_limits.py` (controller behaviour through `swarm()`).
 
 - **Pinned inspect_ai behaviour** (each spike above, as a test, so a change upstream fails here):
-  - nested `working_limit` is not enforced;
+  - nested `working_limit` is enforced from inspect-ai 0.3.298 (inspect_ai#7268) and not before;
   - `turn_limit(N)` makes N generations;
   - a call that trips a token limit is charged to cost nodes too (inspect_ai#6349, 0.3.288), and a child call that exhausts its token limit and crosses an enclosing `cost_limit()` raises one error holding both, the cost limit first;
   - an unpriced model is refused under a swarm cost node with a limit;
@@ -673,7 +673,7 @@ In M2 the communication deep dive's bus is closed from step 0 of `stop()` (M2-6)
 
 Adjacent problems noticed and left out, for Ransom to file if wanted:
 
-- **Nested `working_limit()` is never enforced** (inspect_ai). Only the sample's root node is polled (`_limit.py:912-947`), so `run(agent, limits=[working_limit(t)])` silently does nothing.
+- **Nested `working_limit()` was never enforced** (inspect_ai), fixed in 0.3.298 by inspect_ai#7268: the sample's monitor now checks each scoped working limit and cancels only its scope. Before it, only the sample's root node was polled, so `run(agent, limits=[working_limit(t)])` silently did nothing. Member working limits stay refused, because a scoped limit subtracts the sample's waiting time too.
 - **Sample working time under concurrency** (inspect_ai). Waiting counts whenever any task waits, so concurrent agents queueing for connections drive working time towards zero. This affects deepagent's background subagents as well as swarms.
 - **Native compaction events** (inspect_ai), shipped in 0.3.296 by inspect_ai#6939: `Model.compact()` now records a model event per attempt, completed with its usage, error or cancellation. The ledger still treats every run whose swarm generated with a native-compaction provider as incomplete; judging native compactions per call from these events is [open question 2](#open-questions).
 - **Errored model events keep no status code** (inspect_ai). Recording the provider's HTTP status, and whether any output streamed, would let the ledger count a verified pre-inference rejection (such as HTTP 429) as zero spend instead of unknown.
