@@ -572,9 +572,10 @@ async def test_an_unborn_branch_seeds_without_a_base_beside_a_tag_named_head(
     task = root(sandbox) / "task"
     task.mkdir()
     git(task, "init", "-q", "-b", "main")
-    commit(task, {"f": "f\n"})
-    # a tag git's revision rules take for HEAD while the checked-out branch is unborn
-    git(task, "tag", "HEAD")
+    first = commit(task, {"f": "f\n"})
+    # a tag git's revision rules take for HEAD while the checked-out branch is unborn,
+    # made as git's own tests make it, since git tag refuses the name from git 2.48
+    git(task, "update-ref", "refs/tags/HEAD", first)
     git(task, "checkout", "-q", "--orphan", "fresh")
     hub = await seed_hub(sandbox, "task", "main")
     try:
@@ -1272,14 +1273,22 @@ async def test_a_clone_where_git_cannot_make_symbolic_links_is_refused_when_the_
         hub.close()
 
 
+@pytest.mark.parametrize(
+    "attributes,error",
+    [
+        ("!a text\n", "warning: Negative patterns are ignored in git attributes"),
+        # a message git prints with no severity
+        ("a b@d\n", "b@d is not a valid attribute name: .gitattributes:1"),
+    ],
+)
 async def test_a_clone_whose_checkout_git_warns_about_is_refused(
-    sandbox: LocalSandboxEnvironment,
+    sandbox: LocalSandboxEnvironment, attributes: str, error: str
 ) -> None:
     make_task(sandbox)
     task = root(sandbox) / "task"
-    # a committed attributes file with a pattern git ignores, and warns about, on
+    # a committed attributes file with a pattern or name git ignores, and says so, on
     # checkout; staging the clean task reads no attributes
-    commit(task, {".gitattributes": "!a text\n"})
+    commit(task, {".gitattributes": attributes})
     # files older than the index, which git then takes as unchanged unread
     for f in task.rglob("*"):
         if ".git" not in f.relative_to(task).parts:
@@ -1289,7 +1298,7 @@ async def test_a_clone_whose_checkout_git_warns_about_is_refused(
     try:
         with pytest.raises(
             RuntimeError,
-            match="could not check out 'main': warning: Negative patterns are ignored in git attributes",
+            match=f"could not check out 'main': {re.escape(error)}",
         ):
             await clone(hub, sandbox, "alice")
     finally:
@@ -1318,10 +1327,7 @@ async def test_a_clone_whose_checkout_cannot_write_a_file_is_refused(
         (work / "d").mkdir(parents=True)
         (work / "d").chmod(0o555)
         try:
-            with pytest.raises(
-                RuntimeError,
-                match="(?s)unable to create file d/x.*the checkout may have changed files",
-            ):
+            with pytest.raises(RuntimeError, match="unable to create file d/x"):
                 await make_clone(
                     hub,
                     GitTarget(own, "task"),
@@ -1348,85 +1354,10 @@ async def test_a_clone_whose_source_lacks_objects_of_the_base_is_refused(
         (task / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
         with pytest.raises(RuntimeError, match="lacks objects of the .* base"):
             await clone(hub, sandbox, "alice")
-        # setup made the directory, and removed it with its git directory; the
-        # directories git made above it stay
-        assert not (root(sandbox) / "scratch" / "alice" / "work").exists()
-        assert (root(sandbox) / "scratch" / "alice").is_dir()
+        work = root(sandbox) / "scratch" / "alice" / "work"
+        assert git(work, "for-each-ref", "refs/remotes") == ""
     finally:
         hub.close()
-
-
-@pytest.mark.parametrize("kind", ["fetch", "cancelled", "config"])
-async def test_a_clone_whose_setup_stops_before_its_checkout_leaves_the_image_files_as_they_were(
-    sandbox: LocalSandboxEnvironment,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    kind: str,
-) -> None:
-    task = root(sandbox) / "task"
-    task.mkdir()
-    (task / "a").write_text("a\n")
-    hub = await seed_hub(sandbox, "task", "main")
-    own = LocalSandboxEnvironment()
-    try:
-        work = root(own) / "task"
-        work.mkdir()
-        (work / "a").write_text("image\n")
-        before = snapshot(work)
-        target = GitTarget(own, "task")
-
-        async def setup() -> None:
-            await make_clone(
-                hub,
-                target,
-                source=None,
-                member="bob",
-                tips=hub.initial_tips(),
-                sandbox_name="bob",
-            )
-
-        async def failed(*args: Any) -> None:
-            if kind == "cancelled":
-                await anyio.sleep_forever()
-            raise ToolError("git_fetch failed: the transfer broke")
-
-        with monkeypatch.context() as patch:
-            if kind == "config":
-                # git fails to write the clone's configuration, after the git directory
-                # is made
-                bin = tmp_path / "bin"
-                bin.mkdir()
-                (bin / "git").write_text(
-                    f'#!/bin/sh\ncase "$*" in *"config remote.origin.url"*)\n'
-                    f"  echo 'could not write the configuration' >&2; exit 1 ;;\nesac\n"
-                    f'exec {shutil.which("git")} "$@"\n'
-                )
-                (bin / "git").chmod(0o755)
-                patch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-                with pytest.raises(
-                    RuntimeError,
-                    match="'task' in sandbox 'bob' could not write the configuration$",
-                ):
-                    await setup()
-            else:
-                patch.setattr(git_channel, "fetch", failed)
-                if kind == "cancelled":
-                    with anyio.move_on_after(0.5) as scope:
-                        await setup()
-                    assert scope.cancelled_caught
-                else:
-                    with pytest.raises(
-                        RuntimeError,
-                        match="could not receive the hub's commits: git_fetch failed: the transfer broke$",
-                    ):
-                        await setup()
-        assert snapshot(work) == before
-        # so setup can run again
-        await setup()
-        assert (work / "a").read_text() == "a\n"
-    finally:
-        hub.close()
-        own.directory.cleanup()
 
 
 @pytest.mark.parametrize("existed", [False, True])
@@ -1908,21 +1839,53 @@ async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
         )
 
 
+@pytest.mark.parametrize("kind", ["blob", "tag"])
+async def test_a_fetch_refuses_an_origin_ref_at_an_object_that_is_not_a_commit(
+    sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    work = root(sandbox) / alice.dir
+    if kind == "blob":
+        # a file's content, which has no history
+        old = git(work, "hash-object", "-w", "a")
+    else:
+        # an annotated tag of the seed, which git would compare as the seed
+        git(work, "tag", "-a", "-m", "t", "t", hub.seed)
+        old = git(work, "rev-parse", "refs/tags/t")
+    git(work, "update-ref", "refs/remotes/origin/main", old)
+    second = commit(work, {"a": "second\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    refs = git(work, "for-each-ref")
+    with pytest.raises(
+        ToolError,
+        match=f"refs/remotes/origin/main is at {old}, which is a {kind} and not a commit",
+    ):
+        await fetch(hub, alice, {"main": second, "peer": hub.seed})
+    assert git(work, "for-each-ref") == refs
+
+
 async def test_a_fetch_gives_gits_reason_when_it_cannot_compare_an_origin_ref(
     sandbox: LocalSandboxEnvironment, hub: Hub
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
-    # a ref the member pointed at a file's content, which has no history to compare
-    blob = git(work, "hash-object", "-w", "a")
-    git(work, "update-ref", "refs/remotes/origin/main", blob)
-    refs = git(work, "for-each-ref")
+    # a commit whose stored object is corrupt, which git cannot read to compare
+    old = git(work, "commit-tree", "-m", "lost", f"{hub.seed}^{{tree}}")
+    git(work, "update-ref", "refs/remotes/origin/main", old)
+    stored = work / ".git" / "objects" / old[:2] / old[2:]
+    stored.chmod(0o644)
+    stored.write_bytes(b"junk")
+    second = commit(work, {"a": "second\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    # listed without the object's type, which git cannot read
+    listing = "--format=%(refname) %(objectname)"
+    refs = git(work, "for-each-ref", listing)
     with pytest.raises(
         ToolError,
-        match=f"could not tell whether this clone's refs/remotes/origin/main \\({blob}\\) is on the shared branch's history: .*is a blob, not a commit",
+        match=f"(?s)could not tell whether this clone's refs/remotes/origin/main \\({old}\\) is on the shared branch's history: .*is corrupt",
     ):
-        await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
-    assert git(work, "for-each-ref") == refs
+        await fetch(hub, alice, {"main": second, "peer": hub.seed})
+    assert git(work, "for-each-ref", listing) == refs
 
 
 @pytest.mark.parametrize("kind", ["moved", "deleted", "locked"])
@@ -2073,8 +2036,8 @@ async def test_a_fetch_whose_probe_fails_moves_no_ref(
         with pytest.raises(RuntimeError, match="could not receive the hub's commits"):
             await clone(hub, sandbox, "bob")
         monkeypatch.undo()
-        # setup removed the clone it made
-        assert not (root(sandbox) / "scratch" / "bob" / "work").exists()
+        bob = root(sandbox) / "scratch" / "bob" / "work"
+        assert git(bob, "for-each-ref") == ""
 
 
 async def test_a_fetch_that_succeeds_has_moved_every_ref_it_was_given(

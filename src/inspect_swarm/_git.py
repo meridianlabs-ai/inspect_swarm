@@ -707,8 +707,7 @@ def _tool_target(target: GitTarget, action: str) -> GitTarget:
 # directory may hold the image's files. Then refuses with $7 when it is not empty. Then
 # sets the member's identity as author and
 # committer, `origin`'s URL, which does not exist, the standard mapping of its branches
-# to `origin/*`, and the repository's own hooks directory. Before it makes the git
-# directory it prints `init`, and `made` when it is about to make the clone's directory.
+# to `origin/*`, and the repository's own hooks directory.
 # $1 the clone's directory, $2 the source (empty in a member's own sandbox), $3 the base
 # (empty without one), $4 the member's name, $5 its email, $6 origin's URL, $7 why a
 # member's own sandbox cannot take the seed (empty when it can), $8 1 when the seed
@@ -751,8 +750,6 @@ elif [ -e "$dir/.git" ] || [ -L "$dir/.git" ]; then
 elif [ -n "$7" ]; then
   refuse "$7"
 fi
-echo init
-[ -n "$existed" ] || echo made
 git init -q --template= --object-format=sha1 "$dir" || exit 1
 # refuses, removing the git directory made here, which leaves the directory as it was
 abandon() {
@@ -786,27 +783,18 @@ here=$(pwd -P && echo x) || exit 1
 git config core.hooksPath "${here%?x}/.git/hooks" || exit 1
 """
 
-# Removes the git directory clone setup made, and the clone's directory when setup made
-# it and it is still there; directories git made above it stay.
-# $1 the clone's directory, $2 1 when setup made it (empty otherwise).
-_UNMAKE = r"""
-rm -rf -- "${1:?}/.git" || exit 1
-[ -z "$2" ] || [ ! -d "$1" ] || rmdir -- "$1"
-"""
-
 # Checks the clone's `branch` out at the seed, with `refs/remotes/origin/<branch>` as
 # its upstream: writes every file the seed tracks, with its executable bit, over any
 # file already there. The clone's configuration names no
-# filter, so a file such as a Git LFS pointer is written as committed. Fails when git
-# reports an error or warning, which it does without failing when it cannot remove a
-# file: any warning, such as one for a pattern git ignores in a committed
-# `.gitattributes` file, which the task must fix.
+# filter, so a file such as a Git LFS pointer is written as committed. Fails when the
+# quiet checkout prints anything, as git does without failing when it cannot remove a
+# file, or when a committed `.gitattributes` file has a pattern or attribute name git
+# ignores, which the task must fix.
 # $1 the branch, $2 the seed.
 _CHECKOUT = r"""
 set -u
 branch=$1 seed=$2
-if ! errors=$(git checkout -q -f -B "$branch" "$seed" 2>&1 > /dev/null) \
-  || printf '%s\n' "$errors" | grep -Eq '^(warning|error|fatal): '; then
+if ! errors=$(git checkout -q -f -B "$branch" "$seed" 2>&1 > /dev/null) || [ -n "$errors" ]; then
   printf '%s\n' "$errors" >&2
   exit 1
 fi
@@ -820,11 +808,10 @@ git config branch."$branch".merge "refs/heads/$branch" || exit 1
 # repository's objects the clone reads where seeding found it, or None in the member's
 # own sandbox, whose directory may hold the image's files but no git repository.
 # Refuses a member's own sandbox when an attributes file of the seed mentions `filter`.
-# When setup fails or is cancelled after making the git directory and before the
-# checkout, removes that git directory, and the clone's directory if it made that; a
-# checkout that fails leaves the clone as it is. Raises RuntimeError naming the sandbox and the clone's
-# directory, and ValueError when `tips` lacks the hub's branch or `source` is another
-# path.
+# Raises RuntimeError naming the sandbox and the clone's directory, and ValueError when
+# `tips` lacks the hub's branch or `source` is another path. A setup that fails may
+# leave the clone's directory partly made: clones are made once, when the swarm starts,
+# and a failure there ends the start.
 async def make_clone(
     hub: Hub,
     target: GitTarget,
@@ -864,32 +851,14 @@ async def make_clone(
         ),
         f"{where} could not be made",
     )
-    marks = _lines(result.stdout)
+    if not result.success:
+        raise RuntimeError(f"{where} {_message(result)}")
     try:
-        if not result.success:
-            # the marks are not part of the refusal
-            shown = "".join(f"{m}\n" for m in marks if m not in ("init", "made"))
-            raise RuntimeError(f"{where} {_message(replace(result, stdout=shown))}")
-        try:
-            await fetch(hub, target, tips)
-        except ToolError as ex:
-            raise RuntimeError(
-                f"{where} could not receive the hub's commits: {ex.message}"
-            ) from ex
-    except Exception as ex:
-        # nothing is checked out yet, so what setup made can go
-        left = (
-            await _unmake(target, bound.dir, "made" in marks) if "init" in marks else ""
-        )
-        if left:
-            raise RuntimeError(
-                f"{ex} The git directory made for it is left there: {left}"
-            ) from ex
-        raise
-    except BaseException:
-        if "init" in marks:
-            await _unmake(target, bound.dir, "made" in marks)
-        raise
+        await fetch(hub, target, tips)
+    except ToolError as ex:
+        raise RuntimeError(
+            f"{where} could not receive the hub's commits: {ex.message}"
+        ) from ex
     failure = f"{where} could not check out {hub.branch!r}"
     result = await _start_call(
         _sh(
@@ -903,30 +872,7 @@ async def make_clone(
         failure,
     )
     if not result.success:
-        raise RuntimeError(
-            f"{failure}: {_message(result)}\nThe clone keeps its git directory, and the checkout may have changed files in it."
-        )
-
-
-# Removes what clone setup made before its checkout, best effort, within its own bound
-# whatever cancels the caller: the reason it could not, or "". A command the provider
-# leaves running after its call was cancelled can still write there afterwards.
-async def _unmake(target: GitTarget, directory: str, made: bool) -> str:
-    left = f"its removal did not finish within {_CLEANUP_TIMEOUT} seconds"
-    with anyio.move_on_after(_CLEANUP_TIMEOUT, shield=True):
-        try:
-            removed = await _sh(
-                target.sandbox,
-                _UNMAKE,
-                _shell_path(directory),
-                "1" if made else "",
-                user=target.user,
-                timeout=_CLEANUP_TIMEOUT,
-            )
-            left = "" if removed.success else _message(removed)
-        except Exception as ex:
-            left = f"{type(ex).__name__}: {ex}"
-    return left
+        raise RuntimeError(f"{failure}: {_message(result)}")
 
 
 # Why a member's own sandbox cannot take the seed, or None: the text `filter` appears
@@ -996,10 +942,11 @@ have=$(printf '%s\n' "$types" | sed -n 's/^\(.*\) commit$/have \1/p') || exit 1
 # a fetch's update that runs late or twice can only move a ref to a commit the hub had.
 # Each change is made only from the value read, in one transaction, which also checks
 # that each ref already at its tip is still there; when git fails it, the refusal
-# gives git's reason. Refuses, changing nothing, when a ref is symbolic, its target gone or not, or is at a commit its tip
-# does not descend from, as when the member moved it. Whether a ref is symbolic is
-# what the plan saw: a ref the member makes symbolic after that, still at the value
-# read, is replaced by a plain ref at the new tip, which is still a forward move.
+# gives git's reason. Refuses, changing nothing, when a ref is symbolic, its target
+# gone or not, is at an object that is not a commit, or is at a commit its tip does not
+# descend from, as when the member moved it. Whether a ref is symbolic is what the plan
+# saw: a ref the member makes symbolic after that, still at the value read, is
+# replaced by a plain ref at the new tip, which is still a forward move.
 # $1 the base (empty without one), $2 the number of refs, then the hub's tips.
 _FETCH_APPLY = r"""
 set -u
@@ -1073,6 +1020,12 @@ while read -r ref tip old sym; do
   elif [ "$old" = "$tip" ]; then
     updates=${updates:+$updates$nl}"verify $ref $tip"
   else
+    # git would compare the commit a tag names, and the fetch would replace the tag
+    kind=$(git cat-file -t "$old" 2> /dev/null) || kind=
+    if [ -n "$kind" ] && [ "$kind" != commit ]; then
+      echo "this clone's $ref is at $old, which is a $kind and not a commit, so the fetch, which only moves origin's refs forward, cannot move it; delete it (git update-ref -d $ref) and fetch again"
+      exit 3
+    fi
     # git exits 1 for history that does not build on the ref, and otherwise fails with
     # its own reason
     errors=$(git merge-base --is-ancestor "$old" "$tip" 2>&1)
