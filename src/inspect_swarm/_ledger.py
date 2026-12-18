@@ -214,6 +214,8 @@ class CallRecord:
     pending: bool
     # retries inside the call, by the provider's client
     retries: int
+    # None when the event reported no usage, or none with a positive token count; else
+    # the live object, which Inspect may price after the event's last update
     usage: ModelUsage | None
 
 
@@ -312,7 +314,11 @@ class EventLog:
                 errored=event.error is not None,
                 pending=bool(event.pending),
                 retries=event.retries or 0,
-                usage=event.output.usage,
+                # judged as the event reports it, so tokens added to the returned
+                # object later do not make an empty report count
+                usage=event.output.usage
+                if usage_reported(event.output.usage)
+                else None,
             )
         elif isinstance(event, ToolEvent):
             assert event.uuid is not None
@@ -474,8 +480,9 @@ class LedgerInterval:
             )
             for m in members
         ]
-        # judged from the call events alone: a call cancelled in flight leaves an error
-        # event, and one still pending counts as errored
+        # judged from the observed calls and from prices in both the swarm meter and the
+        # sample usage delta: a call cancelled in flight leaves an error event, and one
+        # still pending counts as errored, so cancellation needs no condition of its own
         total_complete = (
             calls.errored == 0
             and calls.no_usage == 0
@@ -580,8 +587,8 @@ def count_call(calls: Calls, call: CallRecord) -> None:
         calls.errored += 1
     else:
         calls.calls += 1
-        if call.usage is None or not usage_reported(call.usage):
-            # an empty report, which Inspect can price at $0, is no report
+        if call.usage is None:
+            # no report, or an empty one, which Inspect can price at $0
             calls.no_usage += 1
         elif call.usage.total_cost is None:
             # read when the swarm ends: Inspect prices a call's usage in place,
