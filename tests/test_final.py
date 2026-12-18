@@ -26,9 +26,12 @@ from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
     Model,
+    ModelCost,
+    ModelInfo,
     ModelOutput,
     ModelRefusalError,
     get_model,
+    set_model_info,
 )
 from inspect_ai.solver import Plan
 from inspect_ai.tool import ToolChoice, ToolInfo
@@ -74,7 +77,7 @@ from inspect_swarm._final import (
     verify,
     vote,
 )
-from inspect_swarm._ledger import SwarmLedger
+from inspect_swarm._ledger import Calls, SwarmLedger
 from inspect_swarm._prompts import SYNTHESIZE_HEADER, SYNTHESIZE_INSTRUCTION
 from inspect_swarm._record import (
     RECORD_TYPE,
@@ -2468,7 +2471,14 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
                 raise
         return output("combined")
 
-    model = get_model(f"mockllm/m-{uuid4().hex}", memoize=False, custom_outputs=holds)
+    name = f"mockllm/m-{uuid4().hex}"
+    set_model_info(
+        name,
+        ModelInfo(
+            cost=ModelCost(input=0, output=1.0, input_cache_write=0, input_cache_read=0)
+        ),
+    )
+    model = get_model(name, memoize=False, custom_outputs=holds)
     async with sample():
         with anyio.move_on_after(0.5) as scope:
             await run_agent(
@@ -2484,7 +2494,11 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
         True,
     )
     assert ledger.interrupted
-    if not catches:
+    if catches:
+        # the call caught the cancellation and returned priced usage, so it completed
+        assert ledger.calls == Calls(calls=1)
+        assert ledger.total_complete and ledger.attribution_complete
+    else:
         # the cancelled call left an error event, so the total is a lower bound
         assert ledger.calls.errored == 1
         assert not ledger.total_complete

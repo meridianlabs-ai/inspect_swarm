@@ -1124,7 +1124,7 @@ def _api_model(api: type[MockLLM], script: Script, cost: float | None) -> Model:
     )
 
 
-def _native_compaction_model(cost: float) -> Model:
+def _native_compaction_model(cost: float, reported: bool = True) -> Model:
     class NativeCompaction(MockLLM):
         async def compact(
             self,
@@ -1133,6 +1133,8 @@ def _native_compaction_model(cost: float) -> Model:
             config: GenerateConfig,
             instructions: str | None = None,
         ) -> tuple[list[ChatMessage], ModelUsage | None]:
+            if not reported:
+                return input, ModelUsage()
             usage = ModelUsage(
                 output_tokens=TOKENS_PER_CALL, total_tokens=TOKENS_PER_CALL
             )
@@ -1141,7 +1143,7 @@ def _native_compaction_model(cost: float) -> Model:
     return _api_model(NativeCompaction, Script(), cost)
 
 
-def _no_usage_model(cost: float) -> Model:
+def _no_usage_model(cost: float, empty: bool = False) -> Model:
     class NoUsage(MockLLM):
         async def generate(
             self,
@@ -1150,7 +1152,10 @@ def _no_usage_model(cost: float) -> Model:
             tool_choice: ToolChoice,
             config: GenerateConfig,
         ) -> ModelOutput:
-            return ModelOutput.from_content("mockllm", "ok")
+            output = ModelOutput.from_content("mockllm", "ok")
+            if empty:
+                output.usage = ModelUsage()
+            return output
 
     return _api_model(NoUsage, Script(), cost)
 
@@ -2067,6 +2072,19 @@ async def test_ledger_attributes_native_compaction_to_the_member() -> None:
 
 
 @pytest.mark.anyio
+async def test_ledger_a_compaction_with_an_empty_usage_report_clears_both_flags() -> (
+    None
+):
+    # Inspect prices an empty report at $0 when no cost limit is active
+    model = _native_compaction_model(cost=1.0, reported=False)
+    ledger = await _ledger(swarm(_compacting(model), channels=[]))
+    [m] = ledger.members
+    assert m.calls == Calls(calls=2, no_usage=1)
+    assert ledger.calls == Calls(calls=2, no_usage=1)
+    assert not ledger.total_complete and not ledger.attribution_complete
+
+
+@pytest.mark.anyio
 async def test_ledger_an_unpriced_call_clears_total_complete() -> None:
     gc.collect()
     unpriced = scripted_model()
@@ -2087,12 +2105,13 @@ async def test_ledger_an_unpriced_call_clears_total_complete() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
 @pytest.mark.parametrize("caller", ["member", "controller"])
 async def test_ledger_a_response_without_usage_clears_total_complete(
-    caller: str,
+    caller: str, empty: bool
 ) -> None:
     gc.collect()
-    model = _no_usage_model(cost=1.0)
+    model = _no_usage_model(cost=1.0, empty=empty)
     priced = scripted_model(cost=1.0)
     if caller == "member":
         agent_swarm = swarm(generator(model), channels=[])

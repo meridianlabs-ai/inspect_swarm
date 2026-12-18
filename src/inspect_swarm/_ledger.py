@@ -21,6 +21,7 @@ from inspect_ai.model import ModelUsage
 from inspect_ai.model._model import sample_model_usage
 from inspect_ai.scorer import Value
 from inspect_ai.util import Limit, current_span_id, sample_limits
+from inspect_ai.util._limit import usage_reported
 from inspect_ai.util._sandbox._framework_operation import (
     in_framework_sandbox_operation,
 )
@@ -82,7 +83,7 @@ class Calls(BaseModel):
     """Model calls whose last event showed an error or was still pending when the ledger closed, plus the requests a provider's client retried inside one call. Their usage is unknown."""
 
     no_usage: int = 0
-    """Model calls that completed with output but no usage."""
+    """Model calls that completed with no usage, or with no token count above zero."""
 
     unpriced: int = 0
     """Model calls that completed with usage but no cost (`total_cost` is `None`)."""
@@ -174,13 +175,13 @@ class SwarmLedger(BaseModel):
     """The reason the swarm stopped its members, from the first stop begun: `sample_limit` when a sample token, cost, turn or message limit began it. `None` when no stop began, and in place of `operator` when the swarm failed or was cancelled."""
 
     ended_by: str | None
-    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. Other outside causes are recorded on the sample, not here. During solving, Inspect normally records a time or working limit in `sample.limit` and a `SampleLimitEvent`. An operator interruption is a `SampleLimitEvent` of type `operator`, and only the operator's `score` action also sets `sample.limit`. A scoring timeout can leave a time event and an error without a limit. If cleanup fails, the sample may record only that error."""
+    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. Other outside causes are recorded on the sample, not here. During solving, Inspect normally records a time or working limit in `sample.limit` and a `SampleLimitEvent`. An operator command is a `SampleLimitEvent` of type `operator`, and of those commands only `score` also sets `sample.limit`. Automated termination can produce both records too. A scoring timeout can leave a time event and an error without a limit. If cleanup fails, the sample may record only that error."""
 
     interrupted: bool
     """An error or a cancellation ended the swarm before or during its final step. A sample limit the swarm stopped on does not, even when it ended the final step."""
 
     total_complete: bool
-    """No call is known to be missing from the swarm's usage and cost: every model event in the swarm's span tree completed with priced usage, the swarm meter recorded no call with usage but no cost, and every model in `sample_delta` is priced. Cache replays incur no new charge and need no usage report. Completeness relies on the prices Inspect records: a native compaction served by a fallback model can be priced at the requested model's rate and still count as complete. The ledger counts the model events it observes before it closes, so a cancelled attempt whose event is published later can be missing even when `total_complete` is true."""
+    """No call is known to be missing from the swarm's usage and cost: every model event in the swarm's span tree completed with priced usage, the swarm meter recorded no call with usage but no cost, and every model in `sample_delta` is priced. A request retried by the provider client counts as an error even when the model event completes with priced usage. Cache replays incur no new charge and need no usage report. Completeness relies on the prices Inspect records: a native compaction served by a fallback model can be priced at the requested model's rate and still count as complete. The ledger counts the model events it observes before it closes, so a cancelled attempt whose event is published later can be missing even when `total_complete` is true."""
 
     attribution_complete: bool
     """`total_complete`, and the swarm meter recorded all the sample used over the swarm's lifetime: `unattributed` is zero, to within rounding."""
@@ -579,7 +580,8 @@ def count_call(calls: Calls, call: CallRecord) -> None:
         calls.errored += 1
     else:
         calls.calls += 1
-        if call.usage is None:
+        if call.usage is None or not usage_reported(call.usage):
+            # an empty report, which Inspect can price at $0, is no report
             calls.no_usage += 1
         elif call.usage.total_cost is None:
             # read when the swarm ends: Inspect prices a call's usage in place,

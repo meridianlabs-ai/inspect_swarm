@@ -26,7 +26,7 @@ def swarm_ledger(sample: EvalSample) -> SwarmLedger | None:
     data = sample.store.get(LEDGER_KEY)
     if data is None:
         return None
-    if "version" not in data:
+    if isinstance(data, dict) and "version" not in data:
         raise ValueError(
             f"Sample {sample.id} (epoch {sample.epoch}) has a ledger this inspect_swarm cannot read: it has no version"
         )
