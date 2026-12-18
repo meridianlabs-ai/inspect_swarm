@@ -378,11 +378,7 @@ The sync engine, the runtime hooks and the saved bundle are tested without Docke
 
 ## Open questions
 
-- **Should this channel's seeding refuse a seed holding two paths that match under Unicode case folding or normalisation, as the git channel's does?**
-  What I found: the shared final write refuses a result path that matches another path of the seed or the result under full Unicode case folding or canonical normalisation, and relies on seeding to keep such pairs out of the seed (`final_write()` and `seed_hub()` in `src/inspect_swarm/_git.py`). This design's seeding has no such refusal, so a seed holding a pair would fail the final write at the end of every run.
-  Options: (a) refuse such a seed at the start, naming both paths, with the check the git channel's seeding uses; (b) leave the seed as it is, and let the final write fail at the end of the run.
-  Recommendation: (a), one start refusal from existing code, failing before the run rather than after it.
-  Confidence: high
+None open. Seeding refuses a seed holding two paths that match under full Unicode case folding or canonical normalisation, naming both paths, with the check the git channel's seeding uses (`seed_hub()` in `src/inspect_swarm/_git.py`), since the shared final write relies on the seed holding no such pair (decision: Ransom, 2026-12-18).
 
 Ransom's decisions of 2026-12-04 are recorded where they apply: what members are told, the conflict rule, bridged members, replacing the audit design, the host git requirement (its 2.43 floor replaced on 2026-12-09), the overwriting update, nested repositories, the saved bundle as the one record of content, retrying a failed update in place, refusing artifact verifiers, and incoming paths winning over private content; and of 2026-12-09: the files-only final write, which replaces the exact final tree of 2026-12-07, the final write after an unfinished reap, which replaces the skip of 2026-12-07, a failed final write as the sample's error, the refusal of a member's own or visible default sandbox, `swarm_diff()` moving to the saved history, calling out concurrent appends as a significant limitation, the strict unpack in place of the quarantine of 2026-12-07, dropping the host git floor, one final write shared with the git channel design, a hub core shared with it whose text this design owns, and building the shared sandbox before users isolation and per-member sandboxes.
 
