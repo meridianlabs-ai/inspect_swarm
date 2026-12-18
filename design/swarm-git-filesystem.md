@@ -1,6 +1,6 @@
 # Inspect Swarm: a git-backed filesystem for members
 
-**Not planned** (decision: Ransom, 2026-12-18): kept as a record with known gaps. The hub core and the final write are now specified by [the git channel design](swarm-git-channel.md) and `src/inspect_swarm/_git.py`, which replaces this design's ownership of the hub core's text (decision: Ransom, 2026-12-09).
+**Not planned**: kept as a record with known gaps. The hub core and the final write are now specified by [the git channel design](swarm-git-channel.md) and `src/inspect_swarm/_git.py` (decision: Ransom, 2026-12-18), replacing this design's ownership of the hub core's text below.
 
 ## Overview
 
