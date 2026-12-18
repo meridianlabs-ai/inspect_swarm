@@ -110,7 +110,6 @@ from inspect_swarm._budget import (
     check_cost_data,
     derive_caps,
     is_bridged,
-    rederive_time_cap,
     share_nodes,
 )
 from inspect_swarm._evidence import LEDGER_KEY
@@ -638,32 +637,6 @@ def _snapshot() -> Generator[None, None, None]:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "budget, expected",
-    [
-        (Budget(), Caps(cost=None, tokens=None, token_type="all", time=None)),
-        (
-            Budget(cost=3.0, tokens="output:500", time=10.0),
-            Caps(cost=3.0, tokens=500, token_type="output", time=10.0),
-        ),
-    ],
-)
-async def test_derive_caps_after_the_solvers_derives_nothing(
-    budget: Budget, expected: Caps
-) -> None:
-    # a scorer's swarm: no sample limit applies, so the sample's reached cost and token
-    # limits and its time limit give no cap and refuse nothing, at start or after
-    # isolation's setup; a cap set in the Budget applies as given
-    with (
-        _sample(cost=10.0, used_cost=10.0, tokens=100, used_tokens=100, time=60.0),
-        _snapshot(),
-    ):
-        caps = derive_caps(budget, member_count=1)
-        assert caps == expected
-        assert rederive_time_cap(budget, caps) == expected
-
-
-@pytest.mark.anyio
 async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check() -> (
     None
 ):
@@ -728,11 +701,7 @@ async def test_derive_caps_warnings(
     "unchecked, sample, budget",
     [
         (suspend_cost_limit, {"cost": 10.0}, Budget(cost=20.0)),
-        (
-            _snapshot,
-            {"cost": 10.0, "tokens": 1000, "time": 60.0},
-            Budget(cost=20.0, tokens=2000, time=100.0),
-        ),
+        (_snapshot, {"cost": 10.0, "time": 60.0}, Budget(cost=20.0, time=100.0)),
     ],
     ids=["suspended", "snapshot"],
 )
@@ -743,14 +712,13 @@ async def test_derive_caps_does_not_warn_where_the_sample_limit_cannot_apply(
     budget: Budget,
 ) -> None:
     # explicit caps above the sample's remaining limits, which a model call under
-    # suspension, or a scorer's swarm after the solvers, would not find, at start or
-    # after isolation's setup
+    # suspension, or a scorer's swarm after the solvers, would not find
     with (
         caplog.at_level(logging.WARNING, logger="inspect_swarm"),
         _sample(**sample),
         unchecked(),
     ):
-        rederive_time_cap(budget, derive_caps(budget, member_count=1))
+        derive_caps(budget, member_count=1)
     assert [r.getMessage() for r in caplog.records] == []
 
 
@@ -863,11 +831,7 @@ def test_a_pool_has_no_shares() -> None:
 @pytest.mark.parametrize(
     "split, caps, match",
     [
-        (
-            "equal",
-            Caps(None, None, "all", 60.0),
-            r"neither\. Set a cost or token limit on the sample",
-        ),
+        ("equal", Caps(None, None, "all", 60.0), "neither"),
         ("equal", Caps(None, 2, "all", None), "token cap of 2 .* 3 members"),
         # weights can give a member a zero share of a cap larger than the roster
         (

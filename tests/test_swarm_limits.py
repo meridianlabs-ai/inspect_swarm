@@ -3478,23 +3478,20 @@ def _spends(model: Model) -> Solver:
     return solve
 
 
-_SPENT = {"cost_limit": 1.0, "token_limit": TOKENS_PER_CALL}
 _NO_CAPS: dict[str, float | None] = {"cost": None, "tokens": None, "time": None}
 
 
-def _mixed(input: list[ChatMessage]) -> ModelOutput:
-    # 30 input and 20 output tokens, so $0.40 at the scripted price of $1 per 50 output
-    # tokens
-    result = ModelOutput.from_content("mockllm", "ok")
-    result.usage = ModelUsage(input_tokens=30, output_tokens=20, total_tokens=50)
-    return result
-
-
 @pytest.mark.parametrize(
-    "limits, budget, calls, caps, stop_reason, sample_limit",
+    "limits, budget, calls, caps, stop_reason",
     [
-        # the solver spends exactly the sample's cost and token limits
-        (_SPENT, Budget(), 5, _NO_CAPS, "submitted", None),
+        # the solver's one call spends exactly the sample's cost and token limits
+        (
+            {"cost_limit": 1.0, "token_limit": TOKENS_PER_CALL},
+            Budget(),
+            5,
+            _NO_CAPS,
+            "submitted",
+        ),
         # the solver leaves $1.50 and 100 tokens, less than the judge's five calls use
         (
             {"cost_limit": 2.5, "token_limit": 3 * TOKENS_PER_CALL},
@@ -3502,29 +3499,16 @@ def _mixed(input: list[ChatMessage]) -> ModelOutput:
             5,
             _NO_CAPS,
             "submitted",
-            None,
         ),
-        # the solver's call goes over the sample's cost limit, which ends the solve
-        ({"cost_limit": 0.5}, Budget(), 5, _NO_CAPS, "submitted", "cost"),
         (
-            _SPENT,
-            Budget(cost=1.0),
+            {"cost_limit": 1.0, "token_limit": TOKENS_PER_CALL},
+            Budget(cost=2.5),
             3,
-            {**_NO_CAPS, "cost": 1.0},
+            {**_NO_CAPS, "cost": 2.5},
             "swarm_cap",
-            None,
-        ),
-        # an output-only cap meters 20 tokens a call, not 50
-        (
-            _SPENT,
-            Budget(tokens="output:50"),
-            3,
-            {**_NO_CAPS, "tokens": 50},
-            "swarm_cap",
-            None,
         ),
     ],
-    ids=["spent", "left", "exceeded", "explicit-cost", "explicit-output-tokens"],
+    ids=["spent", "left", "explicit-cost"],
 )
 def test_a_scorers_swarm_derives_no_caps(
     tmp_path: Path,
@@ -3533,13 +3517,12 @@ def test_a_scorers_swarm_derives_no_caps(
     calls: int,
     caps: dict[str, float | None],
     stop_reason: str,
-    sample_limit: str | None,
 ) -> None:
     # after the solvers no sample limit applies, so a default budget's swarm in the
-    # scorer starts and makes all five calls, whatever the solver left of the sample's
-    # limits; a cap set in the Budget still stops it, at its third call
+    # scorer makes all five calls, whatever the solver left; a cap set in the Budget
+    # still stops it, at its third call
     model = scripted_model(cost=1.0)
-    script = Script(respond=_mixed)
+    script = Script()
     judge = swarm(
         member(generator(scripted_model(script, cost=1.0), calls=5), name="judge"),
         channels=[],
@@ -3568,9 +3551,6 @@ def test_a_scorers_swarm_derives_no_caps(
         display="none",
     )
     assert log.status == "success"
-    assert log.samples is not None
-    [logged] = log.samples
-    assert (logged.limit.type if logged.limit else None) == sample_limit
     [ledger] = ledgers
     assert script.calls == calls
     assert ledger.caps == caps

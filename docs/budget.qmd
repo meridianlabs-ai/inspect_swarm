@@ -24,13 +24,13 @@ solver = swarm(
 
 | Field | Default | Meaning |
 |---|---|---|
-| `cost` | `None` | Cost cap in dollars. `None` derives it from the sample's cost limit during solving, or sets no cap after the solvers or under `derive=False`. |
-| `tokens` | `None` | Token cap. A string such as `"output:1m"` keeps its metering type. `None` derives it from the sample's token limit during solving, or sets no cap after the solvers or under `derive=False`. |
-| `time` | `None` | Seconds after which the swarm stops its members. `None` derives it from the sample's time limit during solving, or sets no cap after the solvers or under `derive=False`. |
+| `cost` | `None` | Cost cap in dollars. `None` derives it from the sample's cost limit, or sets no cap under `derive=False`. |
+| `tokens` | `None` | Token cap. A string such as `"output:1m"` keeps its metering type. `None` derives it from the sample's token limit, or sets no cap under `derive=False`. |
+| `time` | `None` | Seconds after which the swarm stops its members. `None` derives it from the sample's time limit, or sets no cap under `derive=False`. |
 | `reserve` | `0.05` | Fraction of the sample's time limit held back when the time cap is derived. |
 | `split` | `"pool"` | How the cost and token caps are divided between members ([Splits](#splits)). |
 | `grace` | `120.0` | Seconds members have, at most, to finish calls in flight after a stop. |
-| `derive` | `True` | Whether a cap left `None` is derived from the sample's limit during solving ([No derived caps](#no-derived-caps)). |
+| `derive` | `True` | Whether a cap left `None` is derived from the sample's limit ([No derived caps](#no-derived-caps)). |
 
 Every field is a plain value, so each can be a task parameter. A member ended by a cost or token cap you set has status `swarm_cap`, and one ended by the sample's limit has `sample_limit:<type>`. The swarm then stops the others ([Members](members.qmd#how-a-member-ends)). The ledger records the caps, each member's usage and what stopped the swarm ([Analysis](analysis.qmd#the-ledger)).
 
@@ -42,9 +42,9 @@ A sample cost or token limit stops the swarm at the model call that goes over it
 
 For a final step that calls a model, such as `synthesize`, to run after the budget is spent, set a cap below what the sample has left when the swarm starts, such as `Budget(cost=0.9 * R)` when `R` is left of the sample's cost limit. Calls in flight at the stop spend from that margin too, and the final step's calls are refused once the sample's limit is reached.
 
-A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If each reached limit is suspended, it raises a `ValueError` instead.
+A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If none of the reached limits is live, because each is suspended, it raises a `ValueError` instead.
 
-A swarm that a scorer runs after the solvers derives no caps, since the sample's limits no longer apply there. Only caps you set apply. For example, `Budget(cost=1.0)` stops the judge's members at $1. Calls in flight can take spending past it, and the final step runs outside the swarm's caps. An equal or weighted split there needs `Budget.cost` or `Budget.tokens`; otherwise use `split="pool"`. A positive `time_limit` set when the eval starts gives scoring its own deadline. Changes made with `inspect ctl config` do not create or change that deadline. It can cancel the judge before the swarm's time cap stops it or its final step runs. If solving had a time limit, the judge's grace period is capped at half the time left when solving ended, so after a solver timeout calls in flight get no grace when the judge stops. A scorer called during solving, through `score(state)`, sees the sample's limits as a solver does.
+A swarm that a scorer runs after the solvers derives no caps; only caps you set apply. An equal or weighted split there needs `Budget.cost` or `Budget.tokens`; otherwise use `split="pool"`. A scorer called during solving, through `score(state)`, sees the sample's limits as a solver does.
 
 ## No derived caps
 
@@ -54,7 +54,7 @@ A split needs a cost or token cap, so with no explicit cap use `split="pool"`.
 
 ## Cost data
 
-A swarm cost cap or a sample cost limit needs cost data for every member's model, even in a scorer after the solvers. The swarm checks this when it starts and raises an error naming the models that have none. A model a member picks while it runs, such as a subagent's, cannot be checked at the start. While any cost limit applies, Inspect refuses a call to a model with no cost data with `UnmeteredCallError`. A derived cost cap is such a limit, so it still needs cost data if the sample's cost limit is cleared while the swarm runs. Unless the member catches it, the error ends the sample. Configure prices with `set_model_cost()` or `--model-cost-config`.
+A cost cap needs cost data for every member's model, and so does a sample cost limit under `derive=False` or after the solvers. The swarm checks this when it starts and raises an error naming the models that have none. A model a member picks while it runs, such as a subagent's, cannot be checked at the start. While any cost limit applies, Inspect refuses a call to a model with no cost data with `UnmeteredCallError`. A derived cost cap is such a limit, so it still needs cost data if the sample's cost limit is cleared while the swarm runs. Unless the member catches it, the error ends the sample. Configure prices with `set_model_cost()` or `--model-cost-config`.
 
 ## Splits
 
