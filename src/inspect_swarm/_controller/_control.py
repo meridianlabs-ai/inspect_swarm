@@ -65,7 +65,6 @@ from .._ledger import LedgerInterval, MemberAccount, SpanPlaces
 from .._member import (
     Member,
     MemberOutcome,
-    as_group,
     classify_errors,
     group_refusal,
     member_nodes,
@@ -199,7 +198,7 @@ class MemberHandle(Protocol):
     def end(self, *, origin: str) -> None:
         """End the member `stopped`, with the reason `ended by <origin>`.
 
-        A held member ends at once: the waiting callback is cancelled, later ones do not run, and no change of theirs is applied. A running member's next model call is refused and it ends at its next boundary. A pending member ends as soon as it is started, before its setup and with no model call. If the member is still running when the swarm's grace period has passed since the request, its turn, setup or cleanup included, it is cancelled and ends `cancelled`. A member whose agent returns after the request ends `stopped`, whatever its output. A member whose background work is draining after its agent returned keeps the status its return gave (the drain keeps its own grace period), except that a return without a submission (`unsubmitted`) ends `stopped`. A second call, or a call for a member that has ended, changes nothing. The other members and the swarm go on.
+        A held member ends at once: the waiting callback is cancelled, later ones do not run, and no change of theirs is applied. A running member ends at its next boundary. Until then, the swarm refuses new model calls unless cost metering is suspended. A pending member ends as soon as it is started, before its setup and with no model call. If the member is still running when the swarm's grace period has passed since the request, its turn, setup or cleanup included, it is cancelled and ends `cancelled`. A member whose agent returns after the request ends `stopped`, whatever its output. A member whose background work is draining after its agent returned keeps the status its return gave (the drain keeps its own grace period), except that a return without a submission (`unsubmitted`) ends `stopped`. A second call, or a call for a member that has ended, changes nothing. The other members and the swarm go on.
 
         Args:
             origin: Names the caller in the evidence, as for `on_boundary()`.
@@ -1064,13 +1063,6 @@ class SwarmRun:
                         timeline,
                         chosen,
                         interrupted=interrupted,
-                        error=error,
-                        # the final step awaits the verifier and synthesize's model
-                        # call, so a cancellation can end it
-                        final_cancelled=self._finalising
-                        and not ended
-                        and escaping is not None
-                        and cancellation(escaping),
                         failed=interrupted or bool(failures),
                     )
                     # the error or cancellation that ended the swarm stays the one
@@ -1128,8 +1120,6 @@ class SwarmRun:
         chosen: FinalRecord | None,
         *,
         interrupted: bool,
-        error: BaseException | None,
-        final_cancelled: bool,
         failed: bool,
     ) -> list[Exception]:
         wall_clock = anyio.current_time() - self._start
@@ -1147,7 +1137,6 @@ class SwarmRun:
                         span_id=m.context.span_id,
                         cancelled=m.cancelled,
                         background_started=m.outcome.background_started,
-                        background_cancelled=m.outcome.background_cancelled,
                         cancelled_calls=list(m.gate.cancelled_calls),
                         end_origin=m.end_origin,
                     )
@@ -1161,11 +1150,8 @@ class SwarmRun:
                 # the first limit held, whatever followed it
                 ended_by=f"sample_limit:{self._held.type}"
                 if self._held is not None
-                else _exhaustion(error)
-                if interrupted
                 else None,
                 interrupted=interrupted,
-                final_cancelled=final_cancelled,
             )
         except Exception as ex:
             return [ex]
@@ -1939,22 +1925,6 @@ def _not_idle(m: MemberRun) -> str:
             return f"the member is {m.state}."
 
 
-# What ended the swarm from outside when no sample limit was held: for a cancellation,
-# what the sample shows, or "unknown" when the sample does not explain it; for a
-# foreign error, "unknown" only while the sample shows an outside cause, since which
-# came first is not known, and None otherwise.
-def _exhaustion(error: BaseException | None) -> str | None:
-    if error is not None and _errors(error) is not None:
-        return None if _sample_cause() is None else "unknown"
-    # a cancellation leaving the run is never the swarm's own: its scopes catch those
-    return _sample_cause() or "unknown"
-
-
-# An error without its cancellations, or None when it has nothing else.
-def _errors(error: BaseException) -> BaseException | None:
-    return as_group(error).split(anyio.get_cancelled_exc_class())[1]
-
-
 # A resumed sample restores each member's history and store and the sample's limits,
 # but not the bus, the board or the swarm's caps, so a resumed swarm would come back
 # inconsistent. inspect_ai gives a sample without checkpointing the no-op checkpointer.
@@ -1964,19 +1934,6 @@ def _refuse_checkpointing() -> None:
         raise PrerequisiteError(
             "Checkpoint and resume are not supported for swarms yet. Set `checkpoint=False` on `Task()` or `eval()`, or remove every checkpoint setting, including `--checkpoint` and `INSPECT_EVAL_CHECKPOINT`."
         )
-
-
-# The outside cause the sample shows, or None.
-def _sample_cause() -> str | None:
-    active = sample_active()
-    if active is not None and active.interrupt_action is not None:
-        return "operator"
-    if active is not None and active.limit_exceeded_error is not None:
-        return f"sample_limit:{active.limit_exceeded_error.type}"
-    time = sample_limits().time
-    if time.limit is not None and time.usage >= time.limit:
-        return "sample_limit:time"
-    return None
 
 
 # A verifier's result, checked as returned rather than as annotated (task code), by

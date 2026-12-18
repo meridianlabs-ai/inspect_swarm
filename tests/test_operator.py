@@ -430,7 +430,7 @@ async def test_an_interrupt_cancels_a_subagent_and_spares_background_work() -> N
     # the member's background work outlived the interrupt
     assert log == ["background finished"]
     [a] = [m for m in ran.ledger.members if m.name == "a"]
-    assert (a.background_started, a.background_cancelled) == (1, 0)
+    assert a.background_started == 1
 
 
 @pytest.mark.anyio
