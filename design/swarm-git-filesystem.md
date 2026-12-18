@@ -1,5 +1,7 @@
 # Inspect Swarm: a git-backed filesystem for members
 
+**Not planned** (decision: Ransom, 2026-12-18): kept as a record with known gaps. The hub core and the final write are now specified by [the git channel design](swarm-git-channel.md) and `src/inspect_swarm/_git.py`, which replaces this design's ownership of the hub core's text (decision: Ransom, 2026-12-09).
+
 ## Overview
 
 With `channels=["git_filesystem"]`, every member of a swarm works in a directory of its own, its *checkout*, holding a copy of the team's shared files, and the swarm keeps the copies in step through a git repository that only the harness controls. The repository is seeded from a directory the task prepared. At each of a member's turn boundaries the swarm *syncs* its checkout: it records what changed there since the last sync as one commit, merges that into the repository, and writes the merged result back into the checkout, so the member starts every turn with its peers' latest changes. When every member has ended, the swarm writes the team's change into the task's directory, the files the team added or changed and the deletions of files it removed, with the same final write as the git channel, and leaves everything else there as the task had it, the task's own `.git` and build outputs included, so a repository scorer runs there as it would after a single agent.
