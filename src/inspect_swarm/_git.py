@@ -1294,7 +1294,8 @@ _CHANGES = {"A": "added", "D": "deleted", "M": "modified", "T": "modified"}
 
 # bytes as text, with any that are not UTF-8 escaped
 def _text(value: bytes) -> str:
-    return value.decode(errors="backslashreplace")
+    # a backslash doubled, so that an escaped byte reads apart from the same characters
+    return value.replace(b"\\", b"\\\\").decode(errors="backslashreplace")
 
 
 def _check_branch(name: str, tips: Mapping[str, str]) -> None:

@@ -12,10 +12,12 @@ from inspect_ai.util._sandbox.context import (
     sandbox_default_context_var,  # pyright: ignore[reportPrivateUsage]
     sandbox_environments_context_var,  # pyright: ignore[reportPrivateUsage]
 )
+from inspect_ai.util._sandbox.environment import SandboxUserUnsupportedError
+from inspect_ai.util._sandbox.identity import sandbox_file_user_params
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 from pydantic import JsonValue
 
-from .._bus._record import Draft, Record
+from .._bus._record import Draft, Record, thaw_json
 from .._controller._controller import MemberInfo
 from .._git import (
     GitTarget,
@@ -156,16 +158,17 @@ def git(path: str = "/workspace", branch: str = "main") -> Channel:
         The channel.
 
     Raises:
-        ValueError: If `path` is not a normalised path or `branch` is not a name the channel accepts for a shared branch.
+        ValueError: If `path` is not a normalised path, starts with `//` or holds a NUL, or `branch` is not a name the channel accepts for a shared branch.
     """
     if (
         not isinstance(cast(object, path), str)
         or not path
+        or "\0" in path
         or posixpath.normpath(path) != path
         or path.startswith("//")
     ):
         raise ValueError(
-            f"git(): path must be a normalised path, with no '..', repeated or trailing '/', got {path!r}."
+            f"git(): path must be a normalised path without a double leading slash or a NUL, got {path!r}."
         )
     error = (
         branch_name_error(branch, ())
@@ -259,10 +262,22 @@ async def start_git(
                     )
     await check_sandbox_git(default, default_name, default=True)
     users = {} if isolation is None else isolation.identities
+    # git as each member runs it, once per sandbox and user
+    checked: set[tuple[str, str | None]] = set()
     for member, place in places.items():
         user = users[member].user if member in users else None
-        if not place.shared or user is not None:
-            await check_sandbox_git(environments[place.sandbox], place.sandbox, user)
+        if (place.sandbox, user) in checked:
+            continue
+        checked.add((place.sandbox, user))
+        env = environments[place.sandbox]
+        try:
+            # a push reads its transfer as the member's user
+            sandbox_file_user_params(env, "read_file", user)
+        except SandboxUserUnsupportedError as ex:
+            raise RuntimeError(
+                f"git channel: sandbox {place.sandbox!r} cannot read a file as a member's user, which every push needs: {ex}"
+            ) from ex
+        await check_sandbox_git(env, place.sandbox, user)
     if isolation is not None:
         await check_git_path(default, channel.path)
     hub = await seed_hub(default, channel.path, channel.branch)
@@ -293,30 +308,58 @@ async def start_git(
     return GitStart(hub, clones, {m: p.told for m, p in places.items()})
 
 
+# A shell function that sets $d to the nearest directory at or above $1 that exists, and
+# $s to the rest of $1 below it ('' when $1 is a directory).
+_NEAREST = r"""
+nearest() {
+  d=$1 s=
+  while [ ! -d "$d" ]; do s=/${d##*/}$s; d=$(dirname -- "$d"); done
+}
+"""
+
+# Prints, each ended by a NUL, the default sandbox's working directory and then each
+# argument's physical path, symbolic links resolved in the part that exists.
+_RESOLVE = (
+    _NEAREST
+    + r"""
+here=$(pwd -P) || exit 1
+printf '%s\0' "$here"
+for p; do
+  nearest "$p"
+  r=$(cd -P -- "$d" && pwd -P) || exit 1
+  printf '%s%s\0' "${r%/}" "$s"
+done
+"""
+)
+
+
 # In a shared sandbox: refuses a task directory that is, contains or lies inside the
-# clones' tree, a clone or a read-write share, and, without isolation, a sandbox whose
-# working directory, where members start, is the task directory or lies inside it.
+# clones' tree, a clone or a read-write share, each compared by its physical path, and,
+# without isolation, a sandbox whose working directory, where members start, is the
+# task directory or lies inside it.
 async def _check_shared(
     channel: GitChannel,
     hub: Hub,
     places: Mapping[str, ClonePlace],
     isolation: IsolationSetup | None,
 ) -> None:
-    result = await privileged_shell(hub.sandbox, "pwd -P", user=None)
-    if not result.success:
-        raise RuntimeError(
-            f"git channel: could not read the default sandbox's working directory: {result.stderr.strip()}"
-        )
-    cwd = result.stdout.removesuffix("\n")
-    task = hub.task_dir or posixpath.normpath(posixpath.join(cwd, channel.path))
-
     # each clone is <tree>/<member>/work
+    clones = {place.dir: "a member's clone" for place in places.values()}
     trees = {
         posixpath.normpath(
-            posixpath.join(cwd, place.dir, "..", "..")
+            posixpath.join(place.dir, "..", "..")
         ): "the tree of the members' clones"
         for place in places.values()
     }
+    given = [channel.path, *trees, *clones]
+    result = await privileged_shell(hub.sandbox, _RESOLVE, *given, user=None)
+    if not result.success:
+        raise RuntimeError(
+            f"git channel: could not resolve the paths in the default sandbox: {result.stderr.strip()}"
+        )
+    cwd, task, *resolved = [p or "/" for p in result.stdout.split("\0")[:-1]]
+    real = dict(zip(given[1:], resolved, strict=True))
+    trees = {real[tree]: what for tree, what in [*trees.items(), *clones.items()]}
     if isolation is not None:
         trees.update(
             {
@@ -337,7 +380,8 @@ async def _check_shared(
 
 
 # With a sandbox per member: refuses `path` where two sandboxes the channel uses share
-# its storage (a volume mounted at `path` in both), found by its device and inode.
+# its storage (a volume mounted at `path` in both, or above it), found by the device and
+# inode of the nearest directory at or above it that exists, and the rest of the path.
 async def _check_storage(
     path: str,
     default_name: str,
@@ -352,7 +396,7 @@ async def _check_storage(
             continue
         result = await privileged_shell(
             env,
-            'if [ -e "$1" ]; then stat -L -c "%d:%i" -- "$1"; fi',
+            _NEAREST + 'nearest "$1" && stat -c "%d:%i" -- "$d" && printf "%s\\n" "$s"',
             path,
             user=None,
         )
@@ -360,9 +404,7 @@ async def _check_storage(
             raise RuntimeError(
                 f"git channel: could not inspect {path!r} in sandbox {name!r}: {result.stderr.strip()}"
             )
-        identity = result.stdout.strip()
-        if not identity:
-            continue
+        identity = result.stdout
         other = seen.setdefault(identity, name)
         if other != name:
             raise RuntimeError(
@@ -385,6 +427,14 @@ def _default_sandbox() -> tuple[str, SandboxEnvironment]:
 class _Push:
     id: str
     member: str
+
+
+# admit()'s refusal of a push that does not fast-forward its branch, with the pushes it
+# reports, which the tool records as read; the bus raises it as it is
+class _Refused(ToolError):
+    def __init__(self, message: str, pushes: list[str]) -> None:
+        super().__init__(message)
+        self.pushes = pushes
 
 
 # The shared repository's branches in one swarm run: each branch's tip, which only
@@ -430,9 +480,22 @@ class GitState:
     def admit(self, record: Record) -> None:
         assert record.op is not None
         branch = cast(str, record.op["branch"])
-        if self.tips.get(branch) != record.op.get("old"):
-            raise ToolError(
-                f"the shared branch {branch!r} moved while the push was checked. Call git_fetch, merge or rebase onto origin/{branch}, resolve any conflicts, commit and push again."
+        if self.tips.get(branch) != record.op.get("old") or not record.op.get(
+            "fast_forward"
+        ):
+            # the branch's tip and the pushes the member has not fetched, read together
+            pushes = self._pushes.get(branch, [])[
+                self._fetched[record.sender].get(branch, 0) :
+            ]
+            unfetched = (
+                f" Pushes to it you have not fetched: {', '.join(f'{p.id} {p.member}' for p in pushes)}."
+                if pushes
+                else ""
+            )
+            raise _Refused(
+                f"git_push was refused: your {branch} does not fast-forward the shared {branch}, which is at {_short(self.tips[branch])}.{unfetched} "
+                f"Call git_fetch, merge or rebase onto origin/{branch}, resolve any conflicts, commit and push again.",
+                [p.id for p in pushes],
             )
         error = branch_name_error(branch, self.tips)
         if error is not None:
@@ -443,7 +506,8 @@ class GitState:
         branch = cast(str, record.op["branch"])
         self.tips[branch] = cast(str, record.op["new"])
         self._pushes.setdefault(branch, []).append(_Push(record.id, record.sender))
-        return [], None
+        # the push's operation, for its `delivered` evidence as for its `sent`
+        return [], cast(dict[str, JsonValue], thaw_json(record.op))
 
     # the tools
 
@@ -500,36 +564,32 @@ class GitState:
                 name = check.branch
                 if check.outcome == "up_to_date":
                     return f"{name} is up to date: the shared {name} is already at {_short(check.new)}."
-                if check.outcome == "diverged":
-                    pushes = self._pushes.get(name, [])[
-                        self._fetched[member].get(name, 0) :
-                    ]
-                    if pushes:
-                        self._bus.read(CHANNEL, [p.id for p in pushes])
-                    unfetched = (
-                        f" Pushes to it you have not fetched: {', '.join(f'{p.id} {p.member}' for p in pushes)}."
-                        if pushes
-                        else ""
-                    )
-                    raise ToolError(
-                        f"git_push was refused: your {name} does not fast-forward the shared {name}, which is at {_short(tips[name])}.{unfetched} "
-                        f"Call git_fetch, merge or rebase onto origin/{name}, resolve any conflicts, commit and push again."
-                    )
-                changes = await push_changes(
-                    start.hub, check.old, check.new, _MAX_LISTED
+                # a push that does not fast-forward is refused at admission, as one
+                # whose branch moved while it was checked
+                fast_forward = check.outcome == "update"
+                changes = (
+                    await push_changes(start.hub, check.old, check.new, _MAX_LISTED)
+                    if fast_forward
+                    else {}
                 )
-                delivery = await self._bus.deliver(
-                    Draft(
-                        CHANNEL,
-                        "push",
-                        op={
-                            "branch": name,
-                            "old": check.old,
-                            "new": check.new,
-                            **changes,
-                        },
+                try:
+                    delivery = await self._bus.deliver(
+                        Draft(
+                            CHANNEL,
+                            "push",
+                            op={
+                                "branch": name,
+                                "old": check.old,
+                                "new": check.new,
+                                "fast_forward": fast_forward,
+                                **changes,
+                            },
+                        )
                     )
-                )
+                except _Refused as refused:
+                    if refused.pushes:
+                        self._bus.read(CHANNEL, refused.pushes)
+                    raise
             record = delivery.record
             if check.old is None:
                 return f"Pushed {name} as {record.id}: a new shared branch at {_short(check.new)}."

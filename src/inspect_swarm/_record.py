@@ -232,7 +232,7 @@ class SwarmResultRecord(BaseModel):
     """With the `git` channel: the commit the shared repository started from, which holds the files of the task's `path` when the swarm started. `None` without the channel."""
 
     git_result_commit: str | None = None
-    """With the `git` channel: the tip of the channel's branch when the members had ended, whose difference from `git_seed_commit` was written into `path`. The repository at `path` does not hold it. `None` without the channel, or when that write failed (the `git_final` event says why)."""
+    """With the `git` channel: the tip of the channel's branch when the members had ended, whose difference from `git_seed_commit` was written into `path`. The final write adds no commit to the repository at `path`. `None` without the channel, or when that write failed (the `git_final` event says why)."""
 
     # serialized as Inspect serializes a sample (`EvalSample`), which keeps NaN and
     # infinities, the members' outputs included

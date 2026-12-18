@@ -70,7 +70,7 @@ def users(
 ) -> UserIsolation:
     """Run each member as its own Linux user in one shared sandbox.
 
-    When the swarm starts, before any member does, it creates a non-root user `swarm-<member>` for each member, with a new private home directory (the image's `/etc/skel` is not copied), sets up the read-write shares, checks the read-only ones, and checks that the boundaries hold by running commands as the members. It refuses to start if any check fails. Each member then runs inside a sandbox identity scope, so that the built-in tools that run commands in the sandbox (`bash()`, `python()`, `bash_session()`, `text_editor()`, `grep()`, `list_files()` and the `read_file()` tool) run as its user and start in its home. Custom tools' `exec()`, `read_file()` and `write_file()` calls that name no user also run as the member. Raw `exec()` calls keep the sandbox's working directory unless they pass `cwd`; use absolute paths for raw file calls. Its preamble tells it its user and directories.
+    When the swarm starts, before any member does, it creates a non-root user `swarm-<member>` for each member, with a new private home directory (the image's `/etc/skel` is not copied), sets up the read-write shares, checks the read-only ones, and checks that the boundaries hold by running commands as the members. It refuses to start if any check fails. Each member then runs inside a sandbox identity scope, so that the built-in tools that run commands in the sandbox (`bash()`, `python()`, `bash_session()`, `text_editor()`, `grep()`, `list_files()` and the `read_file()` tool) run as its user and start in its home, or in its clone with the `git` channel; `$HOME` stays the same. Custom tools' `exec()`, `read_file()` and `write_file()` calls that name no user also run as the member. Raw `exec()` calls keep the sandbox's working directory unless they pass `cwd`; use absolute paths for raw file calls. Its preamble tells it its user and directories.
 
     When a member ends, the swarm kills every process still running as its user, and records what it found in the member's result (`MemberResult.reap`). If processes survive, or the sandbox does not answer, the result record's `isolation_incomplete` is `True`. When the swarm ends, it records who owns the files in the read-write shares and in `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock` and the other world-writable directories on the root filesystem, as a `census` evidence event.
 
@@ -90,7 +90,7 @@ def users(
 
     Args:
         sandbox: The sandbox environment the members share, by its name in the sample. `default` is the sample's default sandbox.
-        home: Each member's private directory, which is also its `$HOME` and where its tools start. `{member}` stands for the member's name and must be in the last path component.
+        home: Each member's private directory, which is also its `$HOME` and where its tools start (in its clone with the `git` channel). `{member}` stands for the member's name and must be in the last path component.
         shared: The directories every member shares, each read-write (`rw`) or read-only (`ro`). A `rw` share's files stay group-writable whatever a member's umask, through a default ACL. A `ro` share is used as it is. Directories that do not exist are created.
         peers: `none`: only the member can read its home. `read`: every member can read every other member's home, but not change it.
 
@@ -582,7 +582,8 @@ check_chain() {
 # owned by root and not writable by group or others (created so where missing); and
 # every entry below `path` is owned by root, is not writable by group or others (but a
 # symbolic link) and has no ACL. So no member can change what the final write keeps,
-# or redirect what it writes.
+# or redirect what it writes. Members' clones borrow the objects of `path`'s repository,
+# so everything in its .git/objects must be readable by others.
 # $1 path
 _GIT_PATH = (
     _PRELUDE
@@ -596,6 +597,11 @@ check_chain "$path" "the git channel's path"
 open=$(find -P "$path" \( ! -uid 0 -printf '%p is owned by uid %U' -quit \) -o \( ! -type l -perm /022 -printf '%p is mode %m' -quit \) 2>&1) \
   || fail "could not scan all of $path: $(printf '%s' "$open" | head -n 1)"
 [ -z "$open" ] || fail "under users isolation everything below $path must be owned by root and not writable by group or others, so that no member can change it: $open"
+if [ -d "$path/.git/objects" ]; then
+  hidden=$(find -P "$path/.git/objects" ! -type l \( \( -type d ! -perm -005 \) -o \( ! -type d ! -perm -004 \) \) -printf '%p is mode %m' -quit 2>&1) \
+    || fail "could not scan all of $path/.git/objects: $(printf '%s' "$hidden" | head -n 1)"
+  [ -z "$hidden" ] || fail "under users isolation members read the task's history from $path/.git/objects, so everything there must be readable by others: $hidden"
+fi
 acls=$(getfacl -R -P -n -p -E --skip-base -- "$path" 2>&1) \
   || fail "could not read the ACLs in $path: $(printf '%s' "$acls" | grep -v '^#' | head -n 1)"
 bad=$(printf '%s\n' "$acls" | grep -v -e '^#' -e '^$' | head -n 1)

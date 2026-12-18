@@ -11,6 +11,7 @@ from anyio import TaskInfo
 from anyio.abc import TaskGroup
 from inspect_ai._control.operator import operator_group
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.working import known_work
 from inspect_ai.agent import Agent, AgentState
 from inspect_ai.log._samples import sample_active
@@ -20,7 +21,8 @@ from inspect_ai.util import Limit, LimitExceededError, current_span_id, sample_l
 from inspect_ai.util._checkpoint.checkpointer_noop import (
     _NoopCheckpointer,  # pyright: ignore[reportPrivateUsage]
 )
-from inspect_ai.util._limit import limit_scope_marker
+from inspect_ai.util._limit import first_or_combined_limit, limit_scope_marker
+from inspect_ai.util._sandbox.environment import SandboxTimeoutError
 from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
@@ -379,6 +381,15 @@ _TOPOLOGY_REASONS = frozenset({"all_done", "submitted", "verified", "quiescence"
 # the git channel's final write is bounded by this, since a provider's calls need not
 # time out
 _FINAL_WRITE_TIMEOUT = 600.0
+
+
+# Whether Inspect scores a sample that `error` ends: a limit (the one Inspect takes from
+# a group), an operator's termination or a timeout that is not the sandbox's.
+def _scorable(error: BaseException) -> bool:
+    ending = first_or_combined_limit(error)
+    return isinstance(ending, (LimitExceededError, TerminateSampleError)) or (
+        isinstance(ending, TimeoutError) and not isinstance(ending, SandboxTimeoutError)
+    )
 
 
 # start()'s refusal once a stop has begun. A controller that resumed before the stop's
@@ -993,16 +1004,20 @@ class SwarmRun:
                     raise
                 # the members have settled, however the run ended: the team's result
                 # is written before the final step, and a write that fails is the
-                # sample's error, in place of a held limit, or noted on the error that
-                # ended the run
+                # sample's error, in place of a held limit or an ending Inspect would
+                # score, or noted on the error that ended the run
                 failure = await self._write_result()
                 if failure is not None:
-                    if error is None:
-                        error = failure
-                    else:
+                    if error is not None and not _scorable(error):
                         error.add_note(
                             f"When the swarm ended: {type(failure).__name__}: {failure}"
                         )
+                    else:
+                        if error is not None:
+                            failure.add_note(
+                                f"The swarm had ended on: {type(error).__name__}: {error}"
+                            )
+                        error = failure
                 if error is None and self._isolation is not None:
                     await self._census(self._isolation)
                 if error is None:
