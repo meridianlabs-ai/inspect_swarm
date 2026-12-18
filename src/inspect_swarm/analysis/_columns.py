@@ -21,11 +21,15 @@ def swarm_ledger(sample: EvalSample) -> SwarmLedger | None:
         The ledger, or `None` for a sample with no ledger.
 
     Raises:
-        ValueError: The sample has a ledger this inspect_swarm cannot read, such as a version other than 1 or 2.
+        ValueError: The sample has a ledger this inspect_swarm cannot read, such as one with no version or a version other than 1 or 2.
     """
     data = sample.store.get(LEDGER_KEY)
     if data is None:
         return None
+    if "version" not in data:
+        raise ValueError(
+            f"Sample {sample.id} (epoch {sample.epoch}) has a ledger this inspect_swarm cannot read: it has no version"
+        )
     try:
         return SwarmLedger.model_validate(data)
     except ValidationError as ex:

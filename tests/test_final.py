@@ -1876,6 +1876,9 @@ def _assert_final_step_ended(kind: str) -> None:
     else:
         assert record.members[0].verdict is None
     assert ledger.interrupted
+    # the verifier makes no model call, so ending it leaves nothing missing
+    assert ledger.calls.errored == 0
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @pytest.mark.anyio

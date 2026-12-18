@@ -586,7 +586,7 @@ async def test_the_hard_stop_cancels_a_members_background_work(
         swarm(
             member(
                 spawner(
-                    scripted_model(),
+                    scripted_model(cost=0.01),
                     [_Child("held", [_sleep(3600)])],
                     log,
                     # in the drain case the agent returns during the swarm's grace
@@ -605,8 +605,10 @@ async def test_the_hard_stop_cancels_a_members_background_work(
     [line] = ledger.members
     assert line.background_started == 1
     assert line.cancelled
-    # the child was cancelled with no call outstanding
+    # the child was cancelled with no call outstanding, so the hard stop alone leaves
+    # the totals complete
     assert ledger.calls.errored == 0
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @agent

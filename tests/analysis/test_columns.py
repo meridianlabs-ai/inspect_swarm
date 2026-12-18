@@ -293,8 +293,16 @@ def test_swarm_ledger_reads_a_version_1_ledger() -> None:
     assert "suspended_cost" not in dump["swarm"]
 
 
-def test_swarm_ledger_refuses_a_ledger_it_cannot_read() -> None:
-    sample = _sample(1, {}, {**_ledger(), "version": 3})
+@pytest.mark.parametrize("version", [3, None])
+def test_swarm_ledger_refuses_a_ledger_it_cannot_read(version: int | None) -> None:
+    data = _ledger()
+    # a ledger without its version is not read as the current one
+    data = (
+        {**data, "version": version}
+        if version is not None
+        else {k: v for k, v in data.items() if k != "version"}
+    )
+    sample = _sample(1, {}, data)
     with pytest.raises(
         ValueError, match="Sample 1 .*ledger this inspect_swarm cannot read"
     ):

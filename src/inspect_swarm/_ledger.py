@@ -79,7 +79,7 @@ class Calls(BaseModel):
     """Model events replayed from the cache (`cache="read"`). They cost nothing."""
 
     errored: int = 0
-    """Model calls that ended in an error or were cancelled, plus the requests a provider's client retried inside one call. Their usage is unknown."""
+    """Model calls whose last event showed an error or was still pending when the ledger closed, plus the requests a provider's client retried inside one call. Their usage is unknown."""
 
     no_usage: int = 0
     """Model calls that completed with output but no usage."""
@@ -174,13 +174,13 @@ class SwarmLedger(BaseModel):
     """The reason the swarm stopped its members, from the first stop begun: `sample_limit` when a sample token, cost, turn or message limit began it. `None` when no stop began, and in place of `operator` when the swarm failed or was cancelled."""
 
     ended_by: str | None
-    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. Other outside causes are recorded on the sample, not here: the sample's time or working limit in its `limit` and a `SampleLimitEvent`, and an operator interruption in a `SampleLimitEvent` of type `operator`. Only the operator's `score` action also sets the sample's `limit`."""
+    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. Other outside causes are recorded on the sample, not here. During solving, Inspect normally records a time or working limit in `sample.limit` and a `SampleLimitEvent`. An operator interruption is a `SampleLimitEvent` of type `operator`, and only the operator's `score` action also sets `sample.limit`. A scoring timeout can leave a time event and an error without a limit. If cleanup fails, the sample may record only that error."""
 
     interrupted: bool
     """An error or a cancellation ended the swarm before or during its final step. A sample limit the swarm stopped on does not, even when it ended the final step."""
 
     total_complete: bool
-    """No call is known to be missing from the swarm's usage and cost: every model event in the swarm's span tree completed with priced usage, the swarm meter recorded no call with usage but no cost, and every model in `sample_delta` is priced. Cache replays incur no new charge and need no usage report. The ledger counts the model events it observes before it closes, so a cancelled attempt whose event is published later can be missing even when `total_complete` is true."""
+    """No call is known to be missing from the swarm's usage and cost: every model event in the swarm's span tree completed with priced usage, the swarm meter recorded no call with usage but no cost, and every model in `sample_delta` is priced. Cache replays incur no new charge and need no usage report. Completeness relies on the prices Inspect records: a native compaction served by a fallback model can be priced at the requested model's rate and still count as complete. The ledger counts the model events it observes before it closes, so a cancelled attempt whose event is published later can be missing even when `total_complete` is true."""
 
     attribution_complete: bool
     """`total_complete`, and the swarm meter recorded all the sample used over the swarm's lifetime: `unattributed` is zero, to within rounding."""
