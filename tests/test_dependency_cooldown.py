@@ -5,8 +5,10 @@
 # toolchain comes from a hashed requirements file. Testing against the newest
 # releases happens in meridianlabs-ai/canaries, outside this repository.
 
+import os
 import pathlib
 import re
+import subprocess
 import tomllib
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -340,7 +342,7 @@ def test_builds_use_the_hashed_toolchain_without_isolation() -> None:
         for where, job, _ in jobs()
         if job.get("uses", "").startswith(SHARED_BUILD)
     ]
-    assert shared == ["publish.yaml:build"]
+    assert shared == ["release.yaml:build"]
 
 
 # The build runs in the shared workflow, in a job with no publishing
@@ -374,7 +376,7 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
         or job["steps"][0].get("with") != DOWNLOAD_INPUTS
     ]
     assert unlinked == [], f"download only the shared build artifact in {unlinked}"
-    build = yaml.safe_load((WORKFLOWS / "publish.yaml").read_text())["jobs"]["build"]
+    build = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["build"]
     assert build["uses"].startswith(SHARED_BUILD), build["uses"]
     ref = build["uses"].split("@")[1].split()[0]
     assert re.fullmatch(r"[0-9a-f]{40}", ref), "pin a 40-character SHA"
@@ -389,19 +391,108 @@ def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
         if isinstance(permissions, dict)
         and cast(dict[str, str], permissions).get("id-token") == "write"
     ]
-    assert holders == ["publish.yaml:publish", "publish.yaml:docs"]
-    docs = yaml.safe_load((WORKFLOWS / "publish.yaml").read_text())["jobs"]["docs"]
+    assert holders == ["release.yaml:publish", "release.yaml:docs"]
+    docs = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["docs"]
     assert docs["permissions"] == {
         "contents": "read",
         "pages": "write",
         "id-token": "write",
     }
-    assert docs["needs"] == "publish"
-    assert docs["if"] == "${{ github.event_name == 'release' }}"
+    assert docs["needs"] == ["release-please", "publish"]
     workflow, ref = docs["uses"].split("@")
     assert workflow == "meridianlabs-ai/actions/.github/workflows/publish-docs.yml"
     assert re.fullmatch(r"[0-9a-f]{40}", ref.split()[0]), "pin a 40-character SHA"
     assert docs["with"]["extras"] == "doc"
+
+
+# Releases are built, published, documented and announced only in the run of
+# the shared Release Please workflow, from its release_created and tag_name
+# outputs, which it sets only for a release that passed its checks. No
+# workflow starts on a release event.
+def test_releases_publish_only_from_the_checked_release_outputs() -> None:
+    triggers = {
+        path.name: [on] if isinstance(on, str) else list(on)
+        for path in workflows()
+        for workflow in [yaml.safe_load(path.read_text())]
+        for on in [workflow.get("on", workflow.get(True))]
+    }
+    assert [name for name, on in triggers.items() if "release" in on] == []
+    release = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    workflow, ref = release["release-please"]["uses"].split("@")
+    assert workflow == (
+        "meridianlabs-ai/actions/.github/workflows/release-please-python.yml"
+    )
+    assert re.fullmatch(r"[0-9a-f]{40}", ref.split()[0]), "pin a 40-character SHA"
+    released = "${{ needs.release-please.outputs.release_created }}"
+    ungated = [
+        name
+        for name, job in release.items()
+        if name != "release-please"
+        and (job.get("if") != released or "release-please" not in job_needs(job))
+    ]
+    assert ungated == []
+    assert set(release) == {
+        "release-please",
+        "release-commit",
+        "build",
+        "notify-approval",
+        "publish",
+        "docs",
+        "announce",
+    }
+    assert "release-commit" in job_needs(release["build"])
+    tag = "${{ needs.release-please.outputs.tag_name }}"
+    assert release["docs"]["with"]["tag"] == tag
+    # A failed Slack post must not stop the publish: the ping runs in its own
+    # job, which no job needs, and not inside the release-please job.
+    assert release["release-please"]["with"]["approval-ping"] is False
+    assert [
+        n for n, job in release.items() if "notify-approval" in job_needs(job)
+    ] == []
+
+
+def job_needs(job: dict[str, Any]) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
+
+
+# The release-commit job stops the release unless the checked tag is on the
+# run's commit, which is the commit the shared build checks out.
+@pytest.mark.parametrize(
+    "tag_commit,passes",
+    [("a" * 40, True), ("b" * 40, False), ("", False)],
+    ids=["tag-on-run-commit", "tag-on-other-commit", "tag-not-on-a-commit"],
+)
+def test_release_commit_requires_the_tag_on_the_run_commit(
+    tmp_path: pathlib.Path, tag_commit: str, passes: bool
+) -> None:
+    job = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"][
+        "release-commit"
+    ]
+    [step] = job["steps"]
+    assert step["env"]["TAG"] == "${{ needs.release-please.outputs.tag_name }}"
+    # A stand-in for gh: it answers the tag lookup the way the API's --jq
+    # filter would, and fails any other call.
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        '[ "$1 $2" = "api repos/owner/repo/git/ref/tags/1.2.3" ] || exit 2\n'
+        'printf "%s\\n" "$TAG_COMMIT"\n'
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "TAG": "1.2.3",
+            "GH_REPO": "owner/repo",
+            "GITHUB_SHA": "a" * 40,
+            "TAG_COMMIT": tag_commit,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
 
 
 def test_no_workflow_opts_out_of_the_cooldown() -> None:
