@@ -1320,6 +1320,15 @@ def _written_ledger(transcript: Transcript) -> SwarmLedger:
     # the store entry is the same record
     assert event.member is None
     assert store().get(LEDGER_KEY) == event.data
+    # version 2 writes none of the fields it dropped, which the reader would ignore
+    data = event.data
+    assert data["version"] == 2
+    assert not {"native_compaction_classes", "resumed", "final_cancelled"} & set(data)
+    meters = [data["runtime"], data["final"], data["swarm"]]
+    for line in cast(list[dict[str, Any]], data["members"]):
+        assert "background_cancelled" not in line
+        meters.append(line["meter"])
+    assert not any("suspended_cost" in cast(dict[str, Any], m) for m in meters)
     return SwarmLedger.model_validate(event.data)
 
 
@@ -2242,6 +2251,36 @@ async def test_ledger_counts_a_hard_stopped_call_as_errored() -> None:
     assert (m.status, m.cancelled) == ("cancelled", True)
     assert m.calls == Calls(errored=1)
     assert ledger.stop_reason == "all_done"
+    assert not ledger.total_complete
+
+
+@agent
+def _pending_call() -> Agent:
+    # publishes a model event as a bridge sink does when a call starts, and never
+    # updates it, as when the call's update comes after the swarm has ended
+    async def execute(state: AgentState) -> AgentState:
+        transcript()._event(  # pyright: ignore[reportPrivateUsage]
+            ModelEvent(
+                model="mockllm/model",
+                input=[],
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+                output=ModelOutput(),
+                pending=True,
+            )
+        )
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+async def test_ledger_counts_a_call_still_pending_at_the_end_as_errored() -> None:
+    ledger = await _ledger(swarm(_pending_call(), channels=[]))
+    [m] = ledger.members
+    assert m.calls == Calls(errored=1)
+    assert ledger.calls == Calls(errored=1)
     assert not ledger.total_complete
 
 

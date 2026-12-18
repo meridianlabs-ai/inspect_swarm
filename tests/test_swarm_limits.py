@@ -1428,6 +1428,9 @@ async def test_a_cancellation_from_outside_records_no_end() -> None:
         None,
         True,
     )
+    # the cancellation ended work with no call outstanding, so nothing is missing
+    assert ledger.calls.errored == 0
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @contextmanager

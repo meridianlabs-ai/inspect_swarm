@@ -122,6 +122,24 @@ def _caps(
     return {"cost": cost, "tokens": tokens, "time": time}
 
 
+def _v1_ledger(complete: bool) -> dict[str, Any]:
+    # a ledger written before version 2 dropped these fields
+    old = _ledger(complete=complete)
+    old.update(
+        version=1,
+        native_compaction_classes=[] if complete else ["NativeCompaction"],
+        final_cancelled=not complete,
+        resumed=False,
+        ended_by=None if complete else "operator",
+    )
+    for meter in (old["runtime"], old["final"], old["swarm"]):
+        meter["suspended_cost"] = 0.0
+    for line in old["members"]:
+        line["background_cancelled"] = 0 if complete else 1
+        line["meter"]["suspended_cost"] = 0.0
+    return old
+
+
 def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None:
     capped = _ledger(members=3)
     capped["caps"] = _caps(9.5, 1000.0, 60.0)
@@ -143,6 +161,8 @@ def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None
                 ),
                 _sample("incomplete", {"a": _priced(1.0)}, incomplete),
                 _sample("counted", {"a": _priced(1.0)}, counted),
+                # a complete version 1 ledger beside version 2 ones
+                _sample("v1", {"a": _priced(1.0)}, _v1_ledger(complete=True)),
                 # not a swarm, so nothing judged its spend
                 _sample("no-ledger", {"a": _priced(0.25)}),
             ]
@@ -185,6 +205,7 @@ def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None
             swarm_unpriced=4,
             swarm_unpriced_models='["swarm-model"]',
         ),
+        "v1": swarm | dict(swarm_cost=1.0),
         "no-ledger": {name: None for name in _SWARM}
         | dict(
             swarm_cost=0.25,
@@ -257,21 +278,7 @@ def test_swarm_ledger_is_none_without_a_ledger() -> None:
 
 
 def test_swarm_ledger_reads_a_version_1_ledger() -> None:
-    # written before version 2 dropped these fields
-    old = _ledger(complete=False)
-    old.update(
-        version=1,
-        native_compaction_classes=["NativeCompaction"],
-        final_cancelled=True,
-        resumed=True,
-        ended_by="operator",
-    )
-    for meter in (old["runtime"], old["final"], old["swarm"]):
-        meter["suspended_cost"] = 0.0
-    for line in old["members"]:
-        line["background_cancelled"] = 1
-        line["meter"]["suspended_cost"] = 0.0
-    ledger = swarm_ledger(_sample(1, {}, old))
+    ledger = swarm_ledger(_sample(1, {}, _v1_ledger(complete=False)))
     assert ledger is not None
     assert (ledger.version, ledger.ended_by, ledger.total_complete) == (
         1,
@@ -279,6 +286,11 @@ def test_swarm_ledger_reads_a_version_1_ledger() -> None:
         False,
     )
     assert [m.name for m in ledger.members] == ["m0", "m1"]
+    # the fields version 2 dropped are not kept
+    dump = ledger.model_dump()
+    assert not {"native_compaction_classes", "resumed", "final_cancelled"} & set(dump)
+    assert not any("background_cancelled" in m for m in dump["members"])
+    assert "suspended_cost" not in dump["swarm"]
 
 
 def test_swarm_ledger_refuses_a_ledger_it_cannot_read() -> None:

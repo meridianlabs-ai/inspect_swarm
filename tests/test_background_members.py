@@ -601,9 +601,12 @@ async def test_the_hard_stop_cancels_a_members_background_work(
     assert outcome.reason == "swarm_time"
     assert statuses(outcome) == {"x": status}
     assert log == ["held cancelled"]
-    [line] = _ledger(outcome).members
+    ledger = _ledger(outcome)
+    [line] = ledger.members
     assert line.background_started == 1
     assert line.cancelled
+    # the child was cancelled with no call outstanding
+    assert ledger.calls.errored == 0
 
 
 @agent

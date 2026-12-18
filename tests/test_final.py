@@ -2481,6 +2481,10 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
         True,
     )
     assert ledger.interrupted
+    if not catches:
+        # the cancelled call left an error event, so the total is a lower bound
+        assert ledger.calls.errored == 1
+        assert not ledger.total_complete
 
 
 @pytest.mark.anyio

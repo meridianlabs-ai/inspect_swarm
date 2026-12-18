@@ -167,7 +167,7 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 - Depends on: nothing.
 - Implements: [swarm.md Members](swarm.md#members) ("Per-member tool state") and [open question 2](swarm.md#open-questions) (decision: Ransom, 2026-10-09); swarm-api.md implementation plan step 1's second pull request.
 
-**AI-3 (optional). Judging native compactions per call.** Inspect writes a model event for each native compaction it dispatches, so the ledger judges native compactions per call, like generations, and judges completeness from call events alone, with no capability check.
+**AI-3 (optional). Judging native compactions per call.** Inspect writes a model event for each native compaction it dispatches, so the ledger judges native compactions per call, like generations, from the attempts it observes and the prices of the swarm meter and the sample's usage, with no capability check.
 - Owner: inspect_swarm. It needs no inspect_ai work.
 - Files and tests: the ledger (`_ledger.py`), with `tests/test_budget.py`.
 - Depends on: M1-6. Nothing in M1 depends on it.
