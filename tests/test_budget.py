@@ -626,18 +626,15 @@ def _snapshot() -> Generator[None, None, None]:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "unchecked", [suspend_cost_limit, _snapshot], ids=["suspended", "snapshot"]
-)
-async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
-    unchecked: Callable[[], AbstractContextManager[None]],
-) -> None:
-    # with cost metering suspended, or after the solvers, a model call would not find
-    # the sample's cost limit: the start refuses the cap with its own error, not with
-    # the caller's token limit, which is also reached
+async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check() -> (
+    None
+):
+    # with cost metering suspended, a model call would not find the sample's cost
+    # limit: the start refuses the cap with its own error, not with the caller's token
+    # limit, which is also reached
     with (
         _sample(cost=10.0, used_cost=10.0),
-        unchecked(),
+        suspend_cost_limit(),
         token_limit(0),
         pytest.raises(
             ValueError,
@@ -723,15 +720,28 @@ async def test_derive_caps_checks_weight_count_against_roster() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_split_with_no_caps_to_derive_is_refused() -> None:
-    budget = Budget(split="equal", derive=False)
-    with _sample(cost=10.0, tokens=1000):
-        caps = derive_caps(budget, member_count=2)
+@pytest.mark.parametrize(
+    "budget, unchecked",
+    [
+        (Budget(split="equal", derive=False), contextlib.nullcontext),
+        (Budget(split="equal"), _snapshot),
+    ],
+    ids=["derive-false", "snapshot"],
+)
+async def test_a_split_with_no_caps_to_derive_is_refused(
+    budget: Budget, unchecked: Callable[[], AbstractContextManager[None]]
+) -> None:
     # the sample's limits cannot give the swarm caps, so the remedy names the Budget's
-    with pytest.raises(
-        ValueError, match=r"neither\. Set Budget\.cost or Budget\.tokens, or use"
-    ):
-        share_nodes(budget, caps, ["a", "b"])
+    with _sample(cost=10.0, tokens=1000), unchecked():
+        caps = derive_caps(budget, member_count=2)
+        with pytest.raises(
+            ValueError, match=r"neither\. Set Budget\.cost or Budget\.tokens, or use"
+        ):
+            share_nodes(budget, caps, ["a", "b"])
+        # an explicit cap can be split
+        budget = budget.model_copy(update={"cost": 4.0})
+        shares = share_nodes(budget, derive_caps(budget, 2), ["a", "b"])
+    assert [[n.limit for n in nodes] for nodes in shares.values()] == [[2.0], [2.0]]
 
 
 def test_check_cost_data() -> None:
@@ -806,6 +816,7 @@ def test_a_pool_has_no_shares() -> None:
     assert share_nodes(Budget(), caps, ["a", "b"]) == {}
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "split, caps, match",
     [
@@ -820,10 +831,10 @@ def test_a_pool_has_no_shares() -> None:
         ((1e308, 1e308, 5e-324), Caps(10.0, None, "all", None), "cost share of zero"),
     ],
 )
-def test_share_errors(
+async def test_share_errors(
     split: Literal["equal"] | tuple[float, ...], caps: Caps, match: str
 ) -> None:
-    with pytest.raises(ValueError, match=match):
+    with _sample(), pytest.raises(ValueError, match=match):
         share_nodes(Budget(split=split), caps, ["a", "b", "c"])
 
 
