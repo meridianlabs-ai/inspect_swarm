@@ -777,7 +777,7 @@ git config core.hooksPath "${here%?x}/.git/hooks" || exit 1
 _CHECKOUT = r"""
 set -u
 branch=$1 seed=$2
-if ! errors=$(git checkout -q -f -B "$branch" "$seed" 2>&1 > /dev/null) || [ -n "$errors" ]; then
+if ! errors=$(git checkout -q -f -B "$branch" "$seed" 2>&1) || [ -n "$errors" ]; then
   printf '%s\n' "$errors" >&2
   exit 1
 fi

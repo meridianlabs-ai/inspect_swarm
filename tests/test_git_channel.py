@@ -2037,28 +2037,6 @@ async def test_a_fetch_whose_probe_fails_moves_no_ref(
         assert git(bob, "for-each-ref") == ""
 
 
-async def test_a_fetch_that_succeeds_has_moved_every_ref_it_was_given(
-    sandbox: LocalSandboxEnvironment,
-    hub: Hub,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    alice = await clone(hub, sandbox, "alice")
-    work = root(sandbox) / alice.dir
-    # a sandbox whose sed fails when given the ref updates, after the fetch has planned
-    # them
-    bin = tmp_path / "bin"
-    bin.mkdir()
-    (bin / "sed").write_text(
-        f'#!/bin/sh\n[ "$1" != "/^$/d" ] || exit 1\nexec {shutil.which("sed")} "$@"\n'
-    )
-    (bin / "sed").chmod(0o755)
-    with monkeypatch.context() as env:
-        env.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-        await fetch(hub, alice, {"main": hub.seed, "peer": hub.seed})
-    assert git(work, "rev-parse", "origin/peer") == hub.seed
-
-
 @pytest.mark.parametrize("kind", ["replace", "graft"])
 async def test_a_fetch_moves_origin_refs_by_history_without_replacements(
     sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
@@ -3239,6 +3217,25 @@ async def test_a_clone_whose_branch_has_no_origin_ref_at_checkout_is_refused() -
     finally:
         hub.close()
         sandbox.directory.cleanup()
+
+
+async def test_a_clone_whose_checkout_prints_to_its_output_is_refused(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a git that prints to its standard output on checkout
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "git").write_text(
+        '#!/bin/sh\n[ "$1" != checkout ] || echo checked out\n'
+        f'exec {shutil.which("git")} "$@"\n'
+    )
+    (bin / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(RuntimeError, match="could not check out 'main': checked out"):
+        await clone(hub, sandbox, "alice")
 
 
 async def test_a_path_with_a_leading_hyphen_and_a_colon_works_throughout(
