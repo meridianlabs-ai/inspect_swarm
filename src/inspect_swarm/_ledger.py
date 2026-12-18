@@ -83,7 +83,7 @@ class Calls(BaseModel):
     """Model calls whose last event showed an error or was still pending when the ledger closed, plus the requests a provider's client retried inside one call. Their usage is unknown."""
 
     no_usage: int = 0
-    """Model calls that completed with no usage, or with no token count above zero."""
+    """Model calls that completed with no usage report or no positive input, output, total, cache-read or cache-write token count. Reasoning tokens alone do not qualify."""
 
     unpriced: int = 0
     """Model calls that completed with usage but no cost (`total_cost` is `None`)."""
@@ -175,7 +175,7 @@ class SwarmLedger(BaseModel):
     """The reason the swarm stopped its members, from the first stop begun: `sample_limit` when a sample token, cost, turn or message limit began it. `None` when no stop began, and in place of `operator` when the swarm failed or was cancelled."""
 
     ended_by: str | None
-    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. Other outside causes are recorded on the sample, not here. During solving, Inspect normally records a time or working limit in `sample.limit` and a `SampleLimitEvent`. An operator command is a `SampleLimitEvent` of type `operator`, and of those commands only `score` also sets `sample.limit`. Automated termination can produce both records too. A scoring timeout can leave a time event and an error without a limit. If cleanup fails, the sample may record only that error."""
+    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. `ended_by` names only a sample limit the swarm held. Other outside causes, such as an operator interruption, are recorded on the sample by Inspect, not in the ledger."""
 
     interrupted: bool
     """An error or a cancellation ended the swarm before or during its final step. A sample limit the swarm stopped on does not, even when it ended the final step."""

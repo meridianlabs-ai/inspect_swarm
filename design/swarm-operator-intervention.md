@@ -141,7 +141,7 @@ The runtime takes no new stop while it unwinds after an error or a cancellation,
 
 ### The swarm
 
-`SwarmOperator.stop()` calls `stop("operator")`, in the swarm's context, and `operator` is one of the closed set of stop reasons ([swarm-limits.md Stopping](swarm-limits.md#stopping)). It is the swarm's own orderly stop: the controller's run is cancelled, members' levers close, held members end at once, grace and the hard stop follow, and the final step chooses the answer. The swarm then returns, so the sample continues to its scorers, and the ledger's `stop_reason` is `operator`. A stop of a swarm already stopping is `changed: false`. An operator who wants the sample itself ended uses `inspect ctl sample cancel`, which Inspect records as a `SampleLimitEvent` of type `operator`. Neither operator action sets or clears `ended_by`. It names the first sample limit held, or is null if none was held.
+`SwarmOperator.stop()` calls `stop("operator")`, in the swarm's context, and `operator` is one of the closed set of stop reasons ([swarm-limits.md Stopping](swarm-limits.md#stopping)). It is the swarm's own orderly stop: the controller's run is cancelled, members' levers close, held members end at once, grace and the hard stop follow, and the final step chooses the answer. The swarm then returns, so the sample continues to its scorers, and the ledger's `stop_reason` is `operator`. A stop of a swarm already stopping is `changed: false`. An operator who wants the sample itself ended uses `inspect ctl sample cancel`. Neither operator action sets or clears `ended_by`. `ended_by` names only a sample limit the swarm held. Other outside causes, such as an operator interruption, are recorded on the sample by Inspect, not in the ledger.
 
 ## The list
 
