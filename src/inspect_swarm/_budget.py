@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 class Budget(BaseModel):
     """The swarm-wide budget.
 
-    By default the swarm derives its caps from the sample's limits when it starts. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
+    By default the swarm derives its caps from the sample's limits when it starts. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. After the solvers nothing is derived; only the caps given explicitly apply. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
 
     Every field is a plain value, so each can be a task parameter, and two budgets that differ in any field are logged as different arguments.
     """
@@ -115,9 +115,6 @@ class Caps:
     tokens: int | None
     token_type: str
     time: float | None
-    # the sample's limits are live, so the sample-limit watch stops the swarm at them;
-    # False after the solvers (a scorer's swarm), where a derived cap must test itself
-    watched: bool = True
 
 
 def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> Caps:
@@ -128,6 +125,10 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
             f"Budget.split has {len(budget.split)} weights but the swarm has {member_count} members."
         )
     limits = sample_limits()
+    if not _watchable(limits):
+        # after the solvers (a scorer's swarm) no sample limit applies: nothing is
+        # derived, as under derive=False
+        budget = budget.model_copy(update={"derive": False})
 
     sample_tokens = limits.token
     sample_token_type = (
@@ -153,13 +154,12 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
         tokens=tokens,
         token_type=token_type,
         time=_cap("time", budget.time, limits.time, budget, check_time),
-        watched=_watchable(limits),
     )
 
 
 def _watchable(limits: SampleLimits) -> bool:
     # after the solvers (a scorer's swarm), Inspect gives snapshots: no sample limit
-    # applies, so there is nothing to watch
+    # applies, so there is nothing to watch or derive a cap from
     return not (
         isinstance(limits.token, _LimitData) and isinstance(limits.cost, _LimitData)
     )
@@ -169,8 +169,11 @@ def rederive_time_cap(budget: Budget, caps: Caps) -> Caps:
     # the caps with a time cap derived from the sample's time limit again, after work
     # at swarm start (users isolation's setup) that used sample time the first
     # derivation counted on; an explicit time cap is fixed, and compared with the time
-    # the sample has left now
-    return replace(caps, time=_cap("time", budget.time, sample_limits().time, budget))
+    # the sample has left now; after the solvers nothing is derived
+    limits = sample_limits()
+    if not _watchable(limits):
+        return caps
+    return replace(caps, time=_cap("time", budget.time, limits.time, budget))
 
 
 def _cap(
@@ -274,7 +277,7 @@ def share_nodes(
     if caps.cost is None and caps.tokens is None:
         remedy = (
             "Set a cost or token limit on the sample or in the Budget"
-            if budget.derive
+            if budget.derive and _watchable(sample_limits())
             else "Set Budget.cost or Budget.tokens"
         )
         raise ValueError(
@@ -814,7 +817,7 @@ current_budget: ContextVar[BudgetState | None] = ContextVar(
 def swarm_budget() -> SwarmBudget:
     """The budget of the swarm the caller runs in.
 
-    Reports the swarm's cap per kind and how much of it the whole swarm has used, and, when the budget is split and the caller is a member, the member's share and its usage. By default the cost and token caps are what the sample had left of its limits when the swarm started, and the time cap holds back part of the sample's time limit, which `sample_limits()` does not show. Under `Budget(derive=False)` the swarm has only the caps given explicitly, and the sample's limits, which `sample_limits()` reports, can still end the run.
+    Reports the swarm's cap per kind and how much of it the whole swarm has used, and, when the budget is split and the caller is a member, the member's share and its usage. By default the cost and token caps are what the sample had left of its limits when the swarm started, and the time cap holds back part of the sample's time limit, which `sample_limits()` does not show. Under `Budget(derive=False)` the swarm has only the caps given explicitly, and the sample's limits, which `sample_limits()` reports, can still end the run. After the solvers, each cap you leave unset is reported as `None`.
 
     Returns:
         The budget as the caller sees it.
