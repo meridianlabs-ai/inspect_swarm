@@ -2115,28 +2115,6 @@ async def test_ledger_an_unpriced_call_clears_total_complete() -> None:
     assert not ledger.total_complete
 
 
-@agent
-def _fills_in_usage(model: Model) -> Agent:
-    # adds a token count to the empty report a call returned
-    async def execute(state: AgentState) -> AgentState:
-        state.output = await model.generate(state.messages)
-        assert state.output.usage is not None
-        state.output.usage.total_tokens = TOKENS_PER_CALL
-        return state
-
-    return execute
-
-
-@pytest.mark.anyio
-async def test_ledger_judges_an_empty_report_as_the_call_reported_it() -> None:
-    gc.collect()
-    ledger = await _ledger(
-        swarm(_fills_in_usage(_no_usage_model(cost=1.0, empty=True)), channels=[])
-    )
-    assert ledger.calls.no_usage == 1
-    assert not ledger.total_complete and not ledger.attribution_complete
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
 @pytest.mark.parametrize("caller", ["member", "controller"])

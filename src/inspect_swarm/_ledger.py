@@ -214,8 +214,6 @@ class CallRecord:
     pending: bool
     # retries inside the call, by the provider's client
     retries: int
-    # None when the event reported no usage, or none with a positive token count; else
-    # the live object, which Inspect may price after the event's last update
     usage: ModelUsage | None
 
 
@@ -314,11 +312,7 @@ class EventLog:
                 errored=event.error is not None,
                 pending=bool(event.pending),
                 retries=event.retries or 0,
-                # judged as the event reports it, so tokens added to the returned
-                # object later do not make an empty report count
-                usage=event.output.usage
-                if usage_reported(event.output.usage)
-                else None,
+                usage=event.output.usage,
             )
         elif isinstance(event, ToolEvent):
             assert event.uuid is not None
@@ -587,8 +581,8 @@ def count_call(calls: Calls, call: CallRecord) -> None:
         calls.errored += 1
     else:
         calls.calls += 1
-        if call.usage is None:
-            # no report, or an empty one, which Inspect can price at $0
+        if call.usage is None or not usage_reported(call.usage):
+            # an empty report, which Inspect can price at $0, is no report
             calls.no_usage += 1
         elif call.usage.total_cost is None:
             # read when the swarm ends: Inspect prices a call's usage in place,
