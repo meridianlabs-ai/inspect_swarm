@@ -863,7 +863,11 @@ def test_a_pool_has_no_shares() -> None:
 @pytest.mark.parametrize(
     "split, caps, match",
     [
-        ("equal", Caps(None, None, "all", 60.0), "neither"),
+        (
+            "equal",
+            Caps(None, None, "all", 60.0),
+            r"neither\. Set a cost or token limit on the sample",
+        ),
         ("equal", Caps(None, 2, "all", None), "token cap of 2 .* 3 members"),
         # weights can give a member a zero share of a cap larger than the roster
         (

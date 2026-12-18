@@ -3495,9 +3495,9 @@ def _mixed(input: list[ChatMessage]) -> ModelOutput:
     [
         # the solver spends exactly the sample's cost and token limits
         (_SPENT, Budget(), 5, _NO_CAPS, "submitted", None),
-        # the solver leaves $2.50 and 100 tokens, less than the judge's five calls use
+        # the solver leaves $1.50 and 100 tokens, less than the judge's five calls use
         (
-            {"cost_limit": 3.5, "token_limit": 3 * TOKENS_PER_CALL},
+            {"cost_limit": 2.5, "token_limit": 3 * TOKENS_PER_CALL},
             Budget(),
             5,
             _NO_CAPS,
