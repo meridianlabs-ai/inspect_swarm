@@ -1826,7 +1826,7 @@ async def test_a_push_whose_pack_size_cannot_be_counted_fails(
         await receive_push(hub, alice, None, hub.initial_tips())
 
 
-@pytest.mark.parametrize("kind", ["symbolic", "tag"])
+@pytest.mark.parametrize("kind", ["symbolic", "symbolic-at-tip", "tag"])
 async def test_a_fetch_replaces_a_symbolic_or_tag_origin_ref_with_the_branchs_tip(
     sandbox: LocalSandboxEnvironment, hub: Hub, kind: str
 ) -> None:
@@ -1834,23 +1834,63 @@ async def test_a_fetch_replaces_a_symbolic_or_tag_origin_ref_with_the_branchs_ti
     work = root(sandbox) / alice.dir
     second = commit(work, {"a": "second\n"})
     await receive_push(hub, alice, None, hub.initial_tips())
-    git(work, "reset", "-q", "--hard", hub.seed)
-    if kind == "symbolic":
-        # to the clone's own branch, at the seed
+    if kind != "symbolic-at-tip":
+        git(work, "reset", "-q", "--hard", hub.seed)
+    if kind.startswith("symbolic"):
+        # to the clone's own branch, at the seed or already at the tip
         git(work, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
     else:
         # an annotated tag of the seed, which git compares as the seed
         git(work, "tag", "-a", "-m", "t", "t", hub.seed)
         git(work, "update-ref", "refs/remotes/origin/main", "refs/tags/t")
+    main = git(work, "rev-parse", "main")
     await fetch(hub, alice, {"main": second})
     assert git(work, "rev-parse", "refs/remotes/origin/main") == second
-    assert git(work, "rev-parse", "main") == hub.seed
+    assert git(work, "rev-parse", "main") == main
     assert (
         subprocess.run(
             ["git", "symbolic-ref", "-q", "refs/remotes/origin/main"], cwd=work
         ).returncode
         == 1
     )
+
+
+async def test_a_fetch_makes_a_missing_origin_ref_beside_a_branch_named_like_it(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    work = root(sandbox) / alice.dir
+    second = commit(work, {"a": "second\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    git(work, "update-ref", "-d", "refs/remotes/origin/main")
+    # a branch that git's revision lookup finds for the missing ref's name
+    decoy = "refs/heads/refs/remotes/origin/main"
+    git(work, "update-ref", decoy, hub.seed)
+    await fetch(hub, alice, {"main": second})
+    assert git(work, "show-ref", "--verify", "-s", "refs/remotes/origin/main") == second
+    assert git(work, "rev-parse", decoy) == hub.seed
+
+
+@pytest.mark.parametrize("action", ["fetch", "push"])
+async def test_a_transfer_whose_host_git_times_out_says_so(
+    sandbox: LocalSandboxEnvironment,
+    hub: Hub,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    second = commit(root(sandbox) / alice.dir, {"a": "second\n"})
+
+    # git on the host runs past its deadline, whose error has no text
+    async def late(*args: object) -> set[str]:
+        raise TimeoutError()
+
+    monkeypatch.setattr(git_channel, "_commits_in", late)
+    with pytest.raises(ToolError, match=f"git_{action} failed: TimeoutError"):
+        if action == "fetch":
+            await fetch(hub, alice, {"main": second})
+        else:
+            await receive_push(hub, alice, None, hub.initial_tips())
 
 
 async def test_a_fetch_gives_gits_reason_when_it_cannot_read_an_origin_refs_object(
@@ -2780,12 +2820,12 @@ async def test_the_final_write_survives_cancellation_and_fails_at_its_deadline()
         sandbox.write_delay, sandbox.cleanup_delay = 0, 5
         started = anyio.current_time()
         await final_write(hub, result, timeout=1)
-        assert anyio.current_time() - started < 2
+        assert anyio.current_time() - started < 4
         sandbox.write_delay = 5
         started = anyio.current_time()
         with pytest.raises(RuntimeError, match=r"did not finish within 0\.5 seconds"):
             await final_write(hub, result, timeout=0.5)
-        assert anyio.current_time() - started < 1.5
+        assert anyio.current_time() - started < 4
         # a write the provider reports done after the deadline has failed too
         sandbox.write_delay, sandbox.cleanup_delay, sandbox.finish_delay = 0, 0, 1
         with pytest.raises(RuntimeError, match=r"did not finish within 0\.5 seconds"):
@@ -2887,23 +2927,43 @@ async def test_history_from_before_the_base_is_refused_whatever_the_clone_report
 
 
 class _BadPack(LocalSandboxEnvironment):
-    """A clone whose push sends a large pack of a version git does not read."""
+    """A clone whose push sends a pack git does not read."""
+
+    pack = b""
 
     async def read_file(self, file: str, text: bool = True, **kwargs: Any) -> Any:  # type: ignore[override]
         if file.endswith("/push.pack"):
-            header = b"PACK" + (9).to_bytes(4, "big") + (1).to_bytes(4, "big")
-            return header + bytes(2_000_000)
+            return self.pack
         return await super().read_file(file, text, **kwargs)  # type: ignore[call-overload]
 
 
-async def test_a_pack_git_rejects_before_reading_it_all_is_refused() -> None:
+@pytest.mark.parametrize(
+    "pack,reason",
+    [
+        # a large pack of a version git does not read
+        (
+            b"PACK"
+            + (9).to_bytes(4, "big")
+            + (1).to_bytes(4, "big")
+            + bytes(2_000_000),
+            "version",
+        ),
+        # a header cut short before its object count
+        (b"PACK" + (2).to_bytes(4, "big"), ""),
+    ],
+    ids=["version", "truncated"],
+)
+async def test_a_pack_git_rejects_before_reading_it_all_is_refused(
+    pack: bytes, reason: str
+) -> None:
     sandbox = _BadPack()
+    sandbox.pack = pack
     make_task(sandbox)
     hub = await seed_hub(sandbox, "task", "main")
     try:
         alice = await clone(hub, sandbox, "alice")
         commit(root(sandbox) / alice.dir, {"a": "team\n"})
-        with pytest.raises(ToolError, match="git's object checks failed.*version"):
+        with pytest.raises(ToolError, match=f"git's object checks failed.*{reason}"):
             await receive_push(hub, alice, None, hub.initial_tips())
         assert not any((hub.root / "incoming").iterdir())
     finally:

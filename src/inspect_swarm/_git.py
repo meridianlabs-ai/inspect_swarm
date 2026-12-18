@@ -899,9 +899,8 @@ have=$(printf '%s\n' "$types" | sed -n 's/^\(.*\) commit$/have \1/p') || exit 1
 # missing, moves one only forward, to a tip that descends from it, and leaves every
 # other ref as it is. The hub's branches never move back and are never deleted, so a
 # fetch's update that runs late or twice can only move a ref to a commit the hub had.
-# Each change is made only from the value read, in one transaction, which also checks
-# that each ref already at its tip is still there; when git fails it, the refusal
-# gives git's reason. Refuses, changing nothing, when a ref is at a commit its tip does
+# Each change is made only from the value read, in one transaction, which a ref already
+# at its tip goes through too; when git fails it, the refusal gives git's reason. Refuses, changing nothing, when a ref is at a commit its tip does
 # not descend from, as when the member moved it, and fails with git's reason when git
 # cannot compare the two. A symbolic ref or a tag there is replaced by a plain ref at
 # the tip.
@@ -932,10 +931,12 @@ nl='
 updates=
 while read -r ref tip; do
   [ -n "$ref" ] || continue
-  if ! old=$(git rev-parse -q --verify "$ref"); then
+  # the ref by its exact name, which a branch or tag named like it cannot stand in for
+  if ! old=$(git show-ref --verify -s "$ref" 2> /dev/null); then
     updates=${updates:+$updates$nl}"create $ref $tip"
   elif [ "$old" = "$tip" ]; then
-    updates=${updates:+$updates$nl}"verify $ref $tip"
+    # rewritten in place, so a symbolic ref there becomes a plain one
+    updates=${updates:+$updates$nl}"update $ref $tip $tip"
   else
     # git exits 1 for history that does not build on the ref, and otherwise fails with
     # its own reason
@@ -1005,7 +1006,7 @@ async def fetch(hub: Hub, target: GitTarget, tips: Mapping[str, str]) -> None:
             else b""
         )
     except (_GitError, TimeoutError, OSError) as ex:
-        raise ToolError(f"git_fetch failed: {ex}") from ex
+        raise ToolError(f"git_fetch failed: {type(ex).__name__}: {ex}") from ex
     if _pack_count(pack):
         await _tool_sh(
             target,
@@ -1190,7 +1191,7 @@ async def receive_push(
         else:
             outcome = "diverged"
     except (_GitError, TimeoutError, OSError) as ex:
-        raise ToolError(f"git_push failed: {ex}") from ex
+        raise ToolError(f"git_push failed: {type(ex).__name__}: {ex}") from ex
     return PushCheck(branch=name, old=old, new=tip, outcome=outcome)
 
 
@@ -1330,7 +1331,9 @@ done
 # included: a write cut short for any reason has failed, and raises RuntimeError, while
 # a cleanup cut short leaves its temporary directory behind and fails nothing. The
 # bound ends the call, once the sandbox provider has returned from the command it was
-# running; that command may still be running then.
+# running; that command may still be running then. The protection covers cancellation
+# through AnyIO cancel scopes, which is how the runtime cancels; a native asyncio task
+# cancellation (`Task.cancel()`) can still interrupt the write.
 async def final_write(hub: Hub, result: str, timeout: float) -> None:
     if result == hub.seed:
         return
@@ -1731,7 +1734,8 @@ def _pack_count(pack: bytes) -> int:
 # is its checksum, so a file the store already has is kept. A pack of no objects adds
 # nothing, and one git refuses leaves nothing in the store.
 async def _intake(root: Path, pack: bytes) -> None:
-    if _pack_count(pack) == 0:
+    # a whole header declaring no objects; git reads any other
+    if len(pack) >= 12 and _pack_count(pack) == 0:
         return
     private = root / "incoming" / uuid.uuid4().hex
     try:
