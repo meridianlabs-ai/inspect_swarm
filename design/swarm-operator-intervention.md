@@ -120,7 +120,7 @@ A swarm run inside a member's work (a tool that calls `run(swarm(...))`, or `mem
 
 ### A member
 
-`MemberOperator.stop()` calls `end(origin="operator")` on the member, in the swarm's context. A held member ends at once; a member in a turn or in setup, a pause pending or not, ends `stopped` at its next boundary or on a normal return, its next model call refused, or `cancelled` when its turn, setup or cleanup outlasts the effective grace ([Ending a member from outside the chain](swarm-turn-seam.md#the-callback-contract)). The rest of the swarm goes on, and the controller sees its `MemberEnded` as for any member. It works for every member shape, bridged ones included.
+`MemberOperator.stop()` calls `end(origin="operator")` on the member, in the swarm's context. A held member ends at once; a member in a turn or in setup, a pause pending or not, ends `stopped` at its next boundary or on a normal return, its model calls refused until then unless cost metering is suspended, or `cancelled` when its turn, setup or cleanup outlasts the effective grace ([Ending a member from outside the chain](swarm-turn-seam.md#the-callback-contract)). The rest of the swarm goes on, and the controller sees its `MemberEnded` as for any member. It works for every member shape, bridged ones included.
 
 **Every phase of a member's run has a path to its end**, for any end request whatever its origin:
 
