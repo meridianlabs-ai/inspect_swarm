@@ -233,13 +233,15 @@ def check_isolated_roster(
         )
 
 
-# A member's Linux user, set up when the swarm started, and the sandbox it is in.
+# A member's Linux user, set up when the swarm started, the sandbox it is in, and the
+# directory its tools start in when not its home (its clone, with the git channel).
 @dataclass(frozen=True)
 class MemberIdentity:
     user: str
     uid: int
     home: str
     sandbox: str
+    cwd: str | None = None
 
 
 # A directory the census counts the owners of the entries in: a rw share, one of the
@@ -271,13 +273,15 @@ def member_home(isolation: UserIsolation, name: str) -> str:
 
 
 # The member's identity scope: the built-in tools' sandbox commands run as its user,
-# starting in its home.
+# starting in its `cwd`, or else its home.
 @contextmanager
 def member_identity(identity: MemberIdentity | None) -> Generator[None, None, None]:
     if identity is None:
         yield
         return
-    with sandbox_identity(identity.user, cwd=identity.home, sandbox=identity.sandbox):
+    with sandbox_identity(
+        identity.user, cwd=identity.cwd or identity.home, sandbox=identity.sandbox
+    ):
         yield
 
 
@@ -571,6 +575,44 @@ check_chain() {
   done
 }
 """
+
+# The git channel's check of the task's directory under users isolation, run in the
+# default sandbox as its default user, who seeds the hub and makes the final write
+# there: that user is root; `path` and every directory above it are real directories,
+# owned by root and not writable by group or others (created so where missing); and
+# every entry below `path` is owned by root, is not writable by group or others (but a
+# symbolic link) and has no ACL. So no member can change what the final write keeps,
+# or redirect what it writes.
+# $1 path
+_GIT_PATH = (
+    _PRELUDE
+    + _CHECKS
+    + r"""
+path=$1
+uid=$(id -u) || fail "could not read the default user's id"
+[ "$uid" = 0 ] || fail "the default sandbox's default user is uid $uid, and under users isolation it must be root, which seeds the channel and writes the result there"
+command -v getfacl >/dev/null 2>&1 || fail "under users isolation the default sandbox needs getfacl (package acl) to check $path for ACLs"
+check_chain "$path" "the git channel's path"
+open=$(find -P "$path" \( ! -uid 0 -printf '%p is owned by uid %U' -quit \) -o \( ! -type l -perm /022 -printf '%p is mode %m' -quit \) 2>&1) \
+  || fail "could not scan all of $path: $(printf '%s' "$open" | head -n 1)"
+[ -z "$open" ] || fail "under users isolation everything below $path must be owned by root and not writable by group or others, so that no member can change it: $open"
+acls=$(getfacl -R -P -n -p -E --skip-base -- "$path" 2>&1) \
+  || fail "could not read the ACLs in $path: $(printf '%s' "$acls" | grep -v '^#' | head -n 1)"
+bad=$(printf '%s\n' "$acls" | grep -v -e '^#' -e '^$' | head -n 1)
+[ -z "$bad" ] || fail "under users isolation nothing below $path may have an ACL, and one has $bad; remove it (setfacl -b)"
+"""
+)
+
+
+# Refuses, under users isolation, a task directory members could change or redirect,
+# or a default sandbox whose default user is not root (see _GIT_PATH).
+async def check_git_path(env: SandboxEnvironment, path: str) -> None:
+    result = await privileged_shell(env, _GIT_PATH, path, user=None)
+    if not result.success:
+        raise RuntimeError(
+            f"git channel: {path!r} in the default sandbox: {_message(result)}."
+        )
+
 
 # Creates the group, the users and their homes, and prepares the rw shares. It runs once
 # per sandbox, before any member exists, so no member can change a share while it does.

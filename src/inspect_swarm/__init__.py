@@ -19,6 +19,7 @@ from ._channel._channel import (
     swarm_channel,
 )
 from ._channel.filesystem import filesystem
+from ._channel.git import git
 from ._channel.messages import messages
 from ._channel.shared_memory import shared_memory
 from ._channel.topics import Topic, topics
@@ -123,6 +124,7 @@ __all__ = [
     "baseline",
     "calling_member",
     "filesystem",
+    "git",
     "leaderless",
     "member",
     "messages",
