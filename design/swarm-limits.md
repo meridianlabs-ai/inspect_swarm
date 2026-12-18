@@ -153,12 +153,7 @@ A *meter* is two nodes with no limits, one in Inspect's token tree and one in it
 - **cost and tokens:** the cap is what the sample has left, `L - u`; tokens are rounded down to a whole number and keep the sample node's metering `type`. A derived cost or token cap is entered as a cap node, so the ledger's `caps`, the split's shares and `swarm_budget()` use it as they use an explicit cap, but it tests nothing: it never raises and never begins a stop, which is the watch's ([Sample limits are held](#sample-limits-are-held), The watch); a second test that meters from zero would part from the sample's node by float rounding or a floored token formula and stop the swarm a call early.
 - **time:** the cap is `L * (1 - reserve) - u`, in seconds from swarm start, enforced by the runtime's timer ([Stopping](#stopping), Triggers). The sample's time limit cancels the swarm where it is, which no runtime can hold, so the reserve is what gives the stop and the final step a chance to run before that deadline. Grace is not subtracted; instead every stop's grace is clipped when a sample time limit exists ([Stopping](#stopping)), so a short time limit does not fail at start for want of grace. A derived time cap of zero or less, when the time already used leaves nothing after the reserve, is refused (below).
 
-**A scorer's swarm.** A swarm that a scorer runs after the solvers sees the sample's limits as snapshots that no call is checked against ([How errors reach the runner](#how-errors-reach-the-runner)). It differs from the rest of this design in these ways, which [Budgets: The sample's limits](../docs/budget.qmd#the-samples-limits) documents for users:
-
-- it has no watch;
-- it derives no caps: only explicit caps apply, and an equal or weighted split needs `Budget.cost` or `Budget.tokens` (otherwise `split="pool"`);
-- its grace clipping reads the solving time snapshot, not the scoring deadline the runner opens;
-- what escapes it takes the runner's scoring error path ([How errors reach the runner](#how-errors-reach-the-runner)).
+**A scorer's swarm.** A swarm that a scorer runs after the solvers sees the sample's limits as snapshots that no call is checked against ([How errors reach the runner](#how-errors-reach-the-runner)). After the solvers, a swarm derives no caps. Only explicit caps apply. An equal or weighted split needs `Budget.cost` or `Budget.tokens`. Otherwise use `split="pool"`.
 
 A **testing cap** is a cost or token cap node that tests itself: an explicit cost or token cap. A derived cost or token cap only meters. What a testing cap starts when its check raises is [Stopping](#stopping), Triggers; a time cap, explicit or derived, is the runtime's timer, which starts its own stop there.
 

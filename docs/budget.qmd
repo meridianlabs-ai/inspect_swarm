@@ -5,7 +5,7 @@ llms-description: "The swarm's cost, token and time caps with `Budget`: defaults
 
 ## Overview
 
-A swarm takes its budget from the sample's limits. With the default `Budget()`, it reads the sample's cost, token and time limits when it starts. Its cost and token caps are what the sample has left of those limits, so a swarm can spend what a single agent can. When a call goes over the sample's limit, or a call to the provider is made after the limit is reached exactly, the swarm stops its members, runs its final step and then raises the limit, so the sample ends on it ([The sample's limits](#the-samples-limits)). A member whose call spends exactly the last of the limit and then submits finishes as usual. Its time cap holds back 5% of the sample's time limit (`reserve`), so the swarm can stop and run its final step before the sample's time limit cancels it.
+During solving, a swarm with the default `Budget()` reads the sample's cost, token and time limits at startup. Its cost and token caps are what the sample has left of those limits, so a swarm can spend what a single agent can. When a call goes over the sample's limit, or a call to the provider is made after the limit is reached exactly, the swarm stops its members, runs its final step and then raises the limit, so the sample ends on it ([The sample's limits](#the-samples-limits)). A member whose call spends exactly the last of the limit and then submits finishes as usual. Its time cap holds back 5% of the sample's time limit (`reserve`), so the swarm can stop and run its final step before the sample's time limit cancels it.
 
 After a stop, members have up to `grace` seconds (default 120) to finish calls already in flight. If the sample has a time limit, this period is capped at half its remaining time. Members still running are then cancelled.
 
@@ -44,7 +44,7 @@ For a final step that calls a model, such as `synthesize`, to run after the budg
 
 A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If none of the reached limits is live, because each is suspended, it raises a `ValueError` instead.
 
-A swarm that a scorer runs after the solvers derives no caps; only caps you set apply. An equal or weighted split there needs `Budget.cost` or `Budget.tokens`; otherwise use `split="pool"`. A scorer called during solving, through `score(state)`, sees the sample's limits as a solver does.
+A swarm that a scorer runs after the solvers derives no caps; only caps you set apply. An equal or weighted split there needs `Budget.cost` or `Budget.tokens`; otherwise use `split="pool"`.
 
 ## No derived caps
 

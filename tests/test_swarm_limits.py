@@ -3492,9 +3492,10 @@ _NO_CAPS: dict[str, float | None] = {"cost": None, "tokens": None, "time": None}
             _NO_CAPS,
             "submitted",
         ),
-        # the solver leaves $1.50 and 100 tokens, less than the judge's five calls use
+        # the solver leaves $1.50 and 100 tokens, less than the judge's five calls use,
+        # and most of a 60-second time limit
         (
-            {"cost_limit": 2.5, "token_limit": 3 * TOKENS_PER_CALL},
+            {"cost_limit": 2.5, "token_limit": 3 * TOKENS_PER_CALL, "time_limit": 60},
             Budget(),
             5,
             _NO_CAPS,

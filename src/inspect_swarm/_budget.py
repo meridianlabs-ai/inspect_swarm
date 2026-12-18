@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 class Budget(BaseModel):
     """The swarm-wide budget.
 
-    By default the swarm derives its caps from the sample's limits when it starts. After the solvers nothing is derived; only the caps given explicitly apply. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
+    By default the swarm derives its caps from the sample's limits when it starts. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. After the solvers nothing is derived; only the caps given explicitly apply. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
 
     Every field is a plain value, so each can be a task parameter, and two budgets that differ in any field are logged as different arguments.
     """
