@@ -135,8 +135,8 @@ flowchart LR
   M1_7 --> M1_13[M1-13 README for internal users]
   M1_8 --> M1_13
   M1_9 --> M1_13
-  AI3[AI-3 per-call compaction judgement, optional]
-  AI4[AI-4 zero-spend errored attempts, optional]
+  M1_6 --> AI3[AI-3 per-call compaction judgement, optional]
+  M1_6 --> AI4[AI-4 zero-spend errored attempts, optional]
   AI7[AI-7 store-event switch] --> M1_14[M1-14 store events off in the swarm]
   M1_4 --> M1_14
   M1_14 --> M1_13
@@ -144,7 +144,7 @@ flowchart LR
 
 What can be built in parallel, in waves (each wave starts when its dependencies merge):
 
-1. AI-1, AI-2, AI-7 and M1-0, all independent. The optional AI-3 and AI-4 can go at any point.
+1. AI-1, AI-2, AI-7 and M1-0, all independent. The inspect_ai evidence the optional AI-3 and AI-4 may need can go at any point; their ledger changes follow M1-6, which introduces the ledger.
 2. M1-1 (after AI-1 and M1-0) and M1-2 (after M1-0).
 3. M1-3.
 4. M1-4 (needs AI-2).
@@ -170,12 +170,12 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 **AI-3 (optional). Judging native compactions per call.** Inspect already writes a model event for each native compaction it dispatches; judging those events per call would let the ledger stop treating every run whose swarm used a native-compaction provider as a lower bound.
 - Owner: inspect_swarm. The capability check it replaces is the ledger's (`_ledger.py`); it is listed here because any inspect_ai work it needs depends on what evidence per-call judgement turns out to need.
 - Files and tests: the ledger in inspect_swarm, and inspect_ai's model events if per-call judgement needs more from them; to be scoped when proposed.
-- Depends on: nothing. Nothing in M1 depends on it.
+- Depends on: M1-6 for the ledger change; any inspect_ai evidence it needs depends on nothing. Nothing in M1 depends on it.
 - Implements: the "Judging native compactions per call" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design). The question is undecided; this plan carries it as optional.
 
 **AI-4 (optional). Proving that an errored attempt cost nothing.** A signal beyond the HTTP status that model events can already record, showing that the provider ran no inference and billed nothing, would let the ledger count a verified pre-inference rejection (an HTTP 429) as zero spend instead of unknown.
 - Owner: inspect_ai for the signal, inspect_swarm for the ledger's use of it.
-- Depends on: nothing. Nothing in M1 depends on it.
+- Depends on: nothing for the inspect_ai signal; M1-6 for the ledger's use of it. Nothing in M1 depends on it.
 - Implements: the "Proving that an errored attempt cost nothing" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design); undecided.
 
 **AI-7. The store-event switch.** A context-scoped switch, a `ContextVar` with a context manager to enter it, that `track_store_changes()` and the checkpointing span (`SpanRotationScope`, when it snapshots the store for a span) read when a span is entered: spans entered inside it take no snapshots and log no `StoreEvent`, and spans entered before it diff as usual. The switch is `suspend_store_events()`, private (not exported from `inspect_ai.util`): inspect_swarm imports it from `inspect_ai.util._store`. It changes nothing outside the switch, and leaves the raising-span path and meridianlabs-ai/inspect_ai#589's general fix to their own pull requests ([swarm.md Not this design](swarm.md#not-this-design)).
