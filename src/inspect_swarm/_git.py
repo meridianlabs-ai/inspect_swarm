@@ -20,6 +20,7 @@ from inspect_ai.util import ExecResult, SandboxEnvironment, SandboxEnvironmentLi
 from inspect_ai.util._sandbox._framework_operation import framework_sandbox_operation
 from inspect_ai.util._sandbox._privileged import SYSTEM_PATH, privileged_shell
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
+from pydantic import JsonValue
 
 from ._channel.filesystem import _inside  # pyright: ignore[reportPrivateUsage]
 from ._isolation import (
@@ -1199,6 +1200,102 @@ async def receive_push(
     except (_GitError, TimeoutError, OSError) as ex:
         raise ToolError(f"git_push failed: {type(ex).__name__}: {ex}") from ex
     return PushCheck(branch=name, old=old, new=tip, outcome=outcome)
+
+
+# git's id of the empty tree, which every repository knows without storing it
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+# What a push that passed the intake put on its branch, read from the hub for its
+# evidence: the commits reachable from `new` and not from `old` (for a new branch, not
+# from the base; every commit of `new` without one), each with its id, claimed author
+# and author time, and each file that differs between `old` (the empty tree for a new
+# branch) and `new`, with its change, size and blob id. Each list holds at most `limit`
+# entries, beside its full count. Names and paths are text, with bytes that are not
+# UTF-8 escaped. Raises ToolError when git on the host fails.
+async def push_changes(
+    hub: Hub, old: str | None, new: str, limit: int
+) -> dict[str, JsonValue]:
+    exclude = old or hub.base
+    revs = [new, *([f"^{exclude}"] if exclude else [])]
+    try:
+        count = (await _host_git(hub.git_dir, "rev-list", "--count", *revs)).strip()
+        # NUL between fields and after each commit; git refuses a NUL in a header
+        log = await _host_git(
+            hub.git_dir,
+            "log",
+            "-z",
+            f"--max-count={limit}",
+            "--format=%H%x00%an%x00%ae%x00%aI",
+            *revs,
+        )
+        raw = await _host_git(
+            hub.git_dir,
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            old or _EMPTY_TREE,
+            new,
+        )
+        # each entry is `:<old mode> <new mode> <old id> <new id> <status>`, then its path
+        fields = raw.split(b"\0")
+        entries = list(zip(fields[0::2], fields[1::2], strict=False))
+        entries = [(e.split(b" "), p) for e, p in entries if e.startswith(b":")]
+        shown = entries[:limit]
+        blobs = [e[3].decode() for e, _ in shown if e[4][:1] != b"D"]
+        sizes = (
+            (
+                await _host_git(
+                    hub.git_dir,
+                    "cat-file",
+                    "--batch-check=%(objectsize)",
+                    input="".join(f"{b}\n" for b in blobs).encode(),
+                )
+            )
+            .decode()
+            .split()
+            if blobs
+            else []
+        )
+    except (_GitError, TimeoutError, OSError) as ex:
+        raise ToolError(f"git_push failed: {type(ex).__name__}: {ex}") from ex
+    values = [_text(v) for v in log.split(b"\0")]
+    commits: list[JsonValue] = [
+        {"id": c, "author": f"{name} <{email}>", "time": time}
+        for c, name, email, time in zip(
+            values[0::4], values[1::4], values[2::4], values[3::4], strict=False
+        )
+        if c
+    ]
+    files: list[JsonValue] = []
+    size = iter(sizes)
+    for entry, path in shown:
+        change = _CHANGES.get(entry[4][:1].decode(), "modified")
+        deleted = change == "deleted"
+        files.append(
+            {
+                "path": _text(path),
+                "change": change,
+                "size": None if deleted else int(next(size)),
+                "blob": None if deleted else entry[3].decode(),
+            }
+        )
+    return {
+        "commits": commits,
+        "commit_count": int(count),
+        "files": files,
+        "file_count": len(entries),
+    }
+
+
+_CHANGES = {"A": "added", "D": "deleted", "M": "modified", "T": "modified"}
+
+
+# bytes as text, with any that are not UTF-8 escaped
+def _text(value: bytes) -> str:
+    # a backslash doubled, so that an escaped byte reads apart from the same characters
+    return value.replace(b"\\", b"\\\\").decode(errors="backslashreplace")
 
 
 def _check_branch(name: str, tips: Mapping[str, str]) -> None:
