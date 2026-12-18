@@ -528,9 +528,6 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         # since the sample-limit watch stops the swarm at the same budget
         self.testing = testing
         self.unpriced_calls = 0
-        # a lever's stop gate for calls made while cost metering is suspended, when
-        # Inspect skips the cost tree and its gate there
-        self.reason: str | None = None
 
     @property
     def model_usage(self) -> ModelUsage:
@@ -545,9 +542,6 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         if self.hold is not None:
             self._watch(raise_for_equal)
         total = self._metering.value(self._usage)
-        if self.reason is not None and cost_limit_tree.is_suspended():
-            self.exceeded("custom", "token", total, total, "", self.reason)
-            return
         limit = self.limit
         if (
             self.testing
@@ -574,16 +568,9 @@ class SwarmCostNode(SwarmNode, _CostLimit):
         self.role = role
         # as the token node's
         self.testing = testing
-        # the part of the cost recorded while token metering was suspended
-        self.suspended_cost = 0.0
         # a lever's stop gate: once closed, the node refuses every call it is checked
         # for, and raises after a call in flight
         self.reason: str | None = None
-
-    def record(self, cost: float) -> None:
-        super().record(cost)
-        if token_limit_tree.is_suspended():
-            self.suspended_cost += cost
 
     def _check_self(self, raise_for_equal: bool = False) -> None:
         if self.hold is not None:
@@ -642,11 +629,10 @@ class Lever(MeterNodes):
         return self.cost_node.reason
 
     def close(self, reason: str) -> None:
-        # closes the stop gate on both nodes, so a call is refused whichever tree is
-        # suspended; the first reason stays
+        # closes the stop gate, on the cost node: a call checked against the cost tree
+        # is refused; the first reason stays
         if self.cost_node.reason is None:
             self.cost_node.reason = reason
-            self.token_node.reason = reason
 
     def stop_error(self, reason: str) -> LimitExceededError:
         # closes the lever and returns the error its next check would raise, for the

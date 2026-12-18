@@ -476,13 +476,12 @@ def persistent_refusal(agent: Agent, name: str) -> ValueError | None:
 
 
 # What the member wrapper leaves on the member's run record: the state the agent
-# returned, set before the drain, which may raise, and the counts of its background
+# returned, set before the drain, which may raise, and the count of its background
 # work, set after the owner has ended it.
 @dataclass
 class MemberOutcome:
     state: AgentState | None = None
     background_started: int = 0
-    background_cancelled: int = 0
 
 
 # The member wrapper. Runs the member on `state` with `input` as its conversation, in
@@ -715,9 +714,8 @@ async def _run_member(
                     gate.draining = True
                     await _drain(name, owner, lever, grace)
             finally:
-                # after the owner has ended its work, so its cancellations are counted
+                # after the owner has ended its work
                 outcome.background_started = owner.started
-                outcome.background_cancelled = owner.cancelled
         if called and gate.unsupervised() and (returned or own is not None):
             # a callback registered while the member's background work drained, which
             # never ran; nothing awaits between here and the member's end

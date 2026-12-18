@@ -51,7 +51,6 @@ from inspect_ai.util._limit import (
     _MessageLimit,
     _TimeLimit,
     _TokenLimit,
-    suspend_cost_limit,
     suspend_token_limit,
 )
 from inspect_ai.util._limit_overrides import (
@@ -332,9 +331,7 @@ def approver(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "suspend", [suspend_token_limit, suspend_cost_limit], ids=["token", "cost"]
-)
+@pytest.mark.parametrize("suspend", [suspend_token_limit], ids=["token"])
 async def test_the_soft_stop_refuses_the_next_suspended_call(
     suspend: Callable[[], AbstractContextManager[None]],
 ) -> None:
@@ -1367,12 +1364,9 @@ def test_a_sample_limit_leaves_the_ledger_and_the_provisional_answer(
     # the ledger
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.stop_reason == ("sample_limit" if held else None)
-    assert ledger.ended_by == (
-        "operator" if limit == "operator" else f"sample_limit:{limit}"
-    )
+    # only a held limit names the end; Inspect records the others on the sample
+    assert ledger.ended_by == ("sample_limit:message" if held else None)
     assert ledger.interrupted == (not held)
-    if not held:
-        assert not ledger.total_complete
     assert {m.name: m.status for m in ledger.members} == {
         "early": "submitted",
         "busy": "sample_limit:message" if held else "cancelled",
@@ -1395,9 +1389,8 @@ def cleanup_crash() -> Agent:
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_error_after_a_sample_limit_records_an_unknown_end() -> None:
-    # the error and the sample's limit cannot be ordered from what they show, so
-    # neither is recorded as the end; Inspect records the crash
+async def test_a_cleanup_error_after_a_sample_limit_records_no_end() -> None:
+    # no limit was held, so nothing is recorded as the end; Inspect records the crash
     ledgers: list[SwarmLedger] = []
     # bare on asyncio, grouped with the cancellation on trio
     with pytest.raises(BaseException) as raised:
@@ -1413,15 +1406,13 @@ async def test_a_cleanup_error_after_a_sample_limit_records_an_unknown_end() -> 
     [ledger] = ledgers
     assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
         None,
-        "unknown",
+        None,
         True,
     )
 
 
 @pytest.mark.anyio
-async def test_a_cancellation_the_sample_does_not_explain_records_an_unknown_end() -> (
-    None
-):
+async def test_a_cancellation_from_outside_records_no_end() -> None:
     ledgers: list[SwarmLedger] = []
     async with sample():
         with anyio.move_on_after(0.01):
@@ -1434,7 +1425,7 @@ async def test_a_cancellation_the_sample_does_not_explain_records_an_unknown_end
     [ledger] = ledgers
     assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
         None,
-        "unknown",
+        None,
         True,
     )
 
@@ -1689,12 +1680,12 @@ def leaves_work_that_stops_itself() -> Agent:
 
 
 @pytest.mark.anyio
-async def test_background_work_cancelled_beside_its_stop_of_itself_is_counted(
-    anyio_backend: str,
-) -> None:
+async def test_background_work_cancelled_beside_its_stop_of_itself_leaves_the_member_submitted() -> (
+    None
+):
     # the drain cancels the work, and the owner removes the child's stop of itself
-    # from the work's group. Trio keeps the cancellation beside it, which is counted,
-    # so the totals are not complete; asyncio's group holds the stop alone
+    # from the work's group. Trio keeps the cancellation beside it; asyncio's group
+    # holds the stop alone. Either way the member keeps its status
     async with sample():
         await swarm(
             member(leaves_work_that_stops_itself()),
@@ -1704,9 +1695,8 @@ async def test_background_work_cancelled_beside_its_stop_of_itself_is_counted(
         ledger = _ledger()
     [line] = ledger.members
     assert line.status == "submitted"
-    cancelled = 1 if anyio_backend == "trio" else 0
-    assert (line.background_started, line.background_cancelled) == (1, cancelled)
-    assert ledger.total_complete is (cancelled == 0)
+    assert line.background_started == 1
+    assert ledger.total_complete
 
 
 @pytest.mark.anyio
@@ -2380,25 +2370,12 @@ async def test_a_bridged_members_kept_limits_combine(
     assert line.bridged and line.status == status
 
 
-@agent
-def cost_suspended(inner: Agent) -> Agent:
-    # runs `inner` with cost metering suspended
-    async def execute(state: AgentState) -> AgentState:
-        with suspend_cost_limit():
-            return await inner(state)
-
-    return execute
-
-
 @pytest.mark.anyio
-@pytest.mark.parametrize("suspended", [False, True])
-async def test_a_stop_leads_a_bridged_members_kept_token_error(
-    suspended: bool,
-) -> None:
+async def test_a_stop_leads_a_bridged_members_kept_token_error() -> None:
     # the member's first call crosses its token limit, which the bridge keeps; the
     # controller then closes the member's lever before the CLI retries. The lever,
-    # entered before the member's limits, leads the kept limits through whichever of
-    # its gates raises, so the member ends stopped
+    # entered before the member's limits, leads the kept limits through its gate, so
+    # the member ends stopped
     replied = anyio.Event()
     resume = anyio.Event()
     script = Script()
@@ -2420,7 +2397,7 @@ async def test_a_stop_leads_a_bridged_members_kept_token_error(
     stop = await run_swarm(
         swarm(
             member(
-                cost_suspended(agent_cli) if suspended else agent_cli,
+                agent_cli,
                 name="cli",
                 bridged=True,
                 limits=[token_limit(TOKENS_PER_CALL // 2)],
@@ -3207,11 +3184,7 @@ async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step(
                 )
         ledger = _ledger()
     assert scope.cancelled_caught and len(calls) == 2
-    assert (ledger.ended_by, ledger.interrupted, ledger.final_cancelled) == (
-        "sample_limit:turn",
-        True,
-        True,
-    )
+    assert (ledger.ended_by, ledger.interrupted) == ("sample_limit:turn", True)
 
 
 @pytest.mark.anyio

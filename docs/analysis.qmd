@@ -141,7 +141,6 @@ from inspect_ai.scorer import value_to_float
 from inspect_swarm.analysis import SwarmColumns
 
 df = samples_df("logs", columns=SampleSummary + SwarmColumns)
-df = df[~df["swarm_resumed"]]
 df["score"] = df["score_match"].map(value_to_float(), na_action="ignore")
 df.groupby("log")[["score", "swarm_cost"]].mean()
 ```
@@ -151,7 +150,6 @@ The columns:
 - `swarm_cost`: the sample's priced cost in dollars, from its `model_usage`, including scorer calls. Tokens are in `SampleSummary`'s `total_tokens`.
 - `swarm_complete`: no call is known to be missing from `swarm_cost`. The ledger marks the swarm's interval complete, and every model in the sample's `model_usage` is priced. Calls outside the swarm, including scorer calls, are not checked. `False` for a sample with no ledger.
 - `swarm_members`: members in the roster.
-- `swarm_resumed`: the sample resumed from a checkpoint, so the swarm restarted its caps from zero. Swarms now refuse checkpointing ([Restrictions](restrictions.qmd)), so only logs from earlier versions can have it true. `False` for a sample with no ledger.
 - `swarm_cost_cap`, `swarm_token_cap`, `swarm_time_cap`: the swarm's caps. The time cap is in seconds.
 - `swarm_errored`, `swarm_no_usage`, `swarm_unpriced`: model calls in the swarm that errored or were cancelled (retries included), that completed with no usage, and whose usage has no cost. Each makes the cost a lower bound.
 - `swarm_unpriced_models`: models with tokens and no cost, from the ledger and the sample's `model_usage`, as a JSON list.
@@ -228,7 +226,7 @@ The ledger of a two-member swarm with a cost cap of $1 and a time cap of 600 sec
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "budget": {"cost": 1.0, "tokens": null, "time": 600.0, "reserve": 0.05, "split": "pool", "grace": 120.0, "derive": true},
   "caps": {"cost": 1.0, "tokens": null, "time": 600.0},
   "sample_limits": {"token": null, "cost": null, "message": null, "turn": null, "working": null, "time": null},
@@ -237,51 +235,48 @@ The ledger of a two-member swarm with a cost cap of $1 and a time cap of 600 sec
       "name": "react-1",
       "status": "submitted",
       "bridged": false,
-      "meter": {"usage": {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.0081}, "cost": 0.0081, "suspended_cost": 0.0},
+      "meter": {"usage": {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.0081}, "cost": 0.0081},
       "calls": {"calls": 1, "cache_replays": 0, "errored": 0, "no_usage": 0, "unpriced": 0},
       "cancelled": false,
-      "background_started": 0,
-      "background_cancelled": 0
+      "background_started": 0
     },
     {
       "name": "react-2",
       "status": "submitted",
       "bridged": false,
-      "meter": {"usage": {"input_tokens": 1150, "output_tokens": 280, "total_tokens": 1430, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.00765}, "cost": 0.00765, "suspended_cost": 0.0},
+      "meter": {"usage": {"input_tokens": 1150, "output_tokens": 280, "total_tokens": 1430, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.00765}, "cost": 0.00765},
       "calls": {"calls": 1, "cache_replays": 0, "errored": 0, "no_usage": 0, "unpriced": 0},
       "cancelled": false,
-      "background_started": 0,
-      "background_cancelled": 0
+      "background_started": 0
     }
   ],
-  "runtime": {"usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": null}, "cost": 0.0, "suspended_cost": 0.0},
-  "final": {"usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": null}, "cost": 0.0, "suspended_cost": 0.0},
-  "swarm": {"usage": {"input_tokens": 2350, "output_tokens": 580, "total_tokens": 2930, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.01575}, "cost": 0.01575, "suspended_cost": 0.0},
+  "runtime": {"usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": null}, "cost": 0.0},
+  "final": {"usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": null}, "cost": 0.0},
+  "swarm": {"usage": {"input_tokens": 2350, "output_tokens": 580, "total_tokens": 2930, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.01575}, "cost": 0.01575},
   "calls": {"calls": 2, "cache_replays": 0, "errored": 0, "no_usage": 0, "unpriced": 0},
   "unpriced_calls_recorded": 0,
   "sample_delta": {"input_tokens": 2350, "output_tokens": 580, "total_tokens": 2930, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.01575},
   "unattributed": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_cache_write": null, "input_tokens_cache_read": null, "reasoning_tokens": null, "total_cost": 0.0},
   "unpriced_models": [],
-  "native_compaction_classes": [],
   "overshoot": {},
   "stop_reason": "submitted",
   "ended_by": null,
   "interrupted": false,
-  "final_cancelled": false,
-  "resumed": false,
   "total_complete": true,
   "attribution_complete": true
 }
 ```
 
 - `budget` is the `Budget` as given. `caps` are the caps the swarm applied, derived from the sample's limits or given: `cost` in dollars, `tokens`, and `time` in seconds, `null` for no cap. `sample_limits` are the sample's limits when the swarm started.
-- `members` has one entry per member, in roster order. `status` is as in [How a member ends](members.qmd#how-a-member-ends), `null` for a member never started. `cancelled` means the swarm or the sample cancelled the member, so calls it had in flight are unknown. A hard stop during a background drain also sets `cancelled`; the agent's returned status is kept. So does a stop or `end()` that cancels a boundary callback while one of its model calls is in flight. `background_started` counts the tasks the member started with `background()`, and `background_cancelled` those cancelled before they finished, whose calls in flight are unknown too. `end_origin` is who asked the member to end ([Operator actions](#operator-actions)), and is left out of ledgers written before it existed.
-- `meter` is the usage and cost of what a member did. `suspended_cost` is the part spent while token counting was suspended, such as approval calls.
+- `members` has one entry per member, in roster order. `status` is as in [How a member ends](members.qmd#how-a-member-ends), `null` for a member never started. `cancelled` means the swarm or the sample cancelled the member. A call it had in flight counts as `errored` in `calls`. A hard stop during a background drain also sets `cancelled`; the agent's returned status is kept. So does a stop or `end()` that cancels a boundary callback while one of its model calls is in flight. `background_started` counts the tasks the member started with `background()`. `end_origin` is who asked the member to end ([Operator actions](#operator-actions)), and is left out of ledgers written before it existed.
+- `meter` is the usage and cost of what a member did.
 - `calls` counts model calls: `calls` completed ones other than cache replays, `cache_replays` replayed from cache at no charge, `errored` attempts that errored or were cancelled (retries included), `no_usage` completed with no usage, and `unpriced` completed with usage but no cost.
 - `runtime` meters the controller's calls and in-run verification, `final` the final step's calls, including verification, and `swarm` everything in the swarm: members, runtime and final step. The top-level `calls` counts every call in the swarm. `unpriced_calls_recorded` counts the unpriced calls the swarm's meter recorded.
-- `sample_delta` is the sample's usage while the swarm ran. `unattributed` is `sample_delta` minus `swarm`: usage no meter holds, such as the tokens of approval calls.
-- `unpriced_models` are models with tokens but no cost. `native_compaction_classes` lists the classes of models the swarm generated with that can compact natively. Native compaction now emits model events, but the ledger conservatively marks totals incomplete whenever this list is nonempty.
+- `sample_delta` is the sample's usage while the swarm ran. `unattributed` is `sample_delta` minus `swarm`: usage no meter holds, such as approval calls, which run with limits suspended.
+- `unpriced_models` are models with tokens but no cost.
 - `overshoot` is how far usage went past each cap, for caps it passed. Calls in flight at a stop can carry usage past a cap. A derived cost or token cap does not stop the swarm itself; the sample's limit does, so rounding or a token formula can leave usage a little past the cap. In a swarm a scorer runs after the solvers, the derived cap stops it.
-- `stop_reason` is why the swarm stopped itself: a controller's `submitted` or `all_done` (as `leaderless` returns), `verified` or `quiescence`, `controller:<reason>` for any other reason a controller returns, `swarm_cap`, `swarm_time`, `sample_limit` when a sample token, cost, turn or message limit began the stop, or `operator` when an operator stopped the swarm with `inspect ctl sample agent stop --group`. `ended_by` is what ended it from outside: `sample_limit:<type>`, `operator` for an interrupt, or `unknown`. A sample limit the swarm stopped on is named there however the run then ended. Each is `null` when it did not happen. Both are set when a sample limit is reached during the swarm's own stop, except for `operator`: a swarm that fails or is cancelled never has `stop_reason` `operator`.
-- `interrupted` means an error (a member's, the controller's or the final step's) or a cancellation ended the swarm before it finished. A sample limit the swarm stopped on does not set it, even when it ended the final step. `final_cancelled` means that the final step was cancelled, and `resumed` that the sample resumed from a checkpoint.
-- `total_complete` means no call is known to be missing from the totals: nothing was cancelled or interrupted, every call reported priced usage, and no model the swarm generated with can compact natively. Otherwise the totals are lower bounds. `attribution_complete` adds that `unattributed` is zero.
+- `stop_reason` is why the swarm stopped itself: a controller's `submitted` or `all_done` (as `leaderless` returns), `verified` or `quiescence`, `controller:<reason>` for any other reason a controller returns, `swarm_cap`, `swarm_time`, `sample_limit` when a sample token, cost, turn or message limit began the stop, or `operator` when an operator stopped the swarm with `inspect ctl sample agent stop --group`. `ended_by` is the first sample limit the swarm held, as `sample_limit:<type>`, however the run then ended. Each is `null` when it did not happen. Both are set when a sample limit is reached during the swarm's own stop. A swarm that fails or is cancelled never has `stop_reason` `operator`. Inspect records other outside endings, such as an operator interrupt or the sample's time or working limit, on the sample itself.
+- `interrupted` means an error (a member's, the controller's or the final step's) or a cancellation ended the swarm before it finished. A sample limit the swarm stopped on does not set it, even when it ended the final step.
+- `total_complete` means no call is known to be missing from the totals: every model call in the swarm completed with priced usage, and every model in `sample_delta` is priced. A call cancelled in flight counts as `errored`. Otherwise the totals are lower bounds. `attribution_complete` adds that `unattributed` is zero.
+
+Ledgers written before version 2 also have `native_compaction_classes`, `final_cancelled`, `resumed`, each meter's `suspended_cost` and each member's `background_cancelled`. `swarm_ledger()` reads them without those fields. In those ledgers `total_complete` is also false when a member, background task or final step was cancelled, when the swarm was interrupted, or when a model the swarm used could compact natively, and `ended_by` can name `operator` or `unknown`.

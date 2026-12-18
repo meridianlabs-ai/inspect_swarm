@@ -278,7 +278,7 @@ def swarm_metrics(
         steps_to_answer=_steps_to_answer(ledger, events, places, answer, answer_index),
         longest_member_steps=max(_steps(m) for m in ledger.members),
         reap_complete=reap_complete,
-        # a resumed sample records no path
+        # an event log built without a path records none
         critical_steps_to_answer=None
         if events.path is None
         else critical_steps_to_answer(

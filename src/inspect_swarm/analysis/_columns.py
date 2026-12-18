@@ -21,7 +21,7 @@ def swarm_ledger(sample: EvalSample) -> SwarmLedger | None:
         The ledger, or `None` for a sample with no ledger.
 
     Raises:
-        ValueError: The sample has a ledger this inspect_swarm cannot read, such as a version other than 1.
+        ValueError: The sample has a ledger this inspect_swarm cannot read, such as a version other than 1 or 2.
     """
     data = sample.store.get(LEDGER_KEY)
     if data is None:
@@ -57,11 +57,6 @@ def _cost(sample: EvalSample) -> float:
 def _complete(sample: EvalSample) -> bool:
     ledger = swarm_ledger(sample)
     return ledger is not None and ledger.total_complete and not _unpriced_models(sample)
-
-
-def _resumed(sample: EvalSample) -> bool:
-    ledger = swarm_ledger(sample)
-    return ledger is not None and ledger.resumed
 
 
 # Column functions are module-level so that samples_df(parallel=...) can pickle them
@@ -112,7 +107,6 @@ SwarmColumns: list[Column] = [
     SampleColumn("swarm_cost", path=_cost, type=float, full=True),
     SampleColumn("swarm_complete", path=_complete, type=bool, full=True),
     SampleColumn("swarm_members", path=_members, type=int, full=True),
-    SampleColumn("swarm_resumed", path=_resumed, type=bool, full=True),
     SampleColumn("swarm_cost_cap", path=_cost_cap, type=float, full=True),
     SampleColumn("swarm_token_cap", path=_token_cap, type=float, full=True),
     SampleColumn("swarm_time_cap", path=_time_cap, type=float, full=True),
