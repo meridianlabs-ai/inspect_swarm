@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import math
 import os
 import posixpath
@@ -780,8 +781,7 @@ if ! errors=$(git checkout -q -f -B "$branch" "$seed" 2>&1 > /dev/null) || [ -n 
   printf '%s\n' "$errors" >&2
   exit 1
 fi
-git config branch."$branch".remote origin || exit 1
-git config branch."$branch".merge "refs/heads/$branch" || exit 1
+git branch -q --set-upstream-to="refs/remotes/origin/$branch" "$branch" || exit 1
 """
 
 
@@ -919,11 +919,13 @@ git rev-list --objects "$@" ${base:+--not "$base"} -- > /dev/null || exit 1
 # object names a parent is a boundary
 roots=$(git rev-list --max-parents=0 "$@" ${base:+--not "$base"} --) || exit 1
 for c in $roots; do
-  if [ -z "$base" ]; then
-    raw=$(git cat-file commit "$c") || exit 1
-    case $(printf '%s\n' "$raw" | sed -n 2p) in "parent "*) ;; *) continue ;; esac
+  if [ -n "$base" ]; then
+    echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"
+    exit 3
   fi
-  echo "this clone's history is shallow after the shared repository's base commit, so it cannot hold the shared branches' history"
+  raw=$(git cat-file commit "$c") || exit 1
+  case $(printf '%s\n' "$raw" | sed -n 2p) in "parent "*) ;; *) continue ;; esac
+  echo "this clone's history is shallow, so it cannot hold the shared branches' history"
   exit 3
 done
 nl='
@@ -931,8 +933,12 @@ nl='
 updates=
 while read -r ref tip; do
   [ -n "$ref" ] || continue
-  # the ref by its exact name, which a branch or tag named like it cannot stand in for
-  if ! old=$(git show-ref --verify -s "$ref" 2> /dev/null); then
+  # the ref by its exact name as stored, which a branch or tag named like it cannot
+  # stand in for, listed even when git cannot read its object
+  refs=$(git for-each-ref --format='%(objectname) %(refname)' "$ref") || exit 1
+  old=$(printf '%s\n' "$refs" | want="$ref" awk '$2 == ENVIRON["want"] { print $1 }') \
+    || exit 1
+  if [ -z "$old" ]; then
     updates=${updates:+$updates$nl}"create $ref $tip"
   elif [ "$old" = "$tip" ]; then
     # rewritten in place, so a symbolic ref there becomes a plain one
@@ -944,7 +950,7 @@ while read -r ref tip; do
     case $? in
       0) ;;
       1)
-        echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; fetch again, and if it still fails, delete it (git update-ref -d $ref) and fetch"
+        echo "this clone's $ref is at $old, which the shared branch's tip $tip does not build on, so the fetch, which only moves origin's refs forward, cannot move it; fetch again, and if it still fails, delete it (git update-ref --no-deref -d $ref) and fetch"
         exit 3 ;;
       *) printf '%s\n' "could not tell whether this clone's $ref ($old) is on the shared branch's history: $errors" >&2; exit 1 ;;
     esac
@@ -1723,6 +1729,11 @@ def _revs(wanted: Iterable[str], have: Iterable[str]) -> bytes:
     return "".join([*(f"{c}\n" for c in wanted), *(f"^{c}\n" for c in have)]).encode()
 
 
+# the pack of no objects, as git writes it: its header and that header's SHA-1
+_EMPTY_PACK_HEADER = b"PACK\0\0\0\x02\0\0\0\0"
+_EMPTY_PACK = _EMPTY_PACK_HEADER + hashlib.sha1(_EMPTY_PACK_HEADER).digest()
+
+
 # the number of objects in a pack, from its header
 def _pack_count(pack: bytes) -> int:
     return int.from_bytes(pack[8:12], "big") if len(pack) >= 12 else 0
@@ -1731,11 +1742,11 @@ def _pack_count(pack: bytes) -> int:
 # Indexes a pushed pack in a private directory, with git's strict object checks (which
 # also refuse a pack naming an object neither it nor the hub's store holds), then moves
 # it into the store, its index last, since git finds a pack by its index. A pack's name
-# is its checksum, so a file the store already has is kept. A pack of no objects adds
-# nothing, and one git refuses leaves nothing in the store.
+# is its checksum, so a file the store already has is kept. The pack of no objects git
+# writes adds nothing, and one git refuses, or whose report is not git's, leaves
+# nothing in the store.
 async def _intake(root: Path, pack: bytes) -> None:
-    # a whole header declaring no objects; git reads any other
-    if len(pack) >= 12 and _pack_count(pack) == 0:
+    if pack == _EMPTY_PACK:
         return
     private = root / "incoming" / uuid.uuid4().hex
     try:
@@ -1748,8 +1759,11 @@ async def _intake(root: Path, pack: bytes) -> None:
             str(private / "incoming.pack"),
             input=pack,
         )
-        # `pack <checksum>`
-        checksum = report.decode().split()[-1]
+        # `pack\t<checksum>`, the checksum naming the files in the store
+        match = re.fullmatch(rb"pack\t([0-9a-f]{40})\n", report)
+        if match is None:
+            raise _GitError(f"git index-pack: an unexpected report: {report[:200]!r}")
+        checksum = match.group(1).decode()
         store = root / "hub.git" / "objects" / "pack"
         for suffix in (".pack", ".rev", ".idx"):
             file, target = (

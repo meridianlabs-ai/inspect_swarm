@@ -1791,22 +1791,33 @@ async def test_fetch_moves_origin_refs_forward_and_leaves_the_rest_alone(
     assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
 
 
+@pytest.mark.parametrize("symbolic", [False, True], ids=["plain", "symbolic"])
 async def test_a_fetch_refuses_an_origin_ref_the_member_moved_and_changes_none(
-    sandbox: LocalSandboxEnvironment, hub: Hub
+    sandbox: LocalSandboxEnvironment, hub: Hub, symbolic: bool
 ) -> None:
     alice = await clone(hub, sandbox, "alice")
     work = root(sandbox) / alice.dir
     # a commit the shared branch does not build on
     git(work, "checkout", "-q", "-b", "mine")
     other = commit(work, {"a": "mine\n"})
-    git(work, "update-ref", "refs/remotes/origin/main", other)
+    if symbolic:
+        git(work, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/mine")
+    else:
+        git(work, "update-ref", "refs/remotes/origin/main", other)
     refs = git(work, "for-each-ref", "refs/heads/", "refs/remotes/")
     with pytest.raises(
         ToolError,
         match=f"origin/main is at {other}, which the shared branch's tip .* does not build on",
-    ):
+    ) as refused:
         await fetch(hub, alice, {"main": hub.seed, "other": hub.seed})
     assert git(work, "for-each-ref", "refs/heads/", "refs/remotes/") == refs
+    # the advised deletion removes the origin ref alone, and the fetch then works
+    advice = re.search(r"\(git (update-ref [^)]*)\)", refused.value.message)
+    assert advice is not None
+    git(work, *advice.group(1).split())
+    assert git(work, "rev-parse", "refs/heads/mine") == other
+    await fetch(hub, alice, {"main": hub.seed, "other": hub.seed})
+    assert git(work, "rev-parse", "refs/remotes/origin/main") == hub.seed
 
 
 async def test_a_push_whose_pack_size_cannot_be_counted_fails(
@@ -1891,6 +1902,22 @@ async def test_a_transfer_whose_host_git_times_out_says_so(
             await fetch(hub, alice, {"main": second})
         else:
             await receive_push(hub, alice, None, hub.initial_tips())
+
+
+async def test_a_fetch_gives_gits_reason_for_an_origin_ref_whose_object_is_missing(
+    sandbox: LocalSandboxEnvironment, hub: Hub
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    work = root(sandbox) / alice.dir
+    second = commit(work, {"a": "second\n"})
+    await receive_push(hub, alice, None, hub.initial_tips())
+    missing = "1" * 40
+    (work / ".git" / "refs" / "remotes" / "origin" / "main").write_text(f"{missing}\n")
+    with pytest.raises(
+        ToolError,
+        match=f"could not tell whether this clone's refs/remotes/origin/main \\({missing}\\) is on the shared branch's history: \\S",
+    ):
+        await fetch(hub, alice, {"main": second})
 
 
 async def test_a_fetch_gives_gits_reason_when_it_cannot_read_an_origin_refs_object(
@@ -2207,6 +2234,14 @@ async def test_a_fetch_takes_a_shallow_root_commit_for_whole_history(
         tips = {"main": (await receive_push(hub, alice, None, hub.initial_tips())).new}
         await fetch(hub, bob, tips)
         assert git(work, "rev-parse", "origin/main") == tips["main"]
+
+        # bob holds the newest commit but not the one before it
+        commit(alice_dir, {"a": "2\n"})
+        commit(alice_dir, {"a": "3\n"})
+        tips = {"main": (await receive_push(hub, alice, None, tips)).new}
+        git(work, "fetch", "-q", "--depth=1", f"file://{alice_dir}", "main:peek2")
+        with pytest.raises(ToolError, match="this clone's history is shallow, so"):
+            await fetch(hub, bob, tips)
     finally:
         hub.close()
 
@@ -2950,8 +2985,10 @@ class _BadPack(LocalSandboxEnvironment):
         ),
         # a header cut short before its object count
         (b"PACK" + (2).to_bytes(4, "big"), ""),
+        # a header of no objects without its checksum
+        (b"PACK" + (2).to_bytes(4, "big") + bytes(4), ""),
     ],
-    ids=["version", "truncated"],
+    ids=["version", "truncated", "no-checksum"],
 )
 async def test_a_pack_git_rejects_before_reading_it_all_is_refused(
     pack: bytes, reason: str
@@ -2969,6 +3006,27 @@ async def test_a_pack_git_rejects_before_reading_it_all_is_refused(
     finally:
         hub.close()
         sandbox.directory.cleanup()
+
+
+async def test_a_push_whose_index_report_is_not_gits_is_refused_and_stores_nothing(
+    sandbox: LocalSandboxEnvironment, hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = await clone(hub, sandbox, "alice")
+    commit(root(sandbox) / alice.dir, {"a": "team\n"})
+    store = hub.git_dir / "objects" / "pack"
+    packs = sorted(store.iterdir())
+    real = git_channel._host_git
+
+    async def report(*args: Any, **kwargs: Any) -> bytes:
+        output = await real(*args, **kwargs)
+        return b"pack\t../../x\xff\n" if args[1] == "index-pack" else output
+
+    monkeypatch.setattr(git_channel, "_host_git", report)
+    with pytest.raises(
+        ToolError, match="git's object checks failed.*unexpected report"
+    ):
+        await receive_push(hub, alice, None, hub.initial_tips())
+    assert sorted(store.iterdir()) == packs
 
 
 class _Moving(LocalSandboxEnvironment):
@@ -3153,6 +3211,31 @@ async def test_a_provider_failure_while_making_a_clone_names_the_clone() -> None
             ):
                 await clone(hub, sandbox, "alice")
             shutil.rmtree(root(sandbox) / "scratch")
+    finally:
+        hub.close()
+        sandbox.directory.cleanup()
+
+
+class _Unpublished(LocalSandboxEnvironment):
+    """A clone whose ref for the hub's branch is gone when the branch is checked out."""
+
+    async def exec(self, cmd: list[str], *args: Any, **kwargs: Any) -> ExecResult[str]:
+        if "checkout -q -f -B" in _script(cmd):
+            work = root(self) / kwargs["cwd"]
+            git(work, "update-ref", "-d", "refs/remotes/origin/main")
+        return await super().exec(cmd, *args, **kwargs)
+
+
+async def test_a_clone_whose_branch_has_no_origin_ref_at_checkout_is_refused() -> None:
+    sandbox = _Unpublished()
+    make_task(sandbox)
+    hub = await seed_hub(sandbox, "task", "main")
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="could not check out 'main': .*'refs/remotes/origin/main' does not exist",
+        ):
+            await clone(hub, sandbox, "alice")
     finally:
         hub.close()
         sandbox.directory.cleanup()
