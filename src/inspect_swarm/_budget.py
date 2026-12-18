@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 class Budget(BaseModel):
     """The swarm-wide budget.
 
-    By default the swarm derives its caps from the sample's limits when it starts. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
+    By default the swarm derives its caps from the sample's limits when it starts. A swarm that a scorer runs after the solvers derives none, since the sample's limits no longer apply there; only the caps given explicitly apply to it. The cost and token caps are what the sample has left of its cost and token limits, and the time cap holds back `reserve` of the sample's time limit. When the swarm stops, on a cap or on the sample's own limit, it stops its members, gives them up to `grace` seconds to finish the calls they have in flight, and then cancels the members still running. If the sample has a time limit, the grace period is capped at half its remaining time. A sample limit that stops the swarm is raised once the swarm has run its final step.
 
     Every field is a plain value, so each can be a task parameter, and two budgets that differ in any field are logged as different arguments.
     """
@@ -115,9 +115,6 @@ class Caps:
     tokens: int | None
     token_type: str
     time: float | None
-    # the sample's limits are live, so the sample-limit watch stops the swarm at them;
-    # False after the solvers (a scorer's swarm), where a derived cap must test itself
-    watched: bool = True
 
 
 def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> Caps:
@@ -128,6 +125,15 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
             f"Budget.split has {len(budget.split)} weights but the swarm has {member_count} members."
         )
     limits = sample_limits()
+    if not _live(limits):
+        # after the solvers (a scorer's swarm): no sample limit applies, so nothing is
+        # derived and an explicit cap is compared with nothing
+        tokens, token_type = (
+            _token_cap(budget.tokens) if budget.tokens is not None else (None, "all")
+        )
+        return Caps(
+            cost=budget.cost, tokens=tokens, token_type=token_type, time=budget.time
+        )
 
     sample_tokens = limits.token
     sample_token_type = (
@@ -153,13 +159,12 @@ def derive_caps(budget: Budget, member_count: int, check_time: bool = True) -> C
         tokens=tokens,
         token_type=token_type,
         time=_cap("time", budget.time, limits.time, budget, check_time),
-        watched=_watchable(limits),
     )
 
 
-def _watchable(limits: SampleLimits) -> bool:
+def _live(limits: SampleLimits) -> bool:
     # after the solvers (a scorer's swarm), Inspect gives snapshots: no sample limit
-    # applies, so there is nothing to watch
+    # applies, so there is nothing to derive a cap from or to watch
     return not (
         isinstance(limits.token, _LimitData) and isinstance(limits.cost, _LimitData)
     )
@@ -169,8 +174,11 @@ def rederive_time_cap(budget: Budget, caps: Caps) -> Caps:
     # the caps with a time cap derived from the sample's time limit again, after work
     # at swarm start (users isolation's setup) that used sample time the first
     # derivation counted on; an explicit time cap is fixed, and compared with the time
-    # the sample has left now
-    return replace(caps, time=_cap("time", budget.time, sample_limits().time, budget))
+    # the sample has left now; after the solvers nothing is derived
+    limits = sample_limits()
+    if not _live(limits):
+        return caps
+    return replace(caps, time=_cap("time", budget.time, limits.time, budget))
 
 
 def _cap(
@@ -221,13 +229,13 @@ def _refuse_reached(caps: Sequence[tuple[str, Limit, float | None]]) -> None:
 
 
 def _applies(sample: Limit) -> bool:
-    # the sample's limit is live and its kind is not suspended, so a model call would
-    # find it: not a scorer's snapshot (a `_LimitData`), not under suspend_*_limit()
+    # the sample's live limit is not suspended, so a model call would find it: not
+    # under suspend_*_limit()
     if isinstance(sample, _CostLimit):
         return not cost_limit_tree.is_suspended()
     if isinstance(sample, _TokenLimit):
         return not token_limit_tree.is_suspended()
-    return not isinstance(sample, _LimitData)
+    return True
 
 
 def _derived_time(sample: Limit, reserve: float) -> float | None:
@@ -623,7 +631,7 @@ class MeterNodes:
     # kind and gives `hold` that limit's error on every check that reaches it.
     def watch(self, hold: Callable[[LimitExceededError], None]) -> None:
         limits = sample_limits()
-        if not _watchable(limits):
+        if not _live(limits):
             return
         assert isinstance(limits.token, _TokenLimit)
         assert isinstance(limits.cost, _CostLimit)

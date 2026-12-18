@@ -3470,30 +3470,37 @@ async def test_a_nested_swarm_started_after_the_sample_limit_is_reached_is_held(
 
 
 @solver
-def _idle() -> Solver:
+def _spends(model: Model) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
+        await model.generate("solve")
         return state
 
     return solve
 
 
 @pytest.mark.parametrize(
-    "kind, limits, cap",
+    "budget, calls, caps, stop_reason",
     [
-        ("tokens", {"token_limit": 5 * TOKENS_PER_CALL // 2}, 5 * TOKENS_PER_CALL // 2),
-        ("cost", {"cost_limit": 2.5}, 2.5),
+        (Budget(), 5, {"cost": None, "tokens": None, "time": None}, "submitted"),
+        (Budget(cost=2.5), 3, {"cost": 2.5, "tokens": None, "time": None}, "swarm_cap"),
     ],
 )
-def test_a_scorers_swarm_stops_on_its_derived_cap(
-    tmp_path: Path, kind: str, limits: dict[str, Any], cap: float
+def test_a_scorers_swarm_derives_no_caps(
+    tmp_path: Path,
+    budget: Budget,
+    calls: int,
+    caps: dict[str, float | None],
+    stop_reason: str,
 ) -> None:
-    # after the solvers the sample's limits are snapshots that nothing watches, so the
-    # derived cap tests itself: the member's third call crosses what the sample had
-    # left, and the swarm stops on its cap with two of the five calls unmade
+    # the solver spends exactly the sample's cost and token limits. After the solvers
+    # no sample limit applies, so a default budget's swarm in the scorer starts and
+    # makes all five calls; a cap set in the Budget still stops it, at its third call
+    model = scripted_model(cost=1.0)
     script = Script()
     judge = swarm(
         member(generator(scripted_model(script, cost=1.0), calls=5), name="judge"),
         channels=[],
+        budget=budget,
     )
     ledgers: list[SwarmLedger] = []
 
@@ -3507,14 +3514,19 @@ def test_a_scorers_swarm_stops_on_its_derived_cap(
         return score
 
     [log] = eval(
-        Task(dataset=[Sample(input="task")], solver=_idle(), scorer=judged(), **limits),
-        # priced, as a cost limit requires; the idle solver never calls it
-        model=scripted_model(cost=1.0),
+        Task(
+            dataset=[Sample(input="task")],
+            solver=_spends(model),
+            scorer=judged(),
+            cost_limit=1.0,
+            token_limit=TOKENS_PER_CALL,
+        ),
+        model=model,
         log_dir=str(tmp_path),
         display="none",
     )
     assert log.status == "success"
     [ledger] = ledgers
-    assert script.calls == 3
-    assert ledger.caps[kind] == cap
-    assert ledger.stop_reason == "swarm_cap"
+    assert script.calls == calls
+    assert ledger.caps == caps
+    assert ledger.stop_reason == stop_reason

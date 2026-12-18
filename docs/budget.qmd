@@ -42,9 +42,9 @@ A sample cost or token limit stops the swarm at the model call that goes over it
 
 For a final step that calls a model, such as `synthesize`, to run after the budget is spent, set a cap below what the sample has left when the swarm starts, such as `Budget(cost=0.9 * R)` when `R` is left of the sample's cost limit. Calls in flight at the stop spend from that margin too, and the final step's calls are refused once the sample's limit is reached.
 
-A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If none of the reached limits is live, because each is suspended or the swarm runs in a scorer after the solvers, it raises a `ValueError` instead.
+A swarm that derives a cost or token cap and starts after the sample's limit of that kind is reached raises the limit at once, before any member starts. If each reached limit is suspended, it raises a `ValueError` instead.
 
-A swarm that a scorer runs after the solvers starts when the sample's limits no longer apply. Its derived cost and token caps are what the sample had left, and they stop it with `swarm_cap`, as caps you set do. A scorer called during solving, through `score(state)`, sees the sample's limits as a solver does. After the solvers, a derived token cap counts all tokens, even under an output-only or weighted token limit, since the sample's limits there carry no metering type. Set a typed cap, such as `Budget(tokens="output:125")`, to meter otherwise.
+A swarm that a scorer runs after the solvers derives no caps, since the sample's limits no longer apply there. Only caps you set apply, so set one to bound a judge swarm, such as `Budget(cost=1.0)`. A scorer called during solving, through `score(state)`, sees the sample's limits as a solver does.
 
 ## No derived caps
 

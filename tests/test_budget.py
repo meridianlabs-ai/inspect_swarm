@@ -110,6 +110,7 @@ from inspect_swarm._budget import (
     check_cost_data,
     derive_caps,
     is_bridged,
+    rederive_time_cap,
     share_nodes,
 )
 from inspect_swarm._evidence import LEDGER_KEY
@@ -638,17 +639,40 @@ def _snapshot() -> Generator[None, None, None]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "unchecked", [suspend_cost_limit, _snapshot], ids=["suspended", "snapshot"]
+    "budget, expected",
+    [
+        (Budget(), Caps(cost=None, tokens=None, token_type="all", time=None)),
+        (
+            Budget(cost=3.0, tokens="output:500", time=10.0),
+            Caps(cost=3.0, tokens=500, token_type="output", time=10.0),
+        ),
+    ],
 )
-async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check(
-    unchecked: Callable[[], AbstractContextManager[None]],
+async def test_derive_caps_after_the_solvers_derives_nothing(
+    budget: Budget, expected: Caps
 ) -> None:
-    # with cost metering suspended, or after the solvers, a model call would not find
-    # the sample's cost limit: the start refuses the cap with its own error, not with
-    # the caller's token limit, which is also reached
+    # a scorer's swarm: no sample limit applies, so the sample's reached cost and token
+    # limits and its time limit give no cap and refuse nothing, at start or after
+    # isolation's setup; a cap set in the Budget applies as given
+    with (
+        _sample(cost=10.0, used_cost=10.0, tokens=100, used_tokens=100, time=60.0),
+        _snapshot(),
+    ):
+        caps = derive_caps(budget, member_count=1)
+        assert caps == expected
+        assert rederive_time_cap(budget, caps) == expected
+
+
+@pytest.mark.anyio
+async def test_derive_caps_refuses_a_reached_limit_that_inspect_does_not_check() -> (
+    None
+):
+    # with cost metering suspended, a model call would not find the sample's cost
+    # limit: the start refuses the cap with its own error, not with the caller's token
+    # limit, which is also reached
     with (
         _sample(cost=10.0, used_cost=10.0),
-        unchecked(),
+        suspend_cost_limit(),
         token_limit(0),
         pytest.raises(
             ValueError,
