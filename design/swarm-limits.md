@@ -156,7 +156,7 @@ A *meter* is two nodes with no limits, one in Inspect's token tree and one in it
 **A scorer's swarm.** A swarm that a scorer runs after the solvers sees the sample's limits as snapshots that no call is checked against ([How errors reach the runner](#how-errors-reach-the-runner)). It differs from the rest of this design in these ways, which [Budgets: The sample's limits](../docs/budget.qmd#the-samples-limits) documents for users:
 
 - it has no watch;
-- it derives no caps, since Inspect applies no sample cost or token limit there and the scoring deadline is not among the snapshots: only an explicit cap applies, compared with no sample limit, and nothing is refused at start;
+- it derives no caps, since Inspect applies no sample cost or token limit there and the scoring deadline is not among the snapshots: only an explicit cap applies, compared with no sample limit, and the start refusal of a reached derived cap does not apply. An equal or weighted split there needs `Budget.cost` or `Budget.tokens`, and a sample cost limit still needs cost data (**Cost data** below);
 - every stop's grace clipping reads the solving time snapshot, not the scoring deadline the runner opens, which cancels the swarm where it is;
 - what escapes it takes the runner's scoring error path ([How errors reach the runner](#how-errors-reach-the-runner)).
 

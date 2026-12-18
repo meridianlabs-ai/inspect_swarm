@@ -45,13 +45,13 @@ class Budget(BaseModel):
     )
 
     cost: float | None = None
-    """Swarm cost cap in dollars. `None` derives it from the sample's cost limit when `derive` is `True`, and sets no cap when it is `False`."""
+    """Swarm cost cap in dollars. `None` derives it from the sample's cost limit when `derive` is `True` and the swarm runs during solving, and otherwise sets no cap."""
 
     tokens: int | str | None = None
-    """Swarm token cap. A string such as `"output:1m"` is parsed by `parse_token_limit()` and keeps its metering type. `None` derives it from the sample's token limit, with that limit's metering type, when `derive` is `True`, and sets no cap when it is `False`."""
+    """Swarm token cap. A string such as `"output:1m"` is parsed by `parse_token_limit()` and keeps its metering type. `None` derives it from the sample's token limit, with that limit's metering type, when `derive` is `True` and the swarm runs during solving, and otherwise sets no cap."""
 
     time: float | None = None
-    """Seconds after which the swarm stops its members. `None` derives it from the sample's time limit when `derive` is `True`, and sets no cap when it is `False`."""
+    """Seconds after which the swarm stops its members. `None` derives it from the sample's time limit when `derive` is `True` and the swarm runs during solving, and otherwise sets no cap."""
 
     reserve: float = 0.05
     """Fraction of the sample's time limit held back when the time cap is derived, so that the swarm stops, gives its members grace and runs its final step before the sample's time limit cancels it."""
@@ -63,7 +63,7 @@ class Budget(BaseModel):
     """Seconds members have, at most, to finish calls already in flight after a stop. If the sample has a time limit, this period is capped at half its remaining time."""
 
     derive: bool = True
-    """Whether a cap left `None` is derived from the sample's limit. `False` sets no such cap: sample token, cost, turn and message limits are raised after the swarm stops its members in order and runs its final step. Sample time and working limits still cancel it."""
+    """Whether a cap left `None` is derived from the sample's limit during solving; after the solvers nothing is derived. `False` sets no such cap: sample token, cost, turn and message limits are raised after the swarm stops its members in order and runs its final step. Sample time and working limits still cancel it."""
 
     @model_validator(mode="after")
     def _check_fields(self) -> "Budget":
@@ -280,9 +280,10 @@ def share_nodes(
     if budget.split == "pool":
         return {}
     if caps.cost is None and caps.tokens is None:
+        # after the solvers no sample limit gives a cap
         remedy = (
             "Set a cost or token limit on the sample or in the Budget"
-            if budget.derive
+            if budget.derive and _live(sample_limits())
             else "Set Budget.cost or Budget.tokens"
         )
         raise ValueError(
@@ -822,7 +823,7 @@ current_budget: ContextVar[BudgetState | None] = ContextVar(
 def swarm_budget() -> SwarmBudget:
     """The budget of the swarm the caller runs in.
 
-    Reports the swarm's cap per kind and how much of it the whole swarm has used, and, when the budget is split and the caller is a member, the member's share and its usage. By default the cost and token caps are what the sample had left of its limits when the swarm started, and the time cap holds back part of the sample's time limit, which `sample_limits()` does not show. Under `Budget(derive=False)` the swarm has only the caps given explicitly, and the sample's limits, which `sample_limits()` reports, can still end the run.
+    Reports the swarm's cap per kind and how much of it the whole swarm has used, and, when the budget is split and the caller is a member, the member's share and its usage. By default the cost and token caps are what the sample had left of its limits when the swarm started, and the time cap holds back part of the sample's time limit, which `sample_limits()` does not show. Under `Budget(derive=False)` the swarm has only the caps given explicitly, and the sample's limits, which `sample_limits()` reports, can still end the run. After the solvers, each cap you leave unset is reported as `None`.
 
     Returns:
         The budget as the caller sees it.
