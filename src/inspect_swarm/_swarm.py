@@ -1,3 +1,4 @@
+import dataclasses
 import inspect
 from collections.abc import Mapping, Sequence
 from typing import Literal, cast
@@ -30,6 +31,7 @@ from ._budget import (
 )
 from ._channel._channel import Channel
 from ._channel.filesystem import FilesystemChannel
+from ._channel.git import GitChannel, GitStart, clone_places, start_git
 from ._channel.messages import is_builtin_messages
 from ._channel.shared_memory import is_builtin_board
 from ._controller._control import SwarmRun
@@ -85,8 +87,8 @@ def swarm(
     Raises:
         TypeError: If `members` holds a bare `@agent` factory, an ACP agent, or anything other than agents and `member()` records, `result` is the type name a log records for it, or an argument has the wrong type.
         PrerequisiteError: If the returned agent runs in a sample with checkpointing on: checkpoint and resume are not supported for swarms yet.
-        ValueError: If member names collide, two member names differ only in case, a member is named `init`, `solvers` or `scorers`, the same agent object is in two members, a channel is given twice, two channels share a record name or prefix, a name does not resolve, the controller or a channel refuses the roster, a bridged member is in a swarm with a channel that has records other than `messages` and `shared_memory` (`swarm_bridged_tools()` serves only those two), `messages(inject=True)` is used with a bridged member, a member chooses its own name (`choose_name=True`) beside a channel other than `filesystem`, some members have their own sandbox and others do not, two members have the same sandbox, a member lists another member's sandbox in `visible_sandboxes`, the controller's `final` chain has `verify` without a verifier in `result`, `vote` without an answer key, `synthesize` without a result contract of kind `answer` or more than once, or a reporter, which the swarm does not run yet, the `filesystem` channel is given without `shared_volume=True` while members have their own sandboxes, or with it while members share the sample's sandbox; under users isolation, if a member name is not a valid user-name suffix, a member chooses its own name or has its own sandbox, or the `filesystem` channel's `scratch` is not `home`, its `shared` is not a `rw` share or its notes file is in none; or, when the returned agent runs, if it runs in a span that is not an agent span, in an agent span named `init`, `solvers` or `scorers`, or in the span of another swarm still running, if the sample already has a swarm member named after one of its members, or does not have a sandbox a member names.
-        RuntimeError: Under users isolation, when the returned agent runs, if it runs inside a sandbox identity scope (such as a member of a swarm with users isolation), another swarm with users isolation in the sample has set up the same sandbox, the sandbox cannot run commands as other users, the image lacks a tool setup needs, a path is unsafe, or the self-test finds a boundary that does not hold.
+        ValueError: If member names collide, two member names differ only in case, a member is named `init`, `solvers` or `scorers`, the same agent object is in two members, a channel is given twice, two channels share a record name or prefix, a name does not resolve, the controller or a channel refuses the roster, a bridged member is in a swarm with a channel that has records other than `messages` and `shared_memory` (`swarm_bridged_tools()` serves only those two), `messages(inject=True)` is used with a bridged member, a member chooses its own name (`choose_name=True`) beside a channel other than `filesystem`, some members have their own sandbox and others do not, two members have the same sandbox, a member lists another member's sandbox in `visible_sandboxes`, the controller's `final` chain has `verify` without a verifier in `result`, `vote` without an answer key, `synthesize` without a result contract of kind `answer` or more than once, or a reporter, which the swarm does not run yet, the `filesystem` channel is given without `shared_volume=True` while members have their own sandboxes, or with it while members share the sample's sandbox; the `git` channel is given beside the `filesystem` channel or an `artifact_result()` with a verifier, or under users isolation with a relative path; under users isolation, if a member name is not a valid user-name suffix, a member chooses its own name or has its own sandbox, or the `filesystem` channel's `scratch` is not `home`, its `shared` is not a `rw` share or its notes file is in none; or, when the returned agent runs, if it runs in a span that is not an agent span, in an agent span named `init`, `solvers` or `scorers`, or in the span of another swarm still running, if the sample already has a swarm member named after one of its members, or does not have a sandbox a member names.
+        RuntimeError: Under users isolation, when the returned agent runs, if it runs inside a sandbox identity scope (such as a member of a swarm with users isolation), another swarm with users isolation in the sample has set up the same sandbox, the sandbox cannot run commands as other users, the image lacks a tool setup needs, a path is unsafe, or the self-test finds a boundary that does not hold. With the `git` channel, when the returned agent runs, if its start refuses the host, a sandbox, the path or a clone (see `git()`), or if writing the team's result into the path fails when the swarm ends.
     """
     records = _members(members)
     names = member_names(records)
@@ -119,6 +121,7 @@ def swarm(
     chain = final_chain(resolved_controller.final, resolved_result)
     check_chain(chain, resolved_result)
     resolved_isolation = resolve_isolation(isolation)
+    git_channel = _check_git(resolved_channels, resolved_result, resolved_isolation)
     if resolved_isolation is not None:
         filesystems = [c for c in resolved_channels if isinstance(c, FilesystemChannel)]
         check_isolated_roster(
@@ -137,9 +140,12 @@ def swarm(
         # earlier swarm's record as its own
         forget_record()
         _check_sandbox_names(runs)
-        # under users isolation the time cap is checked after setup, which takes time
+        # under users isolation, or with the git channel, the time cap is checked after
+        # setup, which takes time
         caps = derive_caps(
-            resolved_budget, len(roster), check_time=resolved_isolation is None
+            resolved_budget,
+            len(roster),
+            check_time=resolved_isolation is None and git_channel is None,
         )
         # under derive=False the sample's cost limit can apply with no swarm cap, and an
         # unpriced member's calls would never advance it
@@ -172,6 +178,15 @@ def swarm(
                 )
             )
         shares = share_nodes(resolved_budget, caps, [info.name for info in roster])
+        places = (
+            None
+            if git_channel is None
+            else clone_places(
+                git_channel,
+                {name: member_sandbox(record, name) for record, name in runs},
+                resolved_isolation,
+            )
+        )
         # here rather than at construction: the split is stated only under a cap
         preambles = {
             info.name: _preamble(
@@ -182,6 +197,7 @@ def swarm(
                 choosers,
                 split_sentence(resolved_budget, caps, i, len(roster)),
                 resolved_isolation,
+                None if places is None else places[info.name].told,
             )
             for i, info in enumerate(roster)
         }
@@ -190,23 +206,47 @@ def swarm(
             isolation = await setup_isolation(
                 resolved_isolation, [info.name for info in roster]
             )
-            caps = rederive_time_cap(resolved_budget, caps)
-        await SwarmRun(
-            runs,
-            state=state,
-            input=state.messages,
-            preambles=preambles,
-            caps=cap_nodes,
-            time=caps.time,
-            grace=resolved_budget.grace,
-            budget=resolved_budget,
-            shares=shares,
-            channels=resolved_channels,
-            inject=inject,
-            chain=chain,
-            result=resolved_result,
-            isolation=isolation,
-        ).run(resolved_controller.run)
+        git: GitStart | None = None
+        if git_channel is not None:
+            assert places is not None
+            git = await start_git(
+                git_channel,
+                places,
+                {name: record.visible_sandboxes for record, name in runs},
+                isolation,
+            )
+        try:
+            if isolation is not None and git is not None:
+                # members start in their clones
+                isolation = dataclasses.replace(
+                    isolation,
+                    identities={
+                        name: dataclasses.replace(identity, cwd=git.clones[name].dir)
+                        for name, identity in isolation.identities.items()
+                    },
+                )
+            if resolved_isolation is not None or git_channel is not None:
+                caps = rederive_time_cap(resolved_budget, caps)
+            await SwarmRun(
+                runs,
+                state=state,
+                input=state.messages,
+                preambles=preambles,
+                caps=cap_nodes,
+                time=caps.time,
+                grace=resolved_budget.grace,
+                budget=resolved_budget,
+                shares=shares,
+                channels=resolved_channels,
+                inject=inject,
+                chain=chain,
+                result=resolved_result,
+                isolation=isolation,
+                git=git,
+            ).run(resolved_controller.run)
+        finally:
+            if git is not None:
+                git.hub.close()
         return state
 
     return execute
@@ -256,6 +296,7 @@ def _preamble(
     choosers: bool,
     split: str | None,
     isolation: UserIsolation | None,
+    clone: str | None = None,
 ) -> str:
     if member.choose_name:
         intro = (
@@ -288,6 +329,9 @@ def _preamble(
             # beside a member that chooses, only the filesystem channel is accepted
             assert isinstance(channel, FilesystemChannel)
             text = channel.member_instructions(member, choosers=True)
+        elif isinstance(channel, GitChannel):
+            assert clone is not None
+            text = channel.member_instructions(clone, cwd=isolation is not None)
         else:
             text = channel.instructions(member)
         if text:
@@ -295,6 +339,33 @@ def _preamble(
     if isolation is not None:
         parts.append(isolation_preamble(isolation, member.name))
     return "\n\n".join(parts)
+
+
+# The git channel among the swarm's channels, refused beside the filesystem channel,
+# since both tell members where their working files are, and beside an artifact
+# result's verifier, which would check the task's directory during the run, when it
+# holds only the seed; under users isolation its path must be absolute.
+def _check_git(
+    channels: Sequence[Channel],
+    result: ResultSpec | None,
+    isolation: UserIsolation | None,
+) -> GitChannel | None:
+    git = next((c for c in channels if isinstance(c, GitChannel)), None)
+    if git is None:
+        return None
+    if any(isinstance(c, FilesystemChannel) for c in channels):
+        raise ValueError(
+            "swarm(): the git channel and the filesystem channel both tell members where their working files are. Use one of them."
+        )
+    if result is not None and result.kind == "artifact" and result.verifier is not None:
+        raise ValueError(
+            "swarm(): with the git channel, the task's directory holds the team's work only once the swarm has ended, so an artifact_result() verifier, which checks it during the run, would see the starting files. Leave the verifier out and score the result after the swarm."
+        )
+    if isolation is not None and not git.path.startswith("/"):
+        raise ValueError(
+            f"swarm(): under users isolation the git channel's path must be absolute, got {git.path!r}."
+        )
+    return git
 
 
 def _model(record: Member) -> tuple[str | Model, bool]:

@@ -11,6 +11,7 @@ from anyio import TaskInfo
 from anyio.abc import TaskGroup
 from inspect_ai._control.operator import operator_group
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.working import known_work
 from inspect_ai.agent import Agent, AgentState
 from inspect_ai.log._samples import sample_active
@@ -20,7 +21,8 @@ from inspect_ai.util import Limit, LimitExceededError, current_span_id, sample_l
 from inspect_ai.util._checkpoint.checkpointer_noop import (
     _NoopCheckpointer,  # pyright: ignore[reportPrivateUsage]
 )
-from inspect_ai.util._limit import limit_scope_marker
+from inspect_ai.util._limit import first_or_combined_limit, limit_scope_marker
+from inspect_ai.util._sandbox.environment import SandboxTimeoutError
 from inspect_ai.util._store import suspend_store_events
 from pydantic import JsonValue
 from shortuuid import uuid
@@ -108,6 +110,7 @@ if TYPE_CHECKING:
     from .._bus._bus import SwarmBus
     from .._bus._record import Record
     from .._channel._channel import Channel
+    from .._channel.git import GitStart, GitState
 
 
 @dataclass(frozen=True)
@@ -375,6 +378,19 @@ class SwarmControl(Protocol):
 # Reasons a controller may return as they are; any other is recorded as controller:<reason>.
 _TOPOLOGY_REASONS = frozenset({"all_done", "submitted", "verified", "quiescence"})
 
+# the git channel's final write is bounded by this, since a provider's calls need not
+# time out
+_FINAL_WRITE_TIMEOUT = 600.0
+
+
+# Whether Inspect scores a sample that `error` ends: a limit (the one Inspect takes from
+# a group), an operator's termination or a timeout that is not the sandbox's.
+def _scorable(error: BaseException) -> bool:
+    ending = first_or_combined_limit(error)
+    return isinstance(ending, (LimitExceededError, TerminateSampleError)) or (
+        isinstance(ending, TimeoutError) and not isinstance(ending, SandboxTimeoutError)
+    )
+
 
 # start()'s refusal once a stop has begun. A controller that resumed before the stop's
 # cancellation reached it (an event already queued, an await already complete) gets it
@@ -611,9 +627,11 @@ class SwarmRun:
         chain: Sequence[FinalName | FinalMode] = ("first",),
         result: ResultSpec | None = None,
         isolation: IsolationSetup | None = None,
+        git: "GitStart | None" = None,
     ) -> None:
         # deferred: the bus imports the channels, which import this module's package
         from .._bus._bus import SwarmBus
+        from .._channel.git import git_state
 
         self._shares = shares or {}
         # the sandbox, its members' Linux users and the census roots, under users
@@ -633,6 +651,15 @@ class SwarmRun:
             channels,
         )
         self.bus.news = self._news
+        # the git channel's hub and clones, made when the swarm started, its state, and
+        # the result the final write put in the task's directory, once it has
+        self._git = git
+        self._git_state: "GitState | None" = None
+        self._git_result: str | None = None
+        if git is not None:
+            self._git_state = git_state(self.bus.states)
+            assert self._git_state is not None
+            self._git_state.bind(git)
         for m in self._members:
             m.gate.stopping = lambda: self.stop_reason
             m.gate.recheck = self.bus.recheck
@@ -881,6 +908,14 @@ class SwarmRun:
             started = True
             if self._isolation is not None:
                 isolation_event("isolation", _isolation_data(self._isolation))
+            if self._git is not None:
+                swarm_event(
+                    "git_seed",
+                    member=None,
+                    base=self._git.hub.base,
+                    seed=self._git.hub.seed,
+                    clones=dict(self._git.told),
+                )
             bus_token = current_bus.set(self.bus)
             # for swarm_budget(), in every member's context and the controller's
             budget_token = current_budget.set(
@@ -959,6 +994,30 @@ class SwarmRun:
                     # a limit that is not the swarm's. A cancellation skips the final
                     # step.
                     error = unwrap(ex)
+                except BaseException:
+                    # a cancellation: the members have settled, and the team's result
+                    # is written all the same; a write that fails is the sample's error
+                    # in the cancellation's place
+                    failure = await self._write_result()
+                    if failure is not None:
+                        raise failure from None
+                    raise
+                # the members have settled, however the run ended: the team's result
+                # is written before the final step, and a write that fails is the
+                # sample's error, in place of a held limit or an ending Inspect would
+                # score, or noted on the error that ended the run
+                failure = await self._write_result()
+                if failure is not None:
+                    if error is not None and not _scorable(error):
+                        error.add_note(
+                            f"When the swarm ended: {type(failure).__name__}: {failure}"
+                        )
+                    else:
+                        if error is not None:
+                            failure.add_note(
+                                f"The swarm had ended on: {type(error).__name__}: {error}"
+                            )
+                        error = failure
                 if error is None and self._isolation is not None:
                     await self._census(self._isolation)
                 if error is None:
@@ -1052,6 +1111,10 @@ class SwarmRun:
                                 else None,
                                 final_verdict=self._final_verdict,
                                 isolation_incomplete=self._isolation_incomplete(),
+                                git_seed_commit=None
+                                if self._git is None
+                                else self._git.hub.seed,
+                                git_result_commit=self._git_result,
                             )
                         )
                     except Exception as ex:
@@ -1363,6 +1426,30 @@ class SwarmRun:
             m.identity,
             None if m.identity is None else functools.partial(self._reap, m),
         )
+
+    # With the git channel, writes the tip of its branch into the task's directory, once
+    # every member has settled, protected from cancellation and bounded by its own
+    # deadline, and records the outcome in a `git_final` event. Returns the write's
+    # failure rather than raising it; None without the channel.
+    async def _write_result(self) -> Exception | None:
+        from .._git import final_write
+
+        if self._git is None:
+            return None
+        assert self._git_state is not None
+        result = self._git_state.tips[self._git.hub.branch]
+        try:
+            # also shielded by final_write(); here so that nothing before it can checkpoint
+            with anyio.CancelScope(shield=True):
+                await final_write(self._git.hub, result, _FINAL_WRITE_TIMEOUT)
+        except Exception as ex:
+            swarm_event(
+                "git_final", member=None, result=result, write="error", error=str(ex)
+            )
+            return ex
+        self._git_result = result
+        swarm_event("git_final", member=None, result=result, write="ok")
+        return None
 
     # Stops the processes a member left running, under users isolation; never raises.
     async def _reap(self, m: MemberRun) -> None:
