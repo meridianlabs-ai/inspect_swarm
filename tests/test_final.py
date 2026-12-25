@@ -26,9 +26,12 @@ from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
     Model,
+    ModelCost,
+    ModelInfo,
     ModelOutput,
     ModelRefusalError,
     get_model,
+    set_model_info,
 )
 from inspect_ai.solver import Plan
 from inspect_ai.tool import ToolChoice, ToolInfo
@@ -74,7 +77,7 @@ from inspect_swarm._final import (
     verify,
     vote,
 )
-from inspect_swarm._ledger import SwarmLedger
+from inspect_swarm._ledger import Calls, SwarmLedger
 from inspect_swarm._prompts import SYNTHESIZE_HEADER, SYNTHESIZE_INSTRUCTION
 from inspect_swarm._record import (
     RECORD_TYPE,
@@ -1865,9 +1868,8 @@ def _final_step_swarm(kind: str, verifier: Any) -> Agent:
 
 
 # The swarm's record and ledger after its final step was ended, by a cancellation or a
-# failure (`cancelled`): the answer stays provisional, and the final step's call left no
-# verdict.
-def _assert_final_step_ended(kind: str, cancelled: bool) -> None:
+# failure: the answer stays provisional, and the final step's call left no verdict.
+def _assert_final_step_ended(kind: str) -> None:
     record = _record()
     ledger = SwarmLedger.model_validate(store().get(LEDGER_KEY))
     assert (record.final.member, record.final.provisional) == ("a", True)
@@ -1876,7 +1878,10 @@ def _assert_final_step_ended(kind: str, cancelled: bool) -> None:
         assert record.members[0].verdict == Verdict(passed=True)
     else:
         assert record.members[0].verdict is None
-    assert (ledger.final_cancelled, ledger.interrupted) == (cancelled, True)
+    assert ledger.interrupted
+    # the verifier makes no model call, so ending it leaves nothing missing
+    assert ledger.calls.errored == 0
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @pytest.mark.anyio
@@ -1893,7 +1898,7 @@ async def test_a_cancellation_during_the_final_step_ends_it(
         # verifier caught it and returned a verdict
         assert scope.cancelled_caught
         assert verifier.calls == ["done", "done"]
-        _assert_final_step_ended(kind, cancelled=True)
+        _assert_final_step_ended(kind)
 
 
 @pytest.mark.anyio
@@ -1914,7 +1919,7 @@ async def test_an_asyncio_timeout_during_the_final_step_ends_it(
             else:
                 await asyncio.wait_for(running, 1.0)
         assert verifier.calls == ["done", "done"]
-        _assert_final_step_ended(kind, cancelled=True)
+        _assert_final_step_ended(kind)
 
 
 class _FailsInTheFinalStep:
@@ -1953,7 +1958,7 @@ async def test_a_verifier_failing_in_the_final_step_fails_the_sample(
         with pytest.raises(error, match=match):
             await run_agent(_final_step_swarm(kind, verifier), "task")
         assert verifier.calls == ["done", "done"]
-        _assert_final_step_ended(kind, cancelled=False)
+        _assert_final_step_ended(kind)
 
 
 _Team = tuple[tuple[str, str, list[str]], ...]
@@ -2466,7 +2471,14 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
                 raise
         return output("combined")
 
-    model = get_model(f"mockllm/m-{uuid4().hex}", memoize=False, custom_outputs=holds)
+    name = f"mockllm/m-{uuid4().hex}"
+    set_model_info(
+        name,
+        ModelInfo(
+            cost=ModelCost(input=0, output=1.0, input_cache_write=0, input_cache_read=0)
+        ),
+    )
+    model = get_model(name, memoize=False, custom_outputs=holds)
     async with sample():
         with anyio.move_on_after(0.5) as scope:
             await run_agent(
@@ -2481,7 +2493,15 @@ async def test_a_cancellation_during_synthesize_ends_the_final_step(
         "a",
         True,
     )
-    assert (ledger.final_cancelled, ledger.interrupted) == (True, True)
+    assert ledger.interrupted
+    if catches:
+        # the call caught the cancellation and returned priced usage, so it completed
+        assert ledger.calls == Calls(calls=1)
+        assert ledger.total_complete and ledger.attribution_complete
+    else:
+        # the cancelled call left an error event, so the total is a lower bound
+        assert ledger.calls.errored == 1
+        assert not ledger.total_complete
 
 
 @pytest.mark.anyio
@@ -2530,7 +2550,7 @@ async def test_a_cancellation_caught_by_a_call_that_meets_a_sample_limit_ends_th
         record = _record()
         ledger = SwarmLedger.model_validate(store().get(LEDGER_KEY))
     assert record.final.provisional
-    assert (ledger.final_cancelled, ledger.interrupted) == (True, True)
+    assert ledger.interrupted
     assert ledger.ended_by == "sample_limit:token"
     if where == "verify":
         assert len(calls) == 2

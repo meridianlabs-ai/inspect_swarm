@@ -83,7 +83,7 @@ Each item a deep dive assigns to a milestone, with the milestone it is in and wh
 |---|---|---|---|
 | Swarm nodes, `Budget`, member wrapper, stopping, exhaustion, ledger | [swarm-limits.md](swarm-limits.md) | M1 | The cap and the ledger are what M1's comparisons rest on |
 | Budget splits and the sweep example | [swarm-limits.md Budget splits as a sweep axis](swarm-limits.md#budget-splits-as-a-sweep-axis) | M1 | Budget split is one of the library's sweepable axes ([swarm.md Goals](swarm.md#goals)); small, and a leaf of the graph |
-| Optional ledger refinements (judging native compactions per call; proving that an errored attempt cost nothing) | [swarm-limits.md Not this design](swarm-limits.md#not-this-design) | Optional, alongside M1, not blocking | They relax the ledger's completeness rules; the ledger works without them |
+| Optional ledger refinements (judging native compactions per call; proving that an errored attempt cost nothing) | [swarm-limits.md The ledger](swarm-limits.md#the-ledger) and [Not this design](swarm-limits.md#not-this-design) | Optional, alongside M1, not blocking | They relax the ledger's completeness rules; the ledger works without them |
 | Record and `first` | [swarm-scoring.md](swarm-scoring.md#what-the-swarm-records) | M1 | M1's answer and the record scorers read |
 | Per-member sandboxes, `member(sandbox=, visible_sandboxes=)` | [Lean Rec. 1](swarm-lean-open-problems.md#1-m2-per-member-sandboxes-as-an-opt-in-member-field) | M2 | Needed by the external port; internal first use runs on the shared default (decision: Ransom, 2026-10-07) |
 | Agent-raised custom limit ends only the member | [Lean Rec. 2](swarm-lean-open-problems.md#2-m2-an-agent-raised-custom-limit-ends-only-the-member) | M2 | Needed by the external port; until then such an error ends the sample loudly, as it does for any agent today, rather than producing a wrong result |
@@ -167,11 +167,11 @@ The critical path is AI-1 → M1-1 → M1-3 → M1-4 → M1-5 → M1-7 → M1-13
 - Depends on: nothing.
 - Implements: [swarm.md Members](swarm.md#members) ("Per-member tool state") and [open question 2](swarm.md#open-questions) (decision: Ransom, 2026-10-09); swarm-api.md implementation plan step 1's second pull request.
 
-**AI-3 (optional). Judging native compactions per call.** Inspect already writes a model event for each native compaction it dispatches; judging those events per call would let the ledger stop treating every run whose swarm used a native-compaction provider as a lower bound.
-- Owner: inspect_swarm. The capability check it replaces is the ledger's (`_ledger.py`); it is listed here because any inspect_ai work it needs depends on what evidence per-call judgement turns out to need.
-- Files and tests: the ledger in inspect_swarm, and inspect_ai's model events if per-call judgement needs more from them; to be scoped when proposed.
-- Depends on: M1-6 for the ledger change; any inspect_ai evidence it needs depends on nothing. Nothing in M1 depends on it.
-- Implements: the "Judging native compactions per call" item of [swarm-limits.md Not this design](swarm-limits.md#not-this-design). The question is undecided; this plan carries it as optional.
+**AI-3 (optional). Judging native compactions per call.** Inspect writes a model event for each native compaction it dispatches, so the ledger judges native compactions per call, like generations, from the attempts it observes and the prices of the swarm meter and the sample's usage, with no capability check.
+- Owner: inspect_swarm. It needs no inspect_ai work.
+- Files and tests: the ledger (`_ledger.py`), with `tests/test_budget.py`.
+- Depends on: M1-6. Nothing in M1 depends on it.
+- Implements: [swarm-limits.md The ledger](swarm-limits.md#the-ledger), Sources and coverage and Claims.
 
 **AI-4 (optional). Proving that an errored attempt cost nothing.** A signal beyond the HTTP status that model events can already record, showing that the provider ran no inference and billed nothing, would let the ledger count a verified pre-inference rejection (an HTTP 429) as zero spend instead of unknown.
 - Owner: inspect_ai for the signal, inspect_swarm for the ledger's use of it.

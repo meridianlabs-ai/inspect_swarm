@@ -120,7 +120,7 @@ A swarm run inside a member's work (a tool that calls `run(swarm(...))`, or `mem
 
 ### A member
 
-`MemberOperator.stop()` calls `end(origin="operator")` on the member, in the swarm's context. A held member ends at once; a member in a turn or in setup, a pause pending or not, ends `stopped` at its next boundary or on a normal return, its next model call refused, or `cancelled` when its turn, setup or cleanup outlasts the effective grace ([Ending a member from outside the chain](swarm-turn-seam.md#the-callback-contract)). The rest of the swarm goes on, and the controller sees its `MemberEnded` as for any member. It works for every member shape, bridged ones included.
+`MemberOperator.stop()` calls `end(origin="operator")` on the member, in the swarm's context. A held member ends at once; a member in a turn or in setup, a pause pending or not, ends `stopped` at its next boundary or on a normal return, its model calls refused until then unless cost metering is suspended, or `cancelled` when its turn, setup or cleanup outlasts the effective grace ([Ending a member from outside the chain](swarm-turn-seam.md#the-callback-contract)). The rest of the swarm goes on, and the controller sees its `MemberEnded` as for any member. It works for every member shape, bridged ones included.
 
 **Every phase of a member's run has a path to its end**, for any end request whatever its origin:
 
@@ -141,7 +141,7 @@ The runtime takes no new stop while it unwinds after an error or a cancellation,
 
 ### The swarm
 
-`SwarmOperator.stop()` calls `stop("operator")`, in the swarm's context, and `operator` is one of the closed set of stop reasons ([swarm-limits.md Stopping](swarm-limits.md#stopping)). It is the swarm's own orderly stop: the controller's run is cancelled, members' levers close, held members end at once, grace and the hard stop follow, and the final step chooses the answer. The swarm then returns, so the sample continues to its scorers, and the ledger's `stop_reason` is `operator` with `ended_by` unset. A stop of a swarm already stopping is `changed: false`. An operator who wants the sample itself ended uses `inspect ctl sample cancel`, recorded as `ended_by: operator`.
+`SwarmOperator.stop()` calls `stop("operator")`, in the swarm's context, and `operator` is one of the closed set of stop reasons ([swarm-limits.md Stopping](swarm-limits.md#stopping)). It is the swarm's own orderly stop: the controller's run is cancelled, members' levers close, held members end at once, grace and the hard stop follow, and the final step chooses the answer. The swarm then returns, so the sample continues to its scorers, and the ledger's `stop_reason` is `operator`. A stop of a swarm already stopping is `changed: false`. An operator who wants the sample itself ended uses `inspect ctl sample cancel`. Neither operator action sets or clears `ended_by`. `ended_by` names only a sample limit the swarm held. Other outside causes, such as an operator interruption, are recorded on the sample by Inspect, not in the ledger.
 
 ## The list
 

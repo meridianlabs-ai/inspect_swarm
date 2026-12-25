@@ -138,8 +138,6 @@ class MemberBackground:
         self.started = 0
         # of those, not finished
         self.running = 0
-        # of those, ended by a cancellation from the owner or an enclosing scope
-        self.cancelled = 0
         self._tg: TaskGroup | None = None
         self._token: Token[BackgroundTarget | None] | None = None
         self._ended = False
@@ -216,11 +214,6 @@ class MemberBackground:
         remainder: BaseException | None = None
         try:
             await func(*args)
-        except anyio.get_cancelled_exc_class():
-            # counted as it leaves the task, so each task is counted once, whichever
-            # scope cancelled it
-            self.cancelled += 1
-            raise
         except LimitExceededError as ex:
             if holds_sample_limit(ex):
                 # the runtime holds it and stops the swarm; the task ends alone
@@ -250,10 +243,7 @@ class MemberBackground:
             )
             if rest is None:
                 return
-            if cancellation(rest):
-                # a cancellation left alone, counted as a bare one is
-                self.cancelled += 1
-            else:
+            if not cancellation(rest):
                 # it ends the member and the swarm; the runtime learns of it before the
                 # owner cancels and waits for the other tasks
                 self._member.fatal()

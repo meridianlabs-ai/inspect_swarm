@@ -2,7 +2,7 @@
 
 inspect_swarm supplies only what the swarm records. Reading logs, scores and statistics over the rows (means, fits) are Inspect's and the user's own dataframe work.
 
-For example, the mean score and realized cost of each log (one log per arm), leaving out samples that resumed from a checkpoint:
+For example, the mean score and realized cost of each log (one log per arm):
 
 ```python
 from inspect_ai.analysis import SampleSummary, samples_df
@@ -11,7 +11,6 @@ from inspect_ai.scorer import value_to_float
 from inspect_swarm.analysis import SwarmColumns
 
 df = samples_df("logs", columns=SampleSummary + SwarmColumns)
-df = df[~df["swarm_resumed"]]
 df["score"] = df["score_match"].map(value_to_float(), na_action="ignore")
 df.groupby("log")[["score", "swarm_cost"]].mean()
 ```
@@ -21,12 +20,11 @@ df.groupby("log")[["score", "swarm_cost"]].mean()
 - `swarm_cost`: realized cost in dollars, the priced cost in the sample's `model_usage`, scorer calls included. Tokens are in `SampleSummary`'s `total_tokens`.
 - `swarm_complete`: no call is known to be missing from `swarm_cost`. The swarm's ledger marks its interval complete, and every model in the sample's `model_usage` is priced. The ledger judges only the swarm's interval; calls outside it, scorer calls included, are not checked for missing usage. `False` for a sample with no ledger, since nothing judged its spend.
 - `swarm_members`: members in the swarm's roster.
-- `swarm_resumed`: the sample resumed from a checkpoint, so its swarm restarted its caps from zero. Swarms now refuse checkpointing, so only logs from earlier versions can have it true. `False` for a sample with no ledger.
 - `swarm_cost_cap`, `swarm_token_cap`, `swarm_time_cap`: the swarm's caps, derived or explicit; the time cap in seconds.
-- `swarm_errored`, `swarm_no_usage`, `swarm_unpriced`: model calls in the swarm that ended in an error or cancellation (retries included), that completed with no usage, and whose usage has no cost. Each makes the cost a lower bound. The ledger keeps the other reasons.
+- `swarm_errored`, `swarm_no_usage`, `swarm_unpriced`: the ledger's stored `calls.errored`, `calls.no_usage` and `calls.unpriced` counts. In version 2, `swarm_no_usage` includes empty usage reports even if Inspect priced them at $0. Each makes the cost a lower bound. The ledger keeps the other reasons.
 - `swarm_unpriced_models`: models with tokens and no cost, the ledger's and any in the sample's `model_usage`, as a JSON list.
 
-The columns read from the ledger are null for a sample with no ledger. A sample that runs two swarms keeps only the last one's ledger, while its `model_usage` covers both. A ledger this inspect_swarm cannot read (a version other than 1) raises a `ValueError` naming the sample.
+The columns read from the ledger are null for a sample with no ledger. A sample that runs two swarms keeps only the last one's ledger, while its `model_usage` covers both. A ledger this inspect_swarm cannot read (one with no version, or a version other than 1 or 2) raises a `ValueError` naming the sample.
 
 The columns read the sample's `store` and `model_usage`, so do not exclude either with `samples_df(exclude_fields=...)`.
 
