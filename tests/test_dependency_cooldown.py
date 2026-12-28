@@ -106,6 +106,11 @@ def run_lines(job: dict[str, Any]) -> list[str]:
     ]
 
 
+def needed_jobs(job: dict[str, Any]) -> set[str]:
+    needs = job.get("needs", [])
+    return {needs} if isinstance(needs, str) else set(needs)
+
+
 def jobs() -> list[tuple[str, dict[str, Any], Any]]:
     return [
         (
@@ -369,8 +374,7 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
     unlinked = [
         where
         for where, job in publishers
-        for needs in [job.get("needs", [])]
-        if "build" not in ([needs] if isinstance(needs, str) else needs)
+        if "build" not in needed_jobs(job)
         or job["steps"][0].get("with") != DOWNLOAD_INPUTS
     ]
     assert unlinked == [], f"download only the shared build artifact in {unlinked}"
@@ -396,7 +400,7 @@ def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
         "pages": "write",
         "id-token": "write",
     }
-    assert docs["needs"] == ["release-please", "publish"]
+    assert needed_jobs(docs) == {"release-please", "publish"}
     workflow, ref = docs["uses"].split("@")
     assert workflow == "meridianlabs-ai/actions/.github/workflows/publish-docs.yml"
     assert re.fullmatch(r"[0-9a-f]{40}", ref.split()[0]), "pin a 40-character SHA"
@@ -418,10 +422,10 @@ def test_releases_publish_only_from_the_checked_release_outputs() -> None:
     outputs = "needs.release-please.outputs"
     released = f"${{{{ {outputs}.release_created && {outputs}.tag_name != '' }}}}"
     gated = {name: job for name, job in release.items() if name != "release-please"}
-    assert list(gated) == ["build", "publish", "docs", "announce"]
+    assert set(gated) == {"build", "publish", "docs", "announce"}
     for name, job in gated.items():
         assert job["if"] == released, name
-        assert "release-please" in job["needs"], name
+        assert "release-please" in needed_jobs(job), name
     # The build and the docs are of the release, not of the run's commit.
     for name in ("build", "docs"):
         assert release[name]["with"]["tag"] == f"${{{{ {outputs}.tag_name }}}}", name
@@ -433,11 +437,11 @@ def test_shared_release_workflows_share_one_pin() -> None:
     release = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
     pins = dict(job["uses"].split("@") for job in release.values() if "uses" in job)
     shared = SHARED_ACTIONS + ".github/workflows/"
-    assert list(pins) == [
+    assert set(pins) == {
         shared + "release-please-python.yml",
         shared + "build-python-dist.yml",
         shared + "publish-docs.yml",
-    ]
+    }
     [pin] = set(pins.values())
     assert re.fullmatch(r"[0-9a-f]{40}", pin), "pin a 40-character SHA"
 
