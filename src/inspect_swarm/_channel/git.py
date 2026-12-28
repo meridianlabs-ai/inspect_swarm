@@ -19,6 +19,7 @@ from inspect_ai.util._sandbox.environment import SandboxUserUnsupportedError
 from inspect_ai.util._sandbox.identity import (
     sandbox_file_user_params,
     sandbox_operation_cwd,
+    sandbox_operation_user,
 )
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 from pydantic import JsonValue
@@ -28,6 +29,7 @@ from .._controller._controller import MemberInfo
 from .._git import (
     GitTarget,
     Hub,
+    _bound,  # pyright: ignore[reportPrivateUsage]
     _folded,  # pyright: ignore[reportPrivateUsage]
     branch_name_error,
     check_host_git,
@@ -144,15 +146,15 @@ class GitChannel(Channel):
 def git(path: str = "/workspace", branch: str = "main") -> Channel:
     """A git repository the members share by pushing and fetching.
 
-    Each member works in a git clone of its own with the git command line, and shares work through one shared repository that the swarm keeps outside every sandbox. Members get two tools: `git_fetch` brings every shared branch into the clone as `origin/<branch>`, and `git_push` sends one branch to the shared branch of the same name. A push must fast-forward the shared branch; when another member pushed first, it is refused, and the member fetches, merges or rebases, resolves conflicts and pushes again. The swarm never merges and never writes a clone after making it.
+    Each member works in a git clone of its own with the git command line, and shares work through one shared repository that the swarm keeps outside every sandbox. Members get two tools: `git_fetch` brings every shared branch into the clone as `origin/<branch>`, and `git_push` sends one branch to the shared branch of the same name. A push must fast-forward the shared branch; when another member pushed first, it is refused, and the member fetches, merges or rebases, resolves conflicts and pushes again. The swarm never merges. After setup, `git_fetch` updates the clone's `origin/*` refs and object store. It leaves the working tree, index and local branches alone.
 
     The shared repository starts from `path` in the sample's default sandbox. When `path` is a git repository with a commit checked out, that commit and its history are kept, and members' clones read the task's history. When every member has ended, the files where the tip of `branch` differs from that start are written into `path`, and everything else there, its `.git` included, is left as it was.
 
-    Each push is a record on the swarm's bus (`g-1`, `g-2`, ...) that names its member, branch, commits and files; each fetch is a read of the pushes it brought. Pushes are refused once the swarm begins to stop.
+    Each push is a record on the swarm's bus (`g-1`, `g-2`, ...) that names its member, branch, commits and files; each fetch is a read of the pushes it brought. Pushes are refused once the swarm begins to stop, or once it learns that a member failed. While a failing member's error is still unwinding, before the swarm learns of it, another member's push can still change the result.
 
     Clones are at `/scratch/<member>/work` in a shared sandbox, at `<home>/work` under users isolation (where members also start in them), at `path` in a member's own sandbox, and at `scratch/<member>/work` in the `local` sandbox's sample directory. A task with a base commit needs a shared sandbox: with a sandbox per member, the clone directory at `path` must have no `.git`. The host and every sandbox the channel uses need git 2.34 or later.
 
-    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, anything at or below `path` that a member could write, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). A refused start can leave those empty directories behind.
+    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, anything at or below `path` that a member could write, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). A refused start can leave those empty directories behind. The comparison cannot see a subdirectory of one of these directories mounted inside another, so a task must not mount one that way. Under users isolation, `swarm()` raises `ValueError` before setting up any user when `path` overlaps a read-write share or the directory that holds the members' homes.
 
     A sandbox per member works only with the `local` and Docker providers. Device and inode numbers find a volume shared at `path`, and a network volume shared across nodes (as on Kubernetes) does not keep them the same on every node. A shared sandbox works with any provider.
 
@@ -311,9 +313,11 @@ async def start_git(
         # the task's directory, which the final write would make, and each clone's,
         # empty, so that the check below compares directories that exist; a refused
         # start leaves them, which git ignores
-        await _make_directory(GitTarget(default, channel.path, None), default_name)
+        await _make_directory(
+            GitTarget(default, channel.path, None), default_name, clone=False
+        )
         for member, target in clones.items():
-            await _make_directory(target, places[member].sandbox)
+            await _make_directory(target, places[member].sandbox, clone=True)
         await _check_placement(channel, default_name, places, environments, isolation)
         for member, place in places.items():
             await make_clone(
@@ -330,12 +334,19 @@ async def start_git(
     return GitStart(hub, clones, {m: p.told for m, p in places.items()})
 
 
-async def _make_directory(target: GitTarget, sandbox_name: str) -> None:
+# Makes the directory, in the local sandbox only once it is confined to the sample's
+# directory. A clone's directory is made as the user its commands run as, which an
+# identity scope gives when isolation does not; the task's as the sandbox's default.
+async def _make_directory(target: GitTarget, sandbox_name: str, clone: bool) -> None:
+    _bound(
+        target,
+        f"git channel: the directory {target.dir!r} in sandbox {sandbox_name!r}",
+    )
     result = await privileged_shell(
         target.sandbox,
         'mkdir -p -- "$1"',
         target.dir,
-        user=target.user,
+        user=sandbox_operation_user(target.sandbox, target.user) if clone else None,
         # a relative path lies in the sandbox's working directory
         cwd="/" if target.dir.startswith("/") else None,
     )

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -38,6 +38,7 @@ from inspect_ai.util import (
     LimitExceededError,
     Manual,
     SandboxEnvironment,
+    background,
     sample_limits,
 )
 from inspect_ai.util import sandbox as sample_sandbox
@@ -59,6 +60,9 @@ import inspect_swarm._channel.git as git_module
 import inspect_swarm._git as git_module_git
 from inspect_swarm import (
     Budget,
+    Share,
+    Verdict,
+    answer_result,
     artifact_result,
     filesystem,
     git,
@@ -299,6 +303,28 @@ def test_swarm_takes_the_channel_beside_messages_and_an_unverified_artifact() ->
         (
             {"channels": [git(path="task")], "isolation": users()},
             "path must be absolute",
+        ),
+        # what users isolation's setup changes, at path, inside it or holding it
+        *(
+            (
+                {
+                    "channels": [git(path=path)],
+                    "isolation": users(shared=[Share(path=share, access="rw")]),
+                },
+                f"overlaps the read-write share '{share}'",
+            )
+            for path, share in [
+                ("/work", "/work"),
+                ("/work", "/work/notes"),
+                ("/work/task", "/work"),
+            ]
+        ),
+        *(
+            (
+                {"channels": [git(path=path)], "isolation": users(shared=[])},
+                "overlaps the members' homes' parent '/scratch'",
+            )
+            for path in ["/scratch", "/scratch/task", "/"]
         ),
         ({"names": [".."]}, "would not have a clone directory of its own"),
         ({"names": ["."]}, "would not have a clone directory of its own"),
@@ -779,6 +805,132 @@ async def test_a_push_once_a_member_error_ends_the_run_is_refused(
     assert not (root(env) / "task" / "c").exists()
 
 
+@agent
+def mixed_failing(cleanup: Callable[[], Awaitable[None]]) -> Agent:
+    """Start `cleanup` in the background, then raise a cancellation and an error together."""
+
+    async def execute(state: AgentState) -> AgentState:
+        background(cleanup)
+        caught: list[BaseException] = []
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            try:
+                await anyio.sleep(0)
+            except anyio.get_cancelled_exc_class() as ex:
+                caught.append(ex)
+        assert len(caught) == 1
+        raise BaseExceptionGroup("mixed", [*caught, ValueError("the member broke")])
+
+    return execute
+
+
+# Pushes are refused once the runtime learns of a failure, and a member's error
+# grouped with a cancellation reaches it only once the member has unwound, its
+# background cleanup included: a peer's push meanwhile changes the result (decision:
+# Ransom, 2026-12-28)
+async def test_a_push_while_a_members_mixed_error_unwinds_is_accepted(
+    env: LocalSandboxEnvironment,
+) -> None:
+    make_task(env)
+    unwinding = anyio.Event()
+    pushed = anyio.Event()
+    said: list[str] = []
+
+    async def cleanup() -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            with anyio.CancelScope(shield=True):
+                unwinding.set()
+                await pushed.wait()
+
+    async def bob(me: Seen) -> None:
+        commit(clone_dir(env, "bob"), {"c": "c\n"})
+        try:
+            await unwinding.wait()
+            said.append(await me.push())
+        except ToolError as ex:
+            said.append(ex.message)
+        finally:
+            pushed.set()
+
+    raised: list[BaseException] = []
+    async with sandboxes({"default": env}), sample():
+        try:
+            await _run(
+                swarm(
+                    [
+                        member(mixed_failing(cleanup), name="alice"),
+                        member(scripted(bob), name="bob"),
+                    ],
+                    controller=leaderless(stop="end"),
+                    channels=[git(path="task")],
+                )
+            )
+        except* ValueError as group:
+            raised.append(group)
+        record = _transcript_result(store())
+    assert len(raised) == 1
+    assert [s.split(":")[0] for s in said] == ["Pushed main as g-1"]
+    assert record is not None
+    assert record.git_result_commit != record.git_seed_commit
+    assert (root(env) / "task" / "c").read_text() == "c\n"
+
+
+async def test_a_push_as_the_verifier_fails_is_refused(
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_task(env)
+    checked = anyio.Event()
+    failed = anyio.Event()
+    said: list[str] = []
+    changes = git_module.push_changes
+
+    # a push past its checks, delivered as soon as the verifier fails
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        listed = await changes(*args, **kwargs)
+        checked.set()
+        await failed.wait()
+        return listed
+
+    monkeypatch.setattr(git_module, "push_changes", held)
+
+    async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
+        await checked.wait()
+        failed.set()
+        raise ValueError("the verifier broke")
+
+    async def alice(me: Seen) -> None:
+        pass
+
+    async def bob(me: Seen) -> None:
+        commit(clone_dir(env, "bob"), {"c": "c\n"})
+        with anyio.CancelScope(shield=True):
+            try:
+                said.append(await me.push())
+            except ToolError as ex:
+                said.append(ex.message)
+
+    async with sandboxes({"default": env}), sample():
+        with pytest.raises(ValueError, match="the verifier broke"):
+            await _run(
+                swarm(
+                    [
+                        member(scripted(alice), name="alice"),
+                        member(scripted(bob), name="bob"),
+                    ],
+                    controller=leaderless(stop="end"),
+                    channels=[git(path="task")],
+                    result=answer_result(verifier=verifier),
+                )
+            )
+        record = _transcript_result(store())
+    assert said == ["the swarm is stopping, and pushes are no longer accepted."]
+    assert record is not None
+    assert record.git_result_commit == record.git_seed_commit
+    assert not (root(env) / "task" / "c").exists()
+
+
 # The final write, however the run ends
 
 
@@ -884,10 +1036,14 @@ async def test_a_failed_final_write_is_the_samples_error(
             if ending == "cleanup error":
                 raise ValueError("the member's cleanup broke")
             if ending == "cleanup cancellations":
-                # two cancelled tasks, which trio reports as a group
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(anyio.sleep_forever)
-                    tg.start_soon(anyio.sleep_forever)
+                # two cancellations the cleanup caught, raised as a group
+                caught: list[BaseException] = []
+                for _ in range(2):
+                    try:
+                        await anyio.sleep(0)
+                    except anyio.get_cancelled_exc_class() as ex:
+                        caught.append(ex)
+                raise BaseExceptionGroup("the cleanup's cancellations", caught)
 
     agent_ = (failing if ending == "error" else scripted)(alice)
     solver = swarm(
@@ -1139,13 +1295,15 @@ async def test_a_clone_linked_into_another_members_clone_is_refused(
     assert no_files(root(env) / "scratch")
 
 
+@pytest.mark.parametrize("cwd", ["task", "task/sub"])
 async def test_a_working_directory_an_identity_scope_gives_inside_path_is_refused(
-    env: LocalSandboxEnvironment,
+    env: LocalSandboxEnvironment, cwd: str
 ) -> None:
     make_task(env)
+    (root(env) / cwd).mkdir(exist_ok=True)
     # where members' commands start, without users isolation
     async with sandboxes({"default": env}), sample():
-        with sandbox_identity(getpass.getuser(), cwd=str(root(env) / "task")):
+        with sandbox_identity(getpass.getuser(), cwd=str(root(env) / cwd)):
             with pytest.raises(
                 RuntimeError, match="working directory .* is the path 'task'"
             ):
@@ -1214,7 +1372,8 @@ async def test_with_own_sandboxes_a_default_sandbox_a_member_reaches_is_refused(
 
 
 # each sandbox's link, and where it leads in a directory both see, as a volume mounted
-# in both
+# in both. The local sandbox refuses a clone outside its sample's directory before the
+# comparison, so the comparison alone, on the directories the start makes.
 @pytest.mark.parametrize(
     ("path", "default_link", "own_link", "refused"),
     [
@@ -1234,7 +1393,6 @@ async def test_with_own_sandboxes_a_path_on_shared_storage_is_refused(
     own_link: tuple[str, str],
     refused: bool,
 ) -> None:
-    # in the default sandbox's directory, where the local sandbox keeps the task
     shared = root(env) / "volume"
     shared.mkdir()
     own = LocalSandboxEnvironment()
@@ -1243,48 +1401,82 @@ async def test_with_own_sandboxes_a_path_on_shared_storage_is_refused(
             (shared / target).mkdir(exist_ok=True)
             (root(sandbox) / link).parent.mkdir(parents=True, exist_ok=True)
             (root(sandbox) / link).symlink_to(shared / target)
+            (root(sandbox) / path).mkdir(parents=True, exist_ok=True)
+        channel = cast(git_module.GitChannel, git(path=path))
+        places = {"alice": git_module.ClonePlace("alice", path, path, shared=False)}
+        check = git_module._check_placement(  # pyright: ignore[reportPrivateUsage]
+            channel, "default", places, {"default": env, "alice": own}, None
+        )
         if refused:
-            async with sandboxes({"default": env, "alice": own}), sample():
-                with pytest.raises(
-                    RuntimeError,
-                    match="overlaps a member's clone, .* in sandbox 'alice'",
-                ):
-                    await _run(
-                        swarm(
-                            [member(waiting(), name="alice", sandbox="alice")],
-                            channels=[git(path=path)],
-                        )
-                    )
-            assert no_files(shared)
+            with pytest.raises(
+                RuntimeError, match="overlaps a member's clone, .* in sandbox 'alice'"
+            ):
+                await check
         else:
-            # the local sandbox keeps a clone in its own directory, so the check alone,
-            # on the directories the start makes
-            for sandbox in (env, own):
-                (root(sandbox) / path).mkdir()
-            channel = cast(git_module.GitChannel, git(path=path))
-            places = {"alice": git_module.ClonePlace("alice", path, path, shared=False)}
-            await git_module._check_placement(  # pyright: ignore[reportPrivateUsage]
-                channel, "default", places, {"default": env, "alice": own}, None
-            )
+            await check
     finally:
         own.directory.cleanup()
 
 
+# a link that leads a clone's directory out of the local sandbox's sample directory,
+# in the shared sandbox and in a member's own
+@pytest.mark.parametrize("own", [False, True])
+async def test_a_clone_linked_out_of_the_sample_is_refused_before_its_directory(
+    env: LocalSandboxEnvironment, tmp_path: Path, own: bool
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    mine = LocalSandboxEnvironment() if own else env
+    try:
+        if own:
+            path = "ws/task"
+            (root(env) / path).mkdir(parents=True)
+            (root(mine) / "ws").symlink_to(outside)
+        else:
+            path = "task"
+            make_task(env)
+            (root(env) / "scratch").symlink_to(outside)
+        environments = {"default": env, "alice": mine} if own else {"default": env}
+        async with sandboxes(environments), sample():
+            with pytest.raises(
+                RuntimeError, match="must be relative and resolve.* inside"
+            ):
+                await _run(
+                    swarm(
+                        [
+                            member(
+                                waiting(),
+                                name="alice",
+                                sandbox="alice" if own else None,
+                            )
+                        ],
+                        channels=[git(path=path)],
+                    )
+                )
+        assert list(outside.iterdir()) == []
+    finally:
+        if own:
+            mine.directory.cleanup()
+
+
+# the default sandbox or the member's is neither local nor Docker
+@pytest.mark.parametrize("remote", ["default", "alice"])
 async def test_with_own_sandboxes_a_provider_other_than_local_or_docker_is_refused(
-    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, remote: str
 ) -> None:
     (root(env) / "task").mkdir()
     own = LocalSandboxEnvironment()
     try:
-        # the member's sandbox is neither local nor Docker
+        unsupported = env if remote == "default" else own
+
         def local(sandbox: SandboxEnvironment) -> bool:
-            return git_module._provider(sandbox) is not own  # pyright: ignore[reportPrivateUsage]
+            return git_module._provider(sandbox) is not unsupported  # pyright: ignore[reportPrivateUsage]
 
         monkeypatch.setattr(git_module, "_is_local", local)
         async with sandboxes({"default": env, "alice": own}), sample():
             with pytest.raises(
                 RuntimeError,
-                match="works only with the local and docker sandboxes, and sandbox 'alice' is LocalSandboxEnvironment",
+                match=f"works only with the local and docker sandboxes, and sandbox '{remote}' is LocalSandboxEnvironment",
             ):
                 await _run(
                     swarm(
@@ -1506,18 +1698,27 @@ def committer(saw: str) -> Agent:
     return execute
 
 
+# with `user`, the swarm runs in a task's identity scope for that user, which starts
+# commands in the member's clone
 @solver
-def _git_swarm(isolated: bool) -> Solver:
+def _git_swarm(isolated: bool, user: str | None = None) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        await run(
-            swarm(
-                member(committer(str(state.sample_id)), name="alice"),
-                controller=leaderless(stop="end"),
-                channels=[git(path="/task")],
-                isolation="users" if isolated else None,
-            ),
-            "task",
-        )
+        base = await sample_sandbox().exec(["git", "-C", "/task", "rev-parse", "HEAD"])
+        state.metadata["base"] = base.stdout.strip()
+        with (
+            nullcontext()
+            if user is None
+            else sandbox_identity(user, cwd="/scratch/alice/work")
+        ):
+            await run(
+                swarm(
+                    member(committer(str(state.sample_id)), name="alice"),
+                    controller=leaderless(stop="end"),
+                    channels=[git(path="/task")],
+                    isolation="users" if isolated else None,
+                ),
+                "task",
+            )
         state.metadata.update(_SAW[str(state.sample_id)])
         written = await sample_sandbox().exec(
             [
@@ -1533,14 +1734,18 @@ def _git_swarm(isolated: bool) -> Solver:
 
 
 def _docker_eval(
-    tmp_path: Path, setups: dict[str, str], isolated: bool, extra: str = ""
+    tmp_path: Path,
+    setups: dict[str, str],
+    isolated: bool,
+    extra: str = "",
+    user: str | None = None,
 ) -> dict[str, EvalSample]:
     compose = tmp_path / "compose.yaml"
     compose.write_text(_COMPOSE.format(context=_IMAGE, extra=extra))
     [log] = inspect_eval(
         Task(
             dataset=[Sample(id=n, input="x", setup=s) for n, s in setups.items()],
-            solver=_git_swarm(isolated),
+            solver=_git_swarm(isolated, user),
             sandbox=("docker", str(compose)),
         ),
         model="mockllm/model",
@@ -1610,3 +1815,38 @@ def test_a_shared_sandbox_whose_working_directory_is_path_is_refused(
     assert "working directory '/task' is the path '/task' or lies inside it" in (
         error.message
     )
+
+
+@pytest.mark.slow
+def test_a_task_identity_makes_and_owns_the_clones(tmp_path: Path) -> None:
+    # the sandbox's default user is root, the task's identity is nobody, and nobody can
+    # write the clones' tree; the task's tree differs from its base
+    samples = _docker_eval(
+        tmp_path,
+        {"identity": f"{_TASK} && mkdir -m 1777 /scratch && echo changed > /task/a"},
+        isolated=False,
+        user="nobody",
+    )
+    sample_ = samples["identity"]
+    assert sample_.error is None, sample_.error.message
+    assert sample_.metadata["pwd"] == "/scratch/alice/work"
+    push = sample_.metadata["push"]
+    assert push.startswith("Pushed main as g-1: ")
+    assert sample_.metadata["written"] == ["b", "root", "M", "a", "??", "b"]
+    # the saved record: the seed holds the change over the base, and the result is the
+    # pushed tip
+    old, new = push.removeprefix("Pushed main as g-1: ").rstrip(".").split("..")
+    record = swarm_result(sample_)
+    assert record is not None
+    assert record.git_seed_commit is not None and record.git_result_commit is not None
+    assert record.git_seed_commit.startswith(old)
+    assert record.git_result_commit.startswith(new)
+    assert sample_.metadata["base"] not in (
+        record.git_seed_commit,
+        record.git_result_commit,
+    )
+    [final] = [
+        e for e in sample_.events if isinstance(e, SwarmEvent) and e.kind == "git_final"
+    ]
+    assert final.member is None
+    assert final.data["write"] == "ok"

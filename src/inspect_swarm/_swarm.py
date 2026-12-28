@@ -1,5 +1,6 @@
 import dataclasses
 import inspect
+import posixpath
 from collections.abc import Mapping, Sequence
 from typing import Literal, cast
 
@@ -41,6 +42,7 @@ from ._evidence import PHASE_NAMES
 from ._final import check_chain, final_chain
 from ._isolation import (
     UserIsolation,
+    _nested,  # pyright: ignore[reportPrivateUsage]
     check_isolated_roster,
     isolation_preamble,
     resolve_isolation,
@@ -349,7 +351,9 @@ def _preamble(
 # The git channel among the swarm's channels, refused beside the filesystem channel,
 # since both tell members where their working files are, and beside an artifact
 # result's verifier, which would check the task's directory during the run, when it
-# holds only the seed; under users isolation its path must be absolute.
+# holds only the seed; under users isolation its path must be absolute and apart from
+# the read-write shares and the homes' parent, which setup changes before the channel
+# starts.
 def _check_git(
     channels: Sequence[Channel],
     result: ResultSpec | None,
@@ -370,6 +374,20 @@ def _check_git(
         raise ValueError(
             f"swarm(): under users isolation the git channel's path must be absolute, got {git.path!r}."
         )
+    if isolation is not None:
+        homes = posixpath.dirname(isolation.home)
+        for what, other in [
+            *(
+                ("the read-write share", share.path)
+                for share in isolation.shared
+                if share.access == "rw"
+            ),
+            ("the members' homes' parent", homes),
+        ]:
+            if _nested(git.path, other):
+                raise ValueError(
+                    f"swarm(): the git channel's path {git.path!r} overlaps {what} {other!r}, which users isolation changes when it starts. Give git(path=...) a directory apart from it."
+                )
     return git
 
 

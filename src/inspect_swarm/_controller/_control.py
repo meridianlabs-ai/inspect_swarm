@@ -68,7 +68,6 @@ from .._ledger import LedgerInterval, MemberAccount, SpanPlaces
 from .._member import (
     Member,
     MemberOutcome,
-    as_group,
     classify_errors,
     group_refusal,
     member_nodes,
@@ -386,14 +385,6 @@ _FINAL_WRITE_TIMEOUT = 600.0
 
 # Whether Inspect scores a sample that `error` ends: a limit (the one Inspect takes from
 # a group), an operator's termination or a timeout that is not the sandbox's.
-# an error without its cancellations, or None when it holds nothing else
-def _uncancelled(error: BaseException) -> BaseException | None:
-    if isinstance(error, BaseExceptionGroup):
-        group = cast(BaseExceptionGroup[BaseException], error)
-        return group.split(anyio.get_cancelled_exc_class())[1]
-    return None if cancellation(error) else error
-
-
 def _scorable(error: BaseException) -> bool:
     ending = first_or_combined_limit(error)
     return isinstance(ending, (LimitExceededError, TerminateSampleError)) or (
@@ -984,12 +975,18 @@ class SwarmRun:
                                         for node in self._runtime_lever.nodes:
                                             lever.enter_context(node)
                                         runtime_tg.start_soon(
-                                            self._controller_task, controller
+                                            self._runtime_task,
+                                            functools.partial(
+                                                self._run_controller, controller
+                                            ),
                                         )
                                         verifier = self._verifier()
                                         if verifier is not None:
                                             runtime_tg.start_soon(
-                                                self._verify, verifier
+                                                self._runtime_task,
+                                                functools.partial(
+                                                    self._verify, verifier
+                                                ),
                                             )
                             finally:
                                 # the runtime has ended: members still unwinding are
@@ -1021,7 +1018,7 @@ class SwarmRun:
                 if failure is not None:
                     # what is left of the error once an enclosing scope has taken its
                     # cancellations
-                    left = None if error is None else _uncancelled(error)
+                    left = None if error is None else _errors(error)
                     if left is not None and not _scorable(left):
                         # on the error Inspect reports, a group's first leaf
                         first_or_combined_limit(left).add_note(
@@ -1346,20 +1343,19 @@ class SwarmRun:
             self._held = error
         self.stop("sample_limit")
 
-    # The controller's task: an error leaving it ends the swarm, so the stop guard closes
-    # as it leaves, before the task group learns of it (on asyncio, a callback later).
-    async def _controller_task(
-        self, controller: Callable[["SwarmControl"], Awaitable[str]]
-    ) -> None:
+    # The controller's or the verifier's task: an error leaving it ends the swarm, so the
+    # stop guard closes as it leaves, before the task group learns of it (on asyncio, a
+    # callback later).
+    async def _runtime_task(self, run: Callable[[], Awaitable[None]]) -> None:
         try:
-            await self._run_controller(controller)
+            await run()
         except BaseException as ex:
             if not cancellation(ex):
                 self._fail()
             raise
 
-    # An error from a member or the controller that ends the swarm is known: from now on
-    # the stop guard refuses.
+    # An error from a member, the controller or the verifier that ends the swarm is
+    # known: from now on the stop guard refuses.
     def _fail(self) -> None:
         self._failed = True
 
@@ -1879,10 +1875,11 @@ class SwarmRun:
             self._end_timer(m)
 
     # Whether the runtime can still take a stop: false before it starts, once it has
-    # ended, and from the moment an error (a member's or the controller's) or a
-    # cancellation from outside begins to tear it down, while its members unwind. A
-    # stop then would start a timer in a task group that is closing. Best effort: a stop
-    # it misses is accepted, and _account() keeps the failure in the ledger.
+    # ended, and from the moment an error (a member's, the controller's or the
+    # verifier's) or a cancellation from outside begins to tear it down, while its
+    # members unwind. A stop then would start a timer in a task group that is closing.
+    # Best effort: a stop it misses is accepted, and _account() keeps the failure in the
+    # ledger.
     def _active(self) -> bool:
         runtime = self._runtime_tg
         return (
@@ -2055,14 +2052,15 @@ def _exhaustion(error: BaseException | None) -> str | None:
     return _sample_cause() or "unknown"
 
 
-# An error without its cancellations, or None when it has nothing else.
+# An error without its cancellations, or None when it has nothing else; an error
+# outside a group stays as it is.
 def _errors(error: BaseException) -> BaseException | None:
-    return as_group(error).split(anyio.get_cancelled_exc_class())[1]
+    if isinstance(error, BaseExceptionGroup):
+        group = cast(BaseExceptionGroup[BaseException], error)
+        return group.split(anyio.get_cancelled_exc_class())[1]
+    return None if cancellation(error) else error
 
 
-# A resumed sample restores each member's history and store and the sample's limits,
-# but not the bus, the board or the swarm's caps, so a resumed swarm would come back
-# inconsistent. inspect_ai gives a sample without checkpointing the no-op checkpointer.
 # The refusals SwarmRun.run() makes before it claims anything, for the swarm's start to
 # make before it writes to a sandbox.
 def refuse_to_start(members: Sequence[str]) -> None:
@@ -2071,6 +2069,9 @@ def refuse_to_start(members: Sequence[str]) -> None:
     refuse_claimed_names(members)
 
 
+# A resumed sample restores each member's history and store and the sample's limits,
+# but not the bus, the board or the swarm's caps, so a resumed swarm would come back
+# inconsistent. inspect_ai gives a sample without checkpointing the no-op checkpointer.
 def _refuse_checkpointing() -> None:
     active = sample_active()
     if active is not None and not isinstance(active.checkpointer, _NoopCheckpointer):
