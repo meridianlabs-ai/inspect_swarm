@@ -449,10 +449,15 @@ _member_names: WeakKeyDictionary[Transcript, set[str]] = WeakKeyDictionary()
 
 
 def claim_member_names(members: Sequence[str]) -> None:
-    claimed = _member_names.setdefault(transcript(), set())
+    refuse_claimed_names(members)
+    _member_names.setdefault(transcript(), set()).update(members)
+
+
+# claim_member_names()'s refusal, claiming nothing
+def refuse_claimed_names(members: Sequence[str]) -> None:
+    claimed = _member_names.get(transcript(), set())
     taken = [name for name in members if name in claimed]
     if taken:
         raise ValueError(
             f"The sample already has a swarm member named {', '.join(repr(n) for n in taken)}, as when two swarms with the same member names run in one sample. Give the members other names with member(..., name=...)."
         )
-    claimed.update(members)

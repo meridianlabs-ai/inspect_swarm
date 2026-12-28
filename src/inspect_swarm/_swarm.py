@@ -34,7 +34,7 @@ from ._channel.filesystem import FilesystemChannel
 from ._channel.git import GitChannel, GitStart, clone_places, start_git
 from ._channel.messages import is_builtin_messages
 from ._channel.shared_memory import is_builtin_board
-from ._controller._control import SwarmRun
+from ._controller._control import SwarmRun, refuse_to_start
 from ._controller._controller import Controller, MemberInfo
 from ._controller.leaderless import leaderless
 from ._evidence import PHASE_NAMES
@@ -179,6 +179,10 @@ def swarm(
                 )
             )
         shares = share_nodes(resolved_budget, caps, [info.name for info in roster])
+        if git_channel is not None:
+            # the run's own refusals, before the channel looks for its sandbox and
+            # makes the clones
+            refuse_to_start([info.name for info in roster])
         places = (
             None
             if git_channel is None

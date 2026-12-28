@@ -1,6 +1,6 @@
 import os
 import posixpath
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -16,7 +16,10 @@ from inspect_ai.util._sandbox.docker.docker import (  # pyright: ignore[reportMi
     DockerSandboxEnvironment,
 )
 from inspect_ai.util._sandbox.environment import SandboxUserUnsupportedError
-from inspect_ai.util._sandbox.identity import sandbox_file_user_params
+from inspect_ai.util._sandbox.identity import (
+    sandbox_file_user_params,
+    sandbox_operation_cwd,
+)
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 from pydantic import JsonValue
 
@@ -39,16 +42,12 @@ from .._isolation import (
     IsolationSetup,
     UserIsolation,
     _is_local,  # pyright: ignore[reportPrivateUsage]
-    _nested,  # pyright: ignore[reportPrivateUsage]
     _provider,  # pyright: ignore[reportPrivateUsage]
     check_git_path,
     member_home,
 )
 from ._channel import Channel, ChannelRun, ChannelState, swarm_channel
-from .filesystem import (
-    _SCRATCH,  # pyright: ignore[reportPrivateUsage]
-    _inside,  # pyright: ignore[reportPrivateUsage]
-)
+from .filesystem import _SCRATCH  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from .._bus._bus import SwarmBus
@@ -60,6 +59,8 @@ _MAX_LISTED = 100
 
 # the length of a commit id as tool results show it
 _SHORT = 7
+
+_STOPPING = "the swarm is stopping, and pushes are no longer accepted."
 
 _FETCH = (
     "Bring every branch of the team's shared repository into your clone as origin/<branch>. "
@@ -151,9 +152,9 @@ def git(path: str = "/workspace", branch: str = "main") -> Channel:
 
     Clones are at `/scratch/<member>/work` in a shared sandbox, at `<home>/work` under users isolation (where members also start in them), at `path` in a member's own sandbox, and at `scratch/<member>/work` in the `local` sandbox's sample directory. A task with a base commit needs a shared sandbox: with a sandbox per member, the clone directory at `path` must have no `.git`. The host and every sandbox the channel uses need git 2.34 or later.
 
-    When the swarm starts, it raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps the clones, or that holds the sandbox's working directory (members start there without isolation); with a sandbox per member, a provider other than `local` and Docker, a default sandbox that a member can reach, or a volume shared at `path`; and under users isolation, a default user that is not root, or anything at or below `path` that a member could write.
+    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, anything at or below `path` that a member could write, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). A refused start can leave those empty directories behind.
 
-    A sandbox per member works only with the `local` and Docker providers. The channel finds a volume shared at `path` by its device and inode numbers, which a network volume shared across nodes (as on Kubernetes) does not keep the same on every node. A shared sandbox works with any provider.
+    A sandbox per member works only with the `local` and Docker providers. Device and inode numbers find a volume shared at `path`, and a network volume shared across nodes (as on Kubernetes) does not keep them the same on every node. A shared sandbox works with any provider.
 
     Args:
         path: A normalised directory in the sample's default sandbox: it seeds the shared repository and receives the team's result.
@@ -297,147 +298,162 @@ async def start_git(
         await check_sandbox_git(env, place.sandbox, user)
     if isolation is not None:
         await check_git_path(default, channel.path)
+    clones = {
+        member: GitTarget(
+            environments[place.sandbox],
+            place.dir,
+            users[member].user if member in users else None,
+        )
+        for member, place in places.items()
+    }
     hub = await seed_hub(default, channel.path, channel.branch)
     try:
-        if own:
-            await _check_storage(channel.path, default_name, places, environments)
-        else:
-            await _check_shared(channel, hub, places, isolation)
-        clones: dict[str, GitTarget] = {}
+        # the task's directory, which the final write would make, and each clone's,
+        # empty, so that the check below compares directories that exist; a refused
+        # start leaves them, which git ignores
+        await _make_directory(GitTarget(default, channel.path, None), default_name)
+        for member, target in clones.items():
+            await _make_directory(target, places[member].sandbox)
+        await _check_placement(channel, default_name, places, environments, isolation)
         for member, place in places.items():
-            target = GitTarget(
-                environments[place.sandbox],
-                place.dir,
-                users[member].user if member in users else None,
-            )
             await make_clone(
                 hub,
-                target,
+                clones[member],
                 source=channel.path if place.shared else None,
                 member=member,
                 tips=hub.initial_tips(),
                 sandbox_name=place.sandbox,
             )
-            clones[member] = target
     except BaseException:
         hub.close()
         raise
     return GitStart(hub, clones, {m: p.told for m, p in places.items()})
 
 
-# A shell function that sets $d to the nearest directory at or above $1 that exists, and
-# $s to the rest of $1 below it ('' when $1 is a directory).
-# A symbolic link that leads to no directory is refused: a clone made through it would
-# be made where it leads. A relative $1 is taken as ./$1, so that cd never reads a
-# leading '-' as an option or as the last directory.
-_NEAREST = r"""
-nearest() {
-  case $1 in /*) d=$1 ;; *) d=./$1 ;; esac
-  s=
-  while [ ! -d "$d" ]; do
-    if [ -L "$d" ]; then
-      printf '%s is a symbolic link that leads to no directory\n' "$d" >&2
-      return 1
-    fi
-    s=/${d##*/}$s; d=$(dirname -- "$d")
-  done
-}
-"""
-
-# Prints, each ended by a NUL, the default sandbox's working directory and then each
-# argument's physical path, symbolic links resolved in the part that exists.
-_RESOLVE = (
-    _NEAREST
-    + r"""
-here=$(pwd -P) || exit 1
-printf '%s\0' "$here"
-for p; do
-  nearest "$p" || exit 1
-  r=$(cd -P -- "$d" && pwd -P) || exit 1
-  printf '%s%s\0' "${r%/}" "$s"
-done
-"""
-)
-
-
-# In a shared sandbox: refuses a task directory that is, contains or lies inside the
-# clones' tree, a clone or a read-write share, each compared by its physical path, and,
-# without isolation, a sandbox whose working directory, where members start, is the
-# task directory or lies inside it.
-async def _check_shared(
-    channel: GitChannel,
-    hub: Hub,
-    places: Mapping[str, ClonePlace],
-    isolation: IsolationSetup | None,
-) -> None:
-    # each clone is <tree>/<member>/work
-    clones = {place.dir: "a member's clone" for place in places.values()}
-    trees = {
-        posixpath.normpath(
-            posixpath.join(place.dir, "..", "..")
-        ): "the tree of the members' clones"
-        for place in places.values()
-    }
-    given = [channel.path, *trees, *clones]
-    result = await privileged_shell(hub.sandbox, _RESOLVE, *given, user=None)
+async def _make_directory(target: GitTarget, sandbox_name: str) -> None:
+    result = await privileged_shell(
+        target.sandbox,
+        'mkdir -p -- "$1"',
+        target.dir,
+        user=target.user,
+        # a relative path lies in the sandbox's working directory
+        cwd="/" if target.dir.startswith("/") else None,
+    )
     if not result.success:
         raise RuntimeError(
-            f"git channel: could not resolve the paths in the default sandbox: {result.stderr.strip()}"
-        )
-    cwd, task, *resolved = [p or "/" for p in result.stdout.split("\0")[:-1]]
-    real = dict(zip(given[1:], resolved, strict=True))
-    trees = {real[tree]: what for tree, what in [*trees.items(), *clones.items()]}
-    if isolation is not None:
-        trees.update(
-            {
-                r.path: "a read-write share"
-                for r in isolation.census_roots
-                if r.kind == "share"
-            }
-        )
-    for tree, what in trees.items():
-        if _nested(task, tree):
-            raise RuntimeError(
-                f"git channel: the path {channel.path!r} ({task!r} in the default sandbox) overlaps {what}, {tree!r}, and the task's directory must be apart from them. Give git(path=...) a directory outside it."
-            )
-    if isolation is None and (cwd == task or _inside(cwd, task)):
-        raise RuntimeError(
-            f"git channel: the default sandbox's working directory {cwd!r} is the path {channel.path!r} or lies inside it, and members start there, so a member that forgot to change into its clone would change the task's files directly. Give the sandbox another working directory."
+            f"git channel: could not make the directory {target.dir!r} in sandbox {sandbox_name!r}: {result.stderr.strip()}"
         )
 
 
-# With a sandbox per member: refuses `path` where two sandboxes the channel uses share
-# its storage (a volume mounted at `path` in both, or above it), found by the device and
-# inode of the nearest directory at or above it that exists, and the rest of the path.
-async def _check_storage(
-    path: str,
+# Prints a line for each argument: the device and inode of its directory and of every
+# directory above it up to the root, symbolic links resolved. A relative argument lies in
+# the working directory.
+_IDENTITIES = r"""
+ident() { stat -L -c %d:%i -- "$1" 2> /dev/null || stat -L -f %d:%i -- "$1"; }
+root=$(ident /) || exit 1
+for p; do
+  case $p in /*) ;; *) p=$PWD/$p ;; esac
+  (
+    cd -P -- "$p" || exit 1
+    while :; do
+      i=$(ident .) || exit 1
+      printf '%s ' "$i"
+      [ "$i" = "$root" ] && break
+      cd .. || exit 1
+    done
+  ) || exit 1
+  echo
+done
+"""
+
+
+# A directory the start compares: what it is, the sandbox, its path there, and the
+# identities of it and the directories above it.
+@dataclass(frozen=True)
+class _Placed:
+    what: str
+    sandbox: str
+    path: str
+    ids: list[str]
+
+    # whether the two are one directory or one lies inside the other
+    def overlaps(self, other: "_Placed") -> bool:
+        return self.ids[0] in other.ids or other.ids[0] in self.ids
+
+
+# Refuses a task directory that is, holds or lies inside a member's clone, the clones'
+# tree or a read-write share; two clones of which one is, holds or lies inside the
+# other; and, in a shared sandbox without isolation, a working directory where members
+# start that is the task directory or lies inside it. Directories are compared by device
+# and inode, along the directories above them, so a link, a mount or a volume two
+# sandboxes share shows as the one directory it is. Every clone's directory exists.
+async def _check_placement(
+    channel: GitChannel,
     default_name: str,
     places: Mapping[str, ClonePlace],
     environments: Mapping[str, SandboxEnvironment],
+    isolation: IsolationSetup | None,
 ) -> None:
-    seen: dict[str, str] = {}
-    for name in [default_name, *(p.sandbox for p in places.values())]:
-        env = environments[name]
-        if _is_local(env):
-            # each local sandbox's relative path is in its own sample directory
-            continue
+    default = environments[default_name]
+    shared = all(place.shared for place in places.values())
+    # what to compare, by sandbox: (what, path)
+    wanted: dict[str, list[tuple[str, str]]] = {default_name: [("task", channel.path)]}
+    for member, place in places.items():
+        wanted.setdefault(place.sandbox, []).append((f"clone:{member}", place.dir))
+    if shared:
+        # each clone is <tree>/<member>/work
+        for place in places.values():
+            tree = posixpath.normpath(posixpath.join(place.dir, "..", ".."))
+            wanted[default_name].append(("the tree of the members' clones", tree))
+        if isolation is not None:
+            wanted[default_name] += [
+                ("a read-write share", r.path)
+                for r in isolation.census_roots
+                if r.kind == "share"
+            ]
+        else:
+            # where members start, an identity scope's directory included
+            cwd = sandbox_operation_cwd(default, None)
+            wanted[default_name].append(("cwd", "." if cwd is None else cwd))
+    placed: list[_Placed] = []
+    for name, entries in wanted.items():
+        entries = list(dict.fromkeys(entries))
         result = await privileged_shell(
-            env,
-            _NEAREST
-            + 'nearest "$1" && stat -L -c "%d:%i" -- "$d" && printf "%s\\n" "$s"',
-            path,
-            user=None,
+            environments[name], _IDENTITIES, *(p for _, p in entries), user=None
         )
         if not result.success:
             raise RuntimeError(
-                f"git channel: could not inspect {path!r} in sandbox {name!r}: {result.stderr.strip()}"
+                f"git channel: could not inspect {', '.join(repr(p) for _, p in entries)} in sandbox {name!r}: {result.stderr.strip()}"
             )
-        identity = result.stdout
-        other = seen.setdefault(identity, name)
-        if other != name:
+        lines = result.stdout.split("\n")[:-1]
+        placed += [
+            _Placed(what, name, path, line.split())
+            for (what, path), line in zip(entries, lines, strict=True)
+        ]
+    [task] = [p for p in placed if p.what == "task"]
+    clones = [p for p in placed if p.what.startswith("clone:")]
+    for other in placed:
+        if other.what == "cwd":
+            if task.ids[0] in other.ids:
+                cwd = other.path
+                if cwd == ".":
+                    # the sandbox's own, by name for the message
+                    here = await privileged_shell(default, "pwd -P", user=None)
+                    cwd = here.stdout.strip() or cwd
+                raise RuntimeError(
+                    f"git channel: the default sandbox's working directory {cwd!r} is the path {channel.path!r} or lies inside it, and members start there, so a member that forgot to change into its clone would change the task's files directly. Give the sandbox another working directory."
+                )
+        elif other is not task and task.overlaps(other):
+            what = "a member's clone" if other in clones else other.what
             raise RuntimeError(
-                f"git channel: {path!r} in sandboxes {other!r} and {name!r} is the same storage (a volume mounted in both?), and the task's directory and each member's clone must be apart. Mount no shared volume at {path!r}."
+                f"git channel: the path {channel.path!r} in sandbox {default_name!r} overlaps {what}, {other.path!r} in sandbox {other.sandbox!r}: they are one directory or one holds the other, through a link, a mount or a volume both sandboxes share. The task's directory must be apart from them. Give git(path=...) another directory."
             )
+    for i, a in enumerate(clones):
+        for b in clones[i + 1 :]:
+            if a.overlaps(b):
+                raise RuntimeError(
+                    f"git channel: the clones of members {a.what[6:]!r} and {b.what[6:]!r}, {a.path!r} in sandbox {a.sandbox!r} and {b.path!r} in sandbox {b.sandbox!r}, are one directory or one holds the other, through a link, a mount or a volume both sandboxes share. Each member's clone must be its own."
+                )
 
 
 def _default_sandbox() -> tuple[str, SandboxEnvironment]:
@@ -473,6 +489,9 @@ class GitState:
         self._bus = cast("SwarmBus", run.bus)
         self._names = [info.name for info in run.roster]
         self._start: GitStart | None = None
+        # whether the run still admits pushes: not once a member's error or a
+        # cancellation has begun to end it, as well as a stop, which closes the bus
+        self._active: Callable[[], bool] = lambda: False
         # branch -> its tip
         self.tips: dict[str, str] = {}
         # branch -> the pushes that moved it, in order
@@ -485,8 +504,9 @@ class GitState:
         self._locks = {name: anyio.Lock() for name in self._names}
         self._tools = [self._fetch_tool(), self._push_tool()]
 
-    def bind(self, start: GitStart) -> None:
+    def bind(self, start: GitStart, active: Callable[[], bool]) -> None:
         self._start = start
+        self._active = active
         self.tips = start.hub.initial_tips()
         for name in self._names:
             self._seen[name] = dict(self.tips)
@@ -507,6 +527,8 @@ class GitState:
 
     def admit(self, record: Record) -> None:
         assert record.op is not None
+        if not self._active():
+            raise ToolError(_STOPPING)
         branch = cast(str, record.op["branch"])
         if self.tips.get(branch) != record.op.get("old") or not record.op.get(
             "fast_forward"
@@ -579,10 +601,8 @@ class GitState:
     def _push_tool(self) -> Tool:
         async def execute(branch: str | None = None) -> str:
             member, start = self._caller("git_push")
-            if self._bus.stopping:
-                raise ToolError(
-                    "the swarm is stopping, and pushes are no longer accepted."
-                )
+            if self._bus.stopping or not self._active():
+                raise ToolError(_STOPPING)
             async with self._locks[member]:
                 # the tips as they are now, for the whole push
                 tips = dict(self.tips)

@@ -46,6 +46,7 @@ from .._evidence import (
     SwarmTimeline,
     claim_member_names,
     isolation_event,
+    refuse_claimed_names,
     swarm_event,
     write_ledger,
     write_metrics,
@@ -385,6 +386,14 @@ _FINAL_WRITE_TIMEOUT = 600.0
 
 # Whether Inspect scores a sample that `error` ends: a limit (the one Inspect takes from
 # a group), an operator's termination or a timeout that is not the sandbox's.
+# an error without its cancellations, or None when it holds nothing else
+def _uncancelled(error: BaseException) -> BaseException | None:
+    if isinstance(error, BaseExceptionGroup):
+        group = cast(BaseExceptionGroup[BaseException], error)
+        return group.split(anyio.get_cancelled_exc_class())[1]
+    return None if cancellation(error) else error
+
+
 def _scorable(error: BaseException) -> bool:
     ending = first_or_combined_limit(error)
     return isinstance(ending, (LimitExceededError, TerminateSampleError)) or (
@@ -659,7 +668,8 @@ class SwarmRun:
         if git is not None:
             self._git_state = git_state(self.bus.states)
             assert self._git_state is not None
-            self._git_state.bind(git)
+            # pushes are admitted only while the run is active
+            self._git_state.bind(git, self._active)
         for m in self._members:
             m.gate.stopping = lambda: self.stop_reason
             m.gate.recheck = self.bus.recheck
@@ -1009,17 +1019,22 @@ class SwarmRun:
                 # score, or noted on the error that ended the run
                 failure = await self._write_result()
                 if failure is not None:
-                    if error is not None and not _scorable(error):
+                    # what is left of the error once an enclosing scope has taken its
+                    # cancellations
+                    left = None if error is None else _uncancelled(error)
+                    if left is not None and not _scorable(left):
                         # on the error Inspect reports, a group's first leaf
-                        first_or_combined_limit(error).add_note(
+                        first_or_combined_limit(left).add_note(
                             f"When the swarm ended: {type(failure).__name__}: {failure}"
                         )
                     else:
-                        ended = error if error is not None else self._held
-                        if ended is not None:
+                        displaced = left if left is not None else self._held
+                        if displaced is not None:
                             failure.add_note(
-                                f"The swarm had ended on: {type(ended).__name__}: {ended}"
+                                f"The swarm had ended on: {type(displaced).__name__}: {displaced}"
                             )
+                        elif error is not None:
+                            failure.add_note("The swarm had ended on: a cancellation")
                         error = failure
                 if error is None and self._isolation is not None:
                     await self._census(self._isolation)
@@ -2048,6 +2063,14 @@ def _errors(error: BaseException) -> BaseException | None:
 # A resumed sample restores each member's history and store and the sample's limits,
 # but not the bus, the board or the swarm's caps, so a resumed swarm would come back
 # inconsistent. inspect_ai gives a sample without checkpointing the no-op checkpointer.
+# The refusals SwarmRun.run() makes before it claims anything, for the swarm's start to
+# make before it writes to a sandbox.
+def refuse_to_start(members: Sequence[str]) -> None:
+    _refuse_checkpointing()
+    SwarmTimeline(current_span_id())
+    refuse_claimed_names(members)
+
+
 def _refuse_checkpointing() -> None:
     active = sample_active()
     if active is not None and not isinstance(active.checkpointer, _NoopCheckpointer):

@@ -583,7 +583,8 @@ check_chain() {
 # every entry below `path` is owned by root, is not writable by group or others (but a
 # symbolic link) and has no ACL. So no member can change what the final write keeps,
 # or redirect what it writes. Members' clones borrow the objects of `path`'s repository,
-# so everything in its .git/objects must be readable by others.
+# so everything in its .git/objects must be readable by others, and stored there:
+# no symbolic link there and no alternates file naming another store.
 # $1 path
 _GIT_PATH = (
     _PRELUDE
@@ -597,7 +598,16 @@ check_chain "$path" "the git channel's path"
 open=$(find -P "$path" \( ! -uid 0 -printf '%p is owned by uid %U' -quit \) -o \( ! -type l -perm /022 -printf '%p is mode %m' -quit \) 2>&1) \
   || fail "could not scan all of $path: $(printf '%s' "$open" | head -n 1)"
 [ -z "$open" ] || fail "under users isolation everything below $path must be owned by root and not writable by group or others, so that no member can change it: $open"
-if [ -d "$path/.git/objects" ]; then
+objects=$path/.git/objects
+stored="under users isolation the task's history must be stored in $objects itself, where the start checks that members can read it"
+[ ! -L "$objects" ] || fail "$stored, and $objects is a symbolic link"
+if [ -d "$objects" ]; then
+  if [ -e "$objects/info/alternates" ] || [ -L "$objects/info/alternates" ]; then
+    fail "$stored, and $objects/info/alternates borrows objects from another store (as git clone --shared or --reference makes); run git repack -a -d in $path and remove that file"
+  fi
+  linked=$(find -P "$objects" -type l -printf '%p' -quit 2>&1) \
+    || fail "could not scan all of $objects: $(printf '%s' "$linked" | head -n 1)"
+  [ -z "$linked" ] || fail "$stored, and $linked is a symbolic link"
   hidden=$(find -P "$path/.git/objects" ! -type l \( \( -type d ! -perm -005 \) -o \( ! -type d ! -perm -004 \) \) -printf '%p is mode %m' -quit 2>&1) \
     || fail "could not scan all of $path/.git/objects: $(printf '%s' "$hidden" | head -n 1)"
   [ -z "$hidden" ] || fail "under users isolation members read the task's history from $path/.git/objects, so everything there must be readable by others: $hidden"

@@ -1,5 +1,6 @@
 """The git channel in a running swarm: `git()`, its tools, the start and the final write, on the `local` sandbox."""
 
+import getpass
 import os
 import shutil
 import subprocess
@@ -7,12 +8,14 @@ import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
 import pytest
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval  # pyright: ignore[reportUnknownVariableType]
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.registry import (
     create_registry_object,
@@ -23,20 +26,32 @@ from inspect_ai.agent import Agent, AgentState, agent, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import CommunicationEvent, SwarmEvent
 from inspect_ai.log import EvalSample
+from inspect_ai.log._samples import (
+    _sample_active,  # pyright: ignore[reportPrivateUsage]
+)
 from inspect_ai.log._transcript import Transcript
 from inspect_ai.model import ChatMessageUser
 from inspect_ai.scorer import Score, Scorer, Target, mean, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import Tool, ToolDef, ToolError
-from inspect_ai.util import LimitExceededError, sample_limits
+from inspect_ai.util import (
+    LimitExceededError,
+    Manual,
+    SandboxEnvironment,
+    sample_limits,
+)
 from inspect_ai.util import sandbox as sample_sandbox
+from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
+from inspect_ai.util._checkpoint.config import ResolvedCheckpointConfig
 from inspect_ai.util._concurrency import init_concurrency
+from inspect_ai.util._limit import first_or_combined_limit
 from inspect_ai.util._sandbox.context import (
     sandbox_default_context_var,
     sandbox_environments_context_var,
 )
 from inspect_ai.util._sandbox.environment import SandboxTimeoutError
 from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
+from inspect_ai.util._sandbox.identity import sandbox_identity
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 from inspect_ai.util._store import store
 
@@ -51,6 +66,7 @@ from inspect_swarm import (
     member,
     messages,
     swarm,
+    swarm_result,
     swarm_tools,
     users,
 )
@@ -376,7 +392,8 @@ async def test_members_share_work_by_push_and_fetch_and_the_result_reaches_path(
     sent = [e for e in git_events(outcome.transcript, "sent")]
     assert [e.record_ids for e in sent] == [["g-1"], ["g-2"], ["g-3"]]
     assert [e.send.rejected is not None for e in sent if e.send] == [False, True, False]
-    assert not any(cast(dict[str, Any], e.data["record"]).get("payload") for e in sent)
+    # a push carries no content, only its operation
+    assert [e.send.record.content for e in sent if e.send] == ["", "", ""]
     # the refused push lists what it would have brought, after the tip it diverged from
     refused = op_of(sent[1])
     assert (refused["old"], refused["new"], refused["fast_forward"]) == (
@@ -453,6 +470,38 @@ async def test_a_new_branch_lists_its_commits_after_the_base_and_every_file(
     del data["git_seed_commit"], data["git_result_commit"]
     loaded = SwarmResultRecord.model_validate(data)
     assert (loaded.git_seed_commit, loaded.git_result_commit) == (None, None)
+
+
+async def test_the_seed_holds_the_tasks_uncommitted_changes_over_its_base(
+    env: LocalSandboxEnvironment,
+) -> None:
+    base = make_task(env)
+    (root(env) / "task" / "a").write_text("changed\n")
+    pushed: list[str] = []
+
+    async def alice(me: Seen) -> None:
+        clone = clone_dir(env, "alice")
+        pushed.append(commit(clone, {"b": "b\n"}))
+        await me.push()
+
+    outcome = await run_local(env, {"alice": alice})
+
+    seed = only(swarm_events(outcome.transcript, "git_seed"))
+    assert seed["base"] == base and seed["seed"] not in (base, pushed[0])
+    record = outcome.record
+    assert (record.git_seed_commit, record.git_result_commit) == (
+        seed["seed"],
+        pushed[0],
+    )
+    final = only(swarm_events(outcome.transcript, "git_final"))
+    assert final["result"] == pushed[0]
+    # the seed is recorded before any member's work
+    kinds = [
+        e.kind if isinstance(e, SwarmEvent) else "communication"
+        for e in outcome.transcript.events
+        if isinstance(e, (SwarmEvent, CommunicationEvent))
+    ]
+    assert kinds.index("git_seed") < kinds.index("communication")
 
 
 async def test_the_team_branch_is_the_one_git_names(
@@ -674,6 +723,62 @@ async def test_a_push_is_refused_once_the_swarm_is_stopping(
     assert outcome.record.git_result_commit == outcome.record.git_seed_commit
 
 
+@pytest.mark.parametrize("when", ["after", "during"])
+async def test_a_push_once_a_member_error_ends_the_run_is_refused(
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    make_task(env)
+    failed = anyio.Event()
+    pushing = anyio.Event()
+    said: list[str] = []
+    changes = git_module.push_changes
+
+    # a push already past its checks when the error comes
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        pushing.set()
+        await failed.wait()
+        await anyio.sleep(0.1)
+        return await changes(*args, **kwargs)
+
+    if when == "during":
+        monkeypatch.setattr(git_module, "push_changes", held)
+
+    async def alice(me: Seen) -> None:
+        if when == "during":
+            await pushing.wait()
+        failed.set()
+
+    async def bob(me: Seen) -> None:
+        commit(clone_dir(env, "bob"), {"c": "c\n"})
+        # cleanup that the run's cancellation does not reach
+        with anyio.CancelScope(shield=True):
+            if when == "after":
+                await failed.wait()
+                await anyio.sleep(0.1)
+            try:
+                said.append(await me.push())
+            except ToolError as ex:
+                said.append(ex.message)
+
+    async with sandboxes({"default": env}), sample():
+        with pytest.raises(ValueError, match="the member broke"):
+            await _run(
+                swarm(
+                    [
+                        member(failing(alice), name="alice"),
+                        member(scripted(bob), name="bob"),
+                    ],
+                    controller=leaderless(stop="end"),
+                    channels=[git(path="task")],
+                )
+            )
+        record = _transcript_result(store())
+    assert said == ["the swarm is stopping, and pushes are no longer accepted."]
+    assert record is not None
+    assert record.git_result_commit == record.git_seed_commit
+    assert not (root(env) / "task" / "c").exists()
+
+
 # The final write, however the run ends
 
 
@@ -742,15 +847,25 @@ async def _run(agent_: Agent) -> None:
     await run(agent_, [ChatMessageUser(content="task")])
 
 
-@pytest.mark.parametrize("ending", ["normal", "error", "cancelled"])
+_WRITE_FAILED = "git channel: the final write failed: disk full"
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["normal", "error", "cancelled", "cleanup error", "cleanup cancellations"],
+)
 async def test_a_failed_final_write_is_the_samples_error(
-    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, ending: str
+    env: LocalSandboxEnvironment,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
 ) -> None:
     make_task(env)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     pushed = anyio.Event()
 
     async def broken(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("git channel: the final write failed: disk full")
+        raise RuntimeError(_WRITE_FAILED)
 
     monkeypatch.setattr("inspect_swarm._git.final_write", broken)
 
@@ -760,8 +875,19 @@ async def test_a_failed_final_write_is_the_samples_error(
         tips.append(commit(clone_dir(env, "alice"), {"b": "b\n"}))
         await me.push()
         pushed.set()
-        if ending == "cancelled":
+        if ending == "normal" or ending == "error":
+            return
+        try:
             await anyio.sleep(3600)
+        finally:
+            # what the cancellation meets as the member unwinds
+            if ending == "cleanup error":
+                raise ValueError("the member's cleanup broke")
+            if ending == "cleanup cancellations":
+                # two cancelled tasks, which trio reports as a group
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(anyio.sleep_forever)
+                    tg.start_soon(anyio.sleep_forever)
 
     agent_ = (failing if ending == "error" else scripted)(alice)
     solver = swarm(
@@ -772,32 +898,36 @@ async def test_a_failed_final_write_is_the_samples_error(
     raised: list[BaseException] = []
 
     async def run_it() -> None:
+        # what escapes beside the cancellation, which the scope below takes
         try:
             await _run(solver)
-        except Exception as ex:
-            raised.append(ex)
+        except* Exception as group:
+            if not pushed.is_set():
+                raise
+            raised.append(group)
 
     async with sandboxes({"default": env}), sample() as transcript:
         with anyio.CancelScope() as scope:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(run_it)
                 await pushed.wait()
-                if ending == "cancelled":
+                if ending not in ("normal", "error"):
                     scope.cancel()
         record = _transcript_result(store())
     # the write's error is the sample's, in place of a cancellation, or noted on the
-    # error that ended the run
+    # error Inspect reports from what ended the run
     [error] = raised
-    if ending == "error":
-        assert isinstance(error, ValueError)
-        assert error.__notes__ == [
-            "When the swarm ended: RuntimeError: git channel: the final write failed: disk full"
+    reported = first_or_combined_limit(error)
+    if ending in ("error", "cleanup error"):
+        assert isinstance(reported, ValueError)
+        assert reported.__notes__ == [
+            f"When the swarm ended: RuntimeError: {_WRITE_FAILED}"
         ]
     else:
-        assert isinstance(error, RuntimeError)
-        assert str(error) == "git channel: the final write failed: disk full"
-        assert getattr(error, "__notes__", []) == (
-            ["The swarm had ended on: a cancellation"] if ending == "cancelled" else []
+        assert isinstance(reported, RuntimeError)
+        assert str(reported) == _WRITE_FAILED
+        assert getattr(reported, "__notes__", []) == (
+            [] if ending == "normal" else ["The swarm had ended on: a cancellation"]
         )
     # the seed, then the write that was tried, of the pushed tip
     kinds = [e.kind for e in transcript.events if isinstance(e, SwarmEvent)]
@@ -809,11 +939,16 @@ async def test_a_failed_final_write_is_the_samples_error(
     assert (final["result"], final["write"], final["error"]) == (
         tips[0],
         "error",
-        "git channel: the final write failed: disk full",
+        _WRITE_FAILED,
     )
     assert record is not None
     assert record.git_result_commit is None
     assert record.git_seed_commit is not None
+    # the final step did not run, so the answer is the provisional one
+    assert record.final.provisional
+    assert [
+        p for p in tmp_path.iterdir() if p.name.startswith("inspect-swarm-hub-")
+    ] == []
 
 
 # what ends the run, each as a member raises it
@@ -908,6 +1043,9 @@ def test_a_failed_final_write_is_not_scored_after_an_ending_inspect_scores(
     assert reported in result.error.message
     assert "the final write failed: disk full" in result.error.traceback
     assert not result.scores
+    # the final step did not run, so the answer is the provisional one
+    record = swarm_result(result)
+    assert record is not None and record.final.provisional
 
 
 # The start
@@ -916,7 +1054,7 @@ def test_a_failed_final_write_is_not_scored_after_an_ending_inspect_scores(
 @pytest.mark.parametrize(
     ("path", "what"),
     [
-        ("scratch", "the tree of the members' clones"),
+        ("scratch", "a member's clone"),
         ("scratch/alice/input", "the tree of the members' clones"),
     ],
 )
@@ -939,18 +1077,26 @@ async def test_a_path_that_overlaps_the_clones_is_refused_and_leaves_no_hub(
     ] == []
 
 
+# no file and no repository below `top`: a refused start leaves empty directories at
+# most, beside the links a test made
+def no_files(top: Path) -> bool:
+    return all(
+        (p.is_dir() or p.is_symlink()) and p.name != ".git" for p in top.rglob("*")
+    )
+
+
 @pytest.mark.parametrize(
     ("link", "target", "path", "refusal"),
     [
         # the clones' tree is a link into the task's directory
-        ("scratch", "task/inner", "task", "overlaps the tree of the members' clones"),
+        ("scratch", "task/inner", "task", "overlaps a member's clone"),
         # a member's directory is
         ("scratch/alice", "task/inner", "task", "overlaps a member's clone"),
-        # a link to nothing yet, which the clone would be made through
-        ("scratch/alice", "task/nested", "task", "leads to no directory"),
-        ("scratch/alice/work", "task/nested", "task", "leads to no directory"),
+        # a link to nothing, which the clone's directory cannot be made through
+        ("scratch/alice", "task/nested", "task", "could not make the directory"),
+        ("scratch/alice/work", "task/nested", "task", "could not make the directory"),
         # a path that cd could read as its previous directory
-        ("-", "scratch/alice/work", "-", "overlaps the tree of the members' clones"),
+        ("-", "scratch/alice/work", "-", "overlaps a member's clone"),
     ],
 )
 async def test_a_clone_linked_into_path_is_refused_before_any_clone(
@@ -970,7 +1116,45 @@ async def test_a_clone_linked_into_path_is_refused_before_any_clone(
     if target == "task/nested":
         assert not (root(env) / target).exists()
     else:
-        assert list((root(env) / target).iterdir()) == []
+        assert no_files(root(env) / target)
+
+
+async def test_a_clone_linked_into_another_members_clone_is_refused(
+    env: LocalSandboxEnvironment,
+) -> None:
+    make_task(env)
+    (root(env) / "scratch" / "alice" / "work").mkdir(parents=True)
+    (root(env) / "scratch" / "bob").symlink_to(root(env) / "scratch" / "alice" / "work")
+    async with sandboxes({"default": env}), sample():
+        with pytest.raises(
+            RuntimeError,
+            match="the clones of members 'alice' and 'bob'.* are one directory or one holds the other",
+        ):
+            await _run(
+                swarm(
+                    [member(waiting(), name="alice"), member(waiting(), name="bob")],
+                    channels=[git(path="task")],
+                )
+            )
+    assert no_files(root(env) / "scratch")
+
+
+async def test_a_working_directory_an_identity_scope_gives_inside_path_is_refused(
+    env: LocalSandboxEnvironment,
+) -> None:
+    make_task(env)
+    # where members' commands start, without users isolation
+    async with sandboxes({"default": env}), sample():
+        with sandbox_identity(getpass.getuser(), cwd=str(root(env) / "task")):
+            with pytest.raises(
+                RuntimeError, match="working directory .* is the path 'task'"
+            ):
+                await _run(
+                    swarm(
+                        [member(waiting(), name="alice")], channels=[git(path="task")]
+                    )
+                )
+    assert not clone_dir(env, "alice").exists() or no_files(clone_dir(env, "alice"))
 
 
 async def test_members_with_their_own_sandboxes_clone_path_there(
@@ -1029,41 +1213,59 @@ async def test_with_own_sandboxes_a_default_sandbox_a_member_reaches_is_refused(
         own.directory.cleanup()
 
 
+# each sandbox's link, and where it leads in a directory both see, as a volume mounted
+# in both
 @pytest.mark.parametrize(
-    ("linked", "exists"), [(False, True), (False, False), (True, True), (True, False)]
+    ("path", "default_link", "own_link", "refused"),
+    [
+        # a link in each to the volume, at path and above it
+        ("ws", ("ws", ""), ("ws", ""), True),
+        ("ws/task", ("ws", ""), ("ws", ""), True),
+        # the volume at path in the default sandbox and above it in the member's
+        ("ws/task", ("ws/task", ""), ("ws", ""), True),
+        # sibling directories of the volume
+        ("ws/task", ("ws", "a"), ("ws", "b"), False),
+    ],
 )
 async def test_with_own_sandboxes_a_path_on_shared_storage_is_refused(
     env: LocalSandboxEnvironment,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    linked: bool,
-    exists: bool,
+    path: str,
+    default_link: tuple[str, str],
+    own_link: tuple[str, str],
+    refused: bool,
 ) -> None:
-    # two sandboxes that see the same directory, as a volume mounted in both
+    # in the default sandbox's directory, where the local sandbox keeps the task
+    shared = root(env) / "volume"
+    shared.mkdir()
     own = LocalSandboxEnvironment()
     try:
-
-        def remote(env: object) -> bool:
-            return False
-
-        monkeypatch.setattr(git_module, "_is_local", remote)
-        shared = tmp_path / "shared"
-        shared.mkdir()
-        if linked:
-            # each sandbox's own link to it, relative paths being in each sandbox
-            for sandbox in (env, own):
-                (root(sandbox) / "link").symlink_to(shared)
-            path = "link" if exists else "link/task"
+        for sandbox, (link, target) in ((env, default_link), (own, own_link)):
+            (shared / target).mkdir(exist_ok=True)
+            (root(sandbox) / link).parent.mkdir(parents=True, exist_ok=True)
+            (root(sandbox) / link).symlink_to(shared / target)
+        if refused:
+            async with sandboxes({"default": env, "alice": own}), sample():
+                with pytest.raises(
+                    RuntimeError,
+                    match="overlaps a member's clone, .* in sandbox 'alice'",
+                ):
+                    await _run(
+                        swarm(
+                            [member(waiting(), name="alice", sandbox="alice")],
+                            channels=[git(path=path)],
+                        )
+                    )
+            assert no_files(shared)
         else:
-            path = str(shared / "task")
-            if exists:
-                Path(path).mkdir()
-        places = {"alice": git_module.ClonePlace("alice", path, path, shared=False)}
-        environments = {"default": env, "alice": own}
-        with pytest.raises(RuntimeError, match="is the same storage"):
-            await git_module._check_storage(path, "default", places, environments)  # pyright: ignore[reportPrivateUsage]
-        # a relative path is in each sandbox's own directory
-        await git_module._check_storage("task", "default", places, environments)  # pyright: ignore[reportPrivateUsage]
+            # the local sandbox keeps a clone in its own directory, so the check alone,
+            # on the directories the start makes
+            for sandbox in (env, own):
+                (root(sandbox) / path).mkdir()
+            channel = cast(git_module.GitChannel, git(path=path))
+            places = {"alice": git_module.ClonePlace("alice", path, path, shared=False)}
+            await git_module._check_placement(  # pyright: ignore[reportPrivateUsage]
+                channel, "default", places, {"default": env, "alice": own}, None
+            )
     finally:
         own.directory.cleanup()
 
@@ -1074,16 +1276,15 @@ async def test_with_own_sandboxes_a_provider_other_than_local_or_docker_is_refus
     (root(env) / "task").mkdir()
     own = LocalSandboxEnvironment()
     try:
+        # the member's sandbox is neither local nor Docker
+        def local(sandbox: SandboxEnvironment) -> bool:
+            return git_module._provider(sandbox) is not own  # pyright: ignore[reportPrivateUsage]
 
-        def remote(env: object) -> bool:
-            return False
-
-        # neither local nor Docker
-        monkeypatch.setattr(git_module, "_is_local", remote)
+        monkeypatch.setattr(git_module, "_is_local", local)
         async with sandboxes({"default": env, "alice": own}), sample():
             with pytest.raises(
                 RuntimeError,
-                match="works only with the local and docker sandboxes, and sandbox 'default' is LocalSandboxEnvironment",
+                match="works only with the local and docker sandboxes, and sandbox 'alice' is LocalSandboxEnvironment",
             ):
                 await _run(
                     swarm(
@@ -1137,6 +1338,54 @@ async def test_what_the_channel_needs_is_checked_before_the_run(
         assert _transcript_result(store()) is None
     assert swarm_events(transcript, "git_final") == []
     assert not clone_dir(env, "alice").exists()
+
+
+async def test_a_checkpointed_sample_is_refused_before_git_needs_a_sandbox() -> None:
+    checkpointer = create_checkpointer(
+        config=ResolvedCheckpointConfig(trigger=Manual()),
+        log_location="",
+        sample_id=1,
+        epoch=1,
+    )
+    token = _sample_active.set(cast(Any, SimpleNamespace(checkpointer=checkpointer)))
+    try:
+        async with sandboxes({}), sample():
+            with pytest.raises(PrerequisiteError, match="not supported for swarms"):
+                await _run(
+                    swarm(
+                        [member(waiting(), name="alice")], channels=[git(path="task")]
+                    )
+                )
+    finally:
+        _sample_active.reset(token)
+
+
+async def test_a_member_name_an_earlier_swarm_took_is_refused_before_any_clone(
+    env: LocalSandboxEnvironment,
+) -> None:
+    make_task(env)
+
+    async def alice(me: Seen) -> None:
+        commit(clone_dir(env, "alice"), {"b": "b\n"})
+        await me.push()
+
+    async with sandboxes({"default": env}), sample():
+        await _run(
+            swarm(
+                [member(scripted(alice), name="alice")],
+                controller=leaderless(stop="end"),
+                channels=[git(path="task")],
+            )
+        )
+        tip = run_git(clone_dir(env, "alice"), "rev-parse", "HEAD")
+        # the first swarm's clone is still there
+        with pytest.raises(
+            ValueError, match="already has a swarm member named 'alice'"
+        ):
+            await _run(
+                swarm([member(waiting(), name="alice")], channels=[git(path="task")])
+            )
+    assert run_git(clone_dir(env, "alice"), "rev-parse", "HEAD") == tip
 
 
 async def test_the_time_cap_is_derived_from_the_time_left_once_the_clones_are_made(
@@ -1314,6 +1563,9 @@ def test_under_users_isolation_members_start_in_their_clones_and_root_writes_pat
             "writable": f"{_TASK} && chmod o+w /task/a",
             # an object of the task's history that members cannot read
             "unreadable": f"{_TASK} && chmod 600 $(find /task/.git/objects -type f | head -n 1)",
+            # history kept in another store, which the check cannot see
+            "alternates": f"{_TASK} && echo /elsewhere > /task/.git/objects/info/alternates",
+            "linked": f"{_TASK} && mkdir -p /elsewhere && mv /task/.git/objects/pack /elsewhere/ && ln -s /elsewhere/pack /task/.git/objects/pack",
         },
         isolated=True,
     )
@@ -1334,6 +1586,16 @@ def test_under_users_isolation_members_start_in_their_clones_and_root_writes_pat
     assert "/task/.git/objects, so everything there must be readable by others" in (
         unreadable.message
     )
+    for name, why in [
+        ("alternates", "/task/.git/objects/info/alternates borrows objects"),
+        ("linked", "/task/.git/objects/pack is a symbolic link"),
+    ]:
+        error = samples[name].error
+        assert error is not None
+        assert "the task's history must be stored in /task/.git/objects itself" in (
+            error.message
+        )
+        assert why in error.message
 
 
 @pytest.mark.slow
