@@ -12,6 +12,9 @@ from inspect_ai.util._sandbox.context import (
     sandbox_default_context_var,  # pyright: ignore[reportPrivateUsage]
     sandbox_environments_context_var,  # pyright: ignore[reportPrivateUsage]
 )
+from inspect_ai.util._sandbox.docker.docker import (  # pyright: ignore[reportMissingTypeStubs]
+    DockerSandboxEnvironment,
+)
 from inspect_ai.util._sandbox.environment import SandboxUserUnsupportedError
 from inspect_ai.util._sandbox.identity import sandbox_file_user_params
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
@@ -102,9 +105,9 @@ class GitChannel(Channel):
                 raise ValueError(
                     f"git(): member {info.name!r} would not have a clone directory of its own. Give the member another name with member(..., name=...)."
                 )
-            if any(c in info.name for c in "<>\n"):
+            if any(c in info.name for c in "<>\n\0"):
                 raise ValueError(
-                    f"git(): member {info.name!r} has a name git cannot use in a commit identity (it holds '<', '>' or a line break). Give the member another name with member(..., name=...)."
+                    f"git(): member {info.name!r} has a name git cannot use in a commit identity (it holds '<', '>', a line break or a NUL). Give the member another name with member(..., name=...)."
                 )
             other = folded.setdefault(_folded(info.name), info.name)
             if other != info.name:
@@ -146,9 +149,11 @@ def git(path: str = "/workspace", branch: str = "main") -> Channel:
 
     Each push is a record on the swarm's bus (`g-1`, `g-2`, ...) that names its member, branch, commits and files; each fetch is a read of the pushes it brought. Pushes are refused once the swarm begins to stop.
 
-    Clones are at `/scratch/<member>/work` in a shared sandbox, at `<home>/work` under users isolation (where members also start in them), at `path` in a member's own sandbox, and at `scratch/<member>/work` in the `local` sandbox's sample directory. The host and every sandbox the channel uses need git 2.34 or later.
+    Clones are at `/scratch/<member>/work` in a shared sandbox, at `<home>/work` under users isolation (where members also start in them), at `path` in a member's own sandbox, and at `scratch/<member>/work` in the `local` sandbox's sample directory. A task with a base commit needs a shared sandbox: with a sandbox per member, the clone directory at `path` must have no `.git`. The host and every sandbox the channel uses need git 2.34 or later.
 
-    When the swarm starts, it raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps the clones, or that holds the sandbox's working directory (members start there without isolation); with a sandbox per member, a default sandbox that a member can reach, or a volume shared at `path`; and under users isolation, a default user that is not root, or anything at or below `path` that a member could write.
+    When the swarm starts, it raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps the clones, or that holds the sandbox's working directory (members start there without isolation); with a sandbox per member, a provider other than `local` and Docker, a default sandbox that a member can reach, or a volume shared at `path`; and under users isolation, a default user that is not root, or anything at or below `path` that a member could write.
+
+    A sandbox per member works only with the `local` and Docker providers. The channel finds a volume shared at `path` by its device and inode numbers, which a network volume shared across nodes (as on Kubernetes) does not keep the same on every node. A shared sandbox works with any provider.
 
     Args:
         path: A normalised directory in the sample's default sandbox: it seeds the shared repository and receives the team's result.
@@ -253,6 +258,18 @@ async def start_git(
             f"git channel: users isolation is set up in sandbox {isolation.sandbox!r}, and the channel needs it in the default sandbox {default_name!r}, which holds the path {channel.path!r}. Use users(sandbox='default')."
         )
     if own:
+        # the storage check compares device and inode numbers, which a network volume
+        # shared across nodes does not keep
+        for name in dict.fromkeys(
+            [default_name, *(p.sandbox for p in places.values())]
+        ):
+            env = environments[name]
+            if not _is_local(env) and not isinstance(
+                _provider(env), DockerSandboxEnvironment
+            ):
+                raise RuntimeError(
+                    f"git channel: with a sandbox per member, the channel works only with the local and docker sandboxes, and sandbox {name!r} is {type(_provider(env)).__name__}. The channel finds a volume shared at {channel.path!r} by its device and inode numbers, which a network volume shared across nodes does not keep. Give the members one shared sandbox."
+                )
         # path there must be the task's repository and never a member's clone
         for member, place in places.items():
             for name in (place.sandbox, *visible.get(member, ())):
@@ -310,10 +327,20 @@ async def start_git(
 
 # A shell function that sets $d to the nearest directory at or above $1 that exists, and
 # $s to the rest of $1 below it ('' when $1 is a directory).
+# A symbolic link that leads to no directory is refused: a clone made through it would
+# be made where it leads. A relative $1 is taken as ./$1, so that cd never reads a
+# leading '-' as an option or as the last directory.
 _NEAREST = r"""
 nearest() {
-  d=$1 s=
-  while [ ! -d "$d" ]; do s=/${d##*/}$s; d=$(dirname -- "$d"); done
+  case $1 in /*) d=$1 ;; *) d=./$1 ;; esac
+  s=
+  while [ ! -d "$d" ]; do
+    if [ -L "$d" ]; then
+      printf '%s is a symbolic link that leads to no directory\n' "$d" >&2
+      return 1
+    fi
+    s=/${d##*/}$s; d=$(dirname -- "$d")
+  done
 }
 """
 
@@ -325,7 +352,7 @@ _RESOLVE = (
 here=$(pwd -P) || exit 1
 printf '%s\0' "$here"
 for p; do
-  nearest "$p"
+  nearest "$p" || exit 1
   r=$(cd -P -- "$d" && pwd -P) || exit 1
   printf '%s%s\0' "${r%/}" "$s"
 done
@@ -396,7 +423,8 @@ async def _check_storage(
             continue
         result = await privileged_shell(
             env,
-            _NEAREST + 'nearest "$1" && stat -c "%d:%i" -- "$d" && printf "%s\\n" "$s"',
+            _NEAREST
+            + 'nearest "$1" && stat -L -c "%d:%i" -- "$d" && printf "%s\\n" "$s"',
             path,
             user=None,
         )
@@ -567,10 +595,8 @@ class GitState:
                 # a push that does not fast-forward is refused at admission, as one
                 # whose branch moved while it was checked
                 fast_forward = check.outcome == "update"
-                changes = (
-                    await push_changes(start.hub, check.old, check.new, _MAX_LISTED)
-                    if fast_forward
-                    else {}
+                changes = await push_changes(
+                    start.hub, check.old, check.new, _MAX_LISTED
                 )
                 try:
                     delivery = await self._bus.deliver(

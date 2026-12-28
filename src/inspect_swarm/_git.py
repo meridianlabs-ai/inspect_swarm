@@ -1244,6 +1244,7 @@ async def push_changes(
         entries = [(e.split(b" "), p) for e, p in entries if e.startswith(b":")]
         shown = entries[:limit]
         blobs = [e[3].decode() for e, _ in shown if e[4][:1] != b"D"]
+        # one line per blob: its size, or `<id> missing`
         sizes = (
             (
                 await _host_git(
@@ -1254,10 +1255,14 @@ async def push_changes(
                 )
             )
             .decode()
-            .split()
+            .splitlines()
             if blobs
             else []
         )
+        if len(sizes) != len(blobs) or not all(s.isdigit() for s in sizes):
+            raise ToolError(
+                f"git_push failed: the shared repository did not give the size of every file the push changes: {' '.join(sizes)}"
+            )
     except (_GitError, TimeoutError, OSError) as ex:
         raise ToolError(f"git_push failed: {type(ex).__name__}: {ex}") from ex
     values = [_text(v) for v in log.split(b"\0")]

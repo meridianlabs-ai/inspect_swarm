@@ -1000,6 +1000,7 @@ class SwarmRun:
                     # in the cancellation's place
                     failure = await self._write_result()
                     if failure is not None:
+                        failure.add_note("The swarm had ended on: a cancellation")
                         raise failure from None
                     raise
                 # the members have settled, however the run ended: the team's result
@@ -1009,13 +1010,15 @@ class SwarmRun:
                 failure = await self._write_result()
                 if failure is not None:
                     if error is not None and not _scorable(error):
-                        error.add_note(
+                        # on the error Inspect reports, a group's first leaf
+                        first_or_combined_limit(error).add_note(
                             f"When the swarm ended: {type(failure).__name__}: {failure}"
                         )
                     else:
-                        if error is not None:
+                        ended = error if error is not None else self._held
+                        if ended is not None:
                             failure.add_note(
-                                f"The swarm had ended on: {type(error).__name__}: {error}"
+                                f"The swarm had ended on: {type(ended).__name__}: {ended}"
                             )
                         error = failure
                 if error is None and self._isolation is not None:
