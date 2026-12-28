@@ -906,8 +906,8 @@ async def test_swarms_in_two_sandboxes_each_set_up_their_own(
     with environments(**stubs):
         async with sample():
             async with anyio.create_task_group() as tg:
-                for name, sandbox in (("a", "default"), ("b", "other")):
-                    tg.start_soon(run, _team(seen, name, sandbox), "task")
+                for name, sandbox_name in (("a", "default"), ("b", "other")):
+                    tg.start_soon(run, _team(seen, name, sandbox_name), "task")
     assert sorted(stubs["default"].users) == ["swarm-a-1", "swarm-a-2"]
     assert sorted(stubs["other"].users) == ["swarm-b-1", "swarm-b-2"]
 

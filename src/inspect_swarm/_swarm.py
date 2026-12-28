@@ -150,8 +150,7 @@ def swarm(
                 built={str(model) for model, logged in models if logged},
             )
         # a derived cost or token cap tests nothing: the sample-limit watch stops the
-        # swarm at the sample's limit, where the cap is set. After the solvers there is
-        # no live limit to watch, so there the derived cap tests itself.
+        # swarm at the sample's limit, where the cap is set
         cap_nodes: list[Limit] = []
         if caps.cost is not None:
             cap_nodes.append(
@@ -159,7 +158,7 @@ def swarm(
                     caps.cost,
                     owner=None,
                     role="cap",
-                    testing=resolved_budget.cost is not None or not caps.watched,
+                    testing=resolved_budget.cost is not None,
                 )
             )
         if caps.tokens is not None:
@@ -169,7 +168,7 @@ def swarm(
                     caps.token_type,
                     owner=None,
                     role="cap",
-                    testing=resolved_budget.tokens is not None or not caps.watched,
+                    testing=resolved_budget.tokens is not None,
                 )
             )
         shares = share_nodes(resolved_budget, caps, [info.name for info in roster])

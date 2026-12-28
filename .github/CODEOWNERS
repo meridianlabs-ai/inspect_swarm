@@ -2,5 +2,5 @@
 # (Release Please maintains them), so requiring code-owner review on them
 # gates release PRs to the owners below.
 
-/CHANGELOG.md                    @ransomr @jjallaire @dragonstyle
-/.release-please-manifest.json   @ransomr @jjallaire @dragonstyle
+/CHANGELOG.md                    @ransomr @dragonstyle
+/.release-please-manifest.json   @ransomr @dragonstyle
