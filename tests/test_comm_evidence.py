@@ -59,11 +59,17 @@ async def _members(swarm: Agent, tmp_path: Path) -> list[MemberMetrics]:
     assert log.samples is not None
     events = log.samples[0].events
     # the swarm writes its evidence only as these two types, each with format version 1
+    # except the ledger, at version 2
     assert not [
         e for e in events if isinstance(e, InfoEvent) and e.source == "inspect_swarm"
     ]
     evidence = [e for e in events if isinstance(e, CommunicationEvent | SwarmEvent)]
-    assert evidence and all(e.data["version"] == 1 for e in evidence)
+    assert evidence and all(
+        e.data["version"]
+        == (2 if isinstance(e, SwarmEvent) and e.kind == "ledger" else 1)
+        for e in evidence
+    )
+    assert any(isinstance(e, SwarmEvent) and e.kind == "ledger" for e in evidence)
     [metrics] = [
         e for e in evidence if isinstance(e, SwarmEvent) and e.kind == "metrics"
     ]

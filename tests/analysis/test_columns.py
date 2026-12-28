@@ -35,10 +35,9 @@ from tests.swarm_runtime import generator, scripted_model
 def _ledger(
     members: int = 2,
     complete: bool = True,
-    resumed: bool = False,
     cost_cap: float | None = None,
 ) -> dict[str, Any]:
-    meter = Meter(usage=ModelUsage(), cost=0.0, suspended_cost=0.0)
+    meter = Meter(usage=ModelUsage(), cost=0.0)
     ledger = SwarmLedger(
         budget=Budget(),
         caps={"cost": cost_cap, "tokens": None, "time": None},
@@ -62,13 +61,10 @@ def _ledger(
         sample_delta=ModelUsage(),
         unattributed=ModelUsage(),
         unpriced_models=[],
-        native_compaction_classes=[],
         overshoot={},
         stop_reason=None,
         ended_by=None,
         interrupted=False,
-        final_cancelled=False,
-        resumed=resumed,
         total_complete=complete,
         attribution_complete=complete,
     )
@@ -78,7 +74,7 @@ def _ledger(
 def _sample(
     id: int | str,
     usage: dict[str, ModelUsage],
-    ledger: dict[str, Any] | None = None,
+    ledger: Any = None,
     epoch: int = 1,
 ) -> EvalSample:
     return EvalSample(
@@ -126,13 +122,31 @@ def _caps(
     return {"cost": cost, "tokens": tokens, "time": time}
 
 
+def _v1_ledger(complete: bool) -> dict[str, Any]:
+    # a ledger written before version 2 dropped these fields
+    old = _ledger(complete=complete)
+    old.update(
+        version=1,
+        native_compaction_classes=[] if complete else ["NativeCompaction"],
+        final_cancelled=not complete,
+        resumed=False,
+        ended_by=None if complete else "operator",
+    )
+    for meter in (old["runtime"], old["final"], old["swarm"]):
+        meter["suspended_cost"] = 0.0
+    for line in old["members"]:
+        line["background_cancelled"] = 0 if complete else 1
+        line["meter"]["suspended_cost"] = 0.0
+    return old
+
+
 def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None:
     capped = _ledger(members=3)
     capped["caps"] = _caps(9.5, 1000.0, 60.0)
     # every model priced, so only the ledger's judgment makes the cost a lower bound
     incomplete = _ledger(complete=False)
     incomplete["calls"]["no_usage"] = 1
-    counted = _ledger(complete=False, resumed=True)
+    counted = _ledger(complete=False)
     counted["calls"].update(errored=3, no_usage=2, unpriced=4)
     counted["unpriced_models"] = ["swarm-model"]
     write_eval_log(
@@ -147,6 +161,8 @@ def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None
                 ),
                 _sample("incomplete", {"a": _priced(1.0)}, incomplete),
                 _sample("counted", {"a": _priced(1.0)}, counted),
+                # a complete version 1 ledger beside version 2 ones
+                _sample("v1", {"a": _priced(1.0)}, _v1_ledger(complete=True)),
                 # not a swarm, so nothing judged its spend
                 _sample("no-ledger", {"a": _priced(0.25)}),
             ]
@@ -156,7 +172,6 @@ def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None
     swarm: dict[str, Any] = dict(
         swarm_complete=True,
         swarm_members=2,
-        swarm_resumed=False,
         swarm_cost_cap=None,
         swarm_token_cap=None,
         swarm_time_cap=None,
@@ -185,17 +200,16 @@ def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None
         | dict(
             swarm_cost=1.0,
             swarm_complete=False,
-            swarm_resumed=True,
             swarm_errored=3,
             swarm_no_usage=2,
             swarm_unpriced=4,
             swarm_unpriced_models='["swarm-model"]',
         ),
+        "v1": swarm | dict(swarm_cost=1.0),
         "no-ledger": {name: None for name in _SWARM}
         | dict(
             swarm_cost=0.25,
             swarm_complete=False,
-            swarm_resumed=False,
             swarm_unpriced_models="[]",
         ),
     }
@@ -204,7 +218,7 @@ def test_swarm_columns_read_realized_cost_and_the_ledger(tmp_path: Path) -> None
 
 
 def test_swarm_columns_refuse_a_ledger_they_cannot_read(tmp_path: Path) -> None:
-    sample = _sample(1, {}, {**_ledger(), "version": 2})
+    sample = _sample(1, {}, {**_ledger(), "version": 3})
     write_eval_log(_log([sample]), str(tmp_path / "arm.eval"))
     with pytest.raises(
         ValueError, match="Sample 1 .*ledger this inspect_swarm cannot read"
@@ -229,7 +243,6 @@ def test_swarm_columns_read_the_ledger_a_swarm_writes(tmp_path: Path) -> None:
         swarm_cost=None,
         swarm_complete=True,
         swarm_members=2,
-        swarm_resumed=False,
         swarm_cost_cap=10.0,
         swarm_token_cap=None,
         swarm_time_cap=None,
@@ -264,8 +277,33 @@ def test_swarm_ledger_is_none_without_a_ledger() -> None:
     assert swarm_ledger(_sample(1, {})) is None
 
 
-def test_swarm_ledger_refuses_a_ledger_it_cannot_read() -> None:
-    sample = _sample(1, {}, {**_ledger(), "version": 2})
+def test_swarm_ledger_reads_a_version_1_ledger() -> None:
+    ledger = swarm_ledger(_sample(1, {}, _v1_ledger(complete=False)))
+    assert ledger is not None
+    assert (ledger.version, ledger.ended_by, ledger.total_complete) == (
+        1,
+        "operator",
+        False,
+    )
+    assert [m.name for m in ledger.members] == ["m0", "m1"]
+    # the fields version 2 dropped are not kept
+    dump = ledger.model_dump()
+    assert not {"native_compaction_classes", "resumed", "final_cancelled"} & set(dump)
+    assert not any("background_cancelled" in m for m in dump["members"])
+    assert "suspended_cost" not in dump["swarm"]
+
+
+@pytest.mark.parametrize("stored", ["version 3", "no version", "not a dictionary"])
+def test_swarm_ledger_refuses_a_ledger_it_cannot_read(stored: str) -> None:
+    data: Any = _ledger()
+    if stored == "version 3":
+        data = {**data, "version": 3}
+    elif stored == "no version":
+        # a ledger without its version is not read as the current one
+        data = {k: v for k, v in data.items() if k != "version"}
+    else:
+        data = 1
+    sample = _sample(1, {}, data)
     with pytest.raises(
         ValueError, match="Sample 1 .*ledger this inspect_swarm cannot read"
     ):

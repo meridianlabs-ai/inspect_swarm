@@ -7,7 +7,6 @@ from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -22,9 +21,6 @@ from inspect_ai.agent import Agent, AgentState, agent, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleLimitEvent, SwarmEvent, ToolEvent
 from inspect_ai.log import EvalSample
-from inspect_ai.log._samples import (
-    _sample_active,  # pyright: ignore[reportPrivateUsage]
-)
 from inspect_ai.log._transcript import Transcript, _transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -62,10 +58,6 @@ from inspect_ai.util import (
     turn_limit,
     working_limit,
 )
-from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
-from inspect_ai.util._checkpoint.checkpointer_impl import (
-    _CheckpointerSetup,  # pyright: ignore[reportPrivateUsage]
-)
 from inspect_ai.util._concurrency import init_concurrency
 from inspect_ai.util._limit import (
     UnmeteredCallError,
@@ -90,12 +82,9 @@ from inspect_swarm import (
     Controller,
     StopReason,
     SwarmControl,
-    answer_result,
-    leaderless,
     member,
     swarm,
     swarm_result,
-    synthesize,
 )
 from inspect_swarm._budget import (
     Budget,
@@ -113,7 +102,7 @@ from inspect_swarm._budget import (
     share_nodes,
 )
 from inspect_swarm._evidence import LEDGER_KEY
-from inspect_swarm._ledger import Calls, SwarmLedger, sample_resumed
+from inspect_swarm._ledger import Calls, SwarmLedger
 
 from .swarm_runtime import (
     Script,
@@ -872,14 +861,11 @@ def _single(node: Callable[[], Limit]) -> Callable[[], tuple[list[Limit], Limit]
     return build
 
 
-def _closed_lever(tree: str) -> Callable[[], tuple[list[Limit], Limit]]:
-    # `tree`: the tree whose node is expected to refuse the call
-    def build() -> tuple[list[Limit], Limit]:
-        lever = Lever(owner="a")
-        lever.close("verified answer")
-        return lever.nodes, lever.cost_node if tree == "cost" else lever.token_node
-
-    return build
+def _closed_lever() -> tuple[list[Limit], Limit]:
+    # the lever's cost node refuses the call
+    lever = Lever(owner="a")
+    lever.close("verified answer")
+    return lever.nodes, lever.cost_node
 
 
 def _record_and_check(tokens: int, cost: float | None = None) -> Callable[[], None]:
@@ -975,7 +961,7 @@ NODE_CASES = [
     ),
     _NodeCase(
         "closed lever",
-        _closed_lever("cost"),
+        _closed_lever,
         _pre_dispatch,
         "custom",
         "Stopped by the swarm: verified answer",
@@ -983,21 +969,20 @@ NODE_CASES = [
     ),
     _NodeCase(
         "closed lever while token metering is suspended",
-        _closed_lever("cost"),
+        _closed_lever,
         lambda: _suspended_pre_dispatch(suspend_token_limit),
         "custom",
         "Stopped by the swarm: verified answer",
         False,
     ),
-    _NodeCase(
-        "closed lever while cost metering is suspended",
-        _closed_lever("token"),
-        lambda: _suspended_pre_dispatch(suspend_cost_limit),
-        "custom",
-        "Stopped by the swarm: verified answer",
-        False,
-    ),
 ]
+
+
+def test_a_closed_lever_does_not_refuse_a_call_with_cost_metering_suspended() -> None:
+    # the lever's gate is in the cost tree only, which such a call skips
+    nodes, _ = _closed_lever()
+    with _entered(nodes):
+        _suspended_pre_dispatch(suspend_cost_limit)
 
 
 def _stop_with(nodes: list[Limit], stops: list[str]) -> None:
@@ -1081,7 +1066,6 @@ async def test_meters_count_each_call_once() -> None:
                 await unpriced.generate("x")
     for node in (meter.cost_node, cap, lever.cost_node):
         assert node.usage == pytest.approx(20.0)
-        assert node.suspended_cost == pytest.approx(10.0)
     for nodes in (meter, lever):
         assert nodes.token_node.unpriced_calls == 1
         assert nodes.token_node.model_usage.total_tokens == 3 * TOKENS_PER_CALL
@@ -1151,7 +1135,7 @@ def _api_model(api: type[MockLLM], script: Script, cost: float | None) -> Model:
     )
 
 
-def _native_compaction_model(cost: float) -> Model:
+def _native_compaction_model(cost: float, reported: bool = True) -> Model:
     class NativeCompaction(MockLLM):
         async def compact(
             self,
@@ -1160,6 +1144,8 @@ def _native_compaction_model(cost: float) -> Model:
             config: GenerateConfig,
             instructions: str | None = None,
         ) -> tuple[list[ChatMessage], ModelUsage | None]:
+            if not reported:
+                return input, ModelUsage()
             usage = ModelUsage(
                 output_tokens=TOKENS_PER_CALL, total_tokens=TOKENS_PER_CALL
             )
@@ -1168,7 +1154,7 @@ def _native_compaction_model(cost: float) -> Model:
     return _api_model(NativeCompaction, Script(), cost)
 
 
-def _no_usage_model(cost: float) -> Model:
+def _no_usage_model(cost: float, empty: bool = False) -> Model:
     class NoUsage(MockLLM):
         async def generate(
             self,
@@ -1177,7 +1163,10 @@ def _no_usage_model(cost: float) -> Model:
             tool_choice: ToolChoice,
             config: GenerateConfig,
         ) -> ModelOutput:
-            return ModelOutput.from_content("mockllm", "ok")
+            output = ModelOutput.from_content("mockllm", "ok")
+            if empty:
+                output.usage = ModelUsage()
+            return output
 
     return _api_model(NoUsage, Script(), cost)
 
@@ -1347,6 +1336,15 @@ def _written_ledger(transcript: Transcript) -> SwarmLedger:
     # the store entry is the same record
     assert event.member is None
     assert store().get(LEDGER_KEY) == event.data
+    # version 2 writes none of the fields it dropped, which the reader would ignore
+    data = event.data
+    assert data["version"] == 2
+    assert not {"native_compaction_classes", "resumed", "final_cancelled"} & set(data)
+    meters = [data["runtime"], data["final"], data["swarm"]]
+    for line in cast(list[dict[str, Any]], data["members"]):
+        assert "background_cancelled" not in line
+        meters.append(line["meter"])
+    assert not any("suspended_cost" in cast(dict[str, Any], m) for m in meters)
     return SwarmLedger.model_validate(event.data)
 
 
@@ -1418,12 +1416,7 @@ async def test_ledger_meters_sum_to_the_swarm_meter_and_reconcile() -> None:
     assert ledger.caps == {"cost": pytest.approx(100.0), "tokens": None, "time": None}
     assert ledger.sample_limits["cost"] == 100.0
     assert ledger.overshoot == {}
-    assert ledger.native_compaction_classes == []
-    assert (ledger.stop_reason, ledger.interrupted, ledger.resumed) == (
-        "all_done",
-        False,
-        False,
-    )
+    assert (ledger.stop_reason, ledger.interrupted) == ("all_done", False)
     assert ledger.total_complete and ledger.attribution_complete
 
 
@@ -2032,7 +2025,6 @@ async def test_ledger_charges_an_approval_call_to_its_member_and_leaves_its_toke
     ledger = await _ledger(swarm(_approving(scripted_model(cost=1.0)), channels=[]))
     [m] = ledger.members
     assert m.meter.cost == pytest.approx(2.0)
-    assert m.meter.suspended_cost == pytest.approx(1.0)
     assert m.meter.usage.total_tokens == TOKENS_PER_CALL
     assert ledger.unattributed.total_tokens == TOKENS_PER_CALL
     assert ledger.unattributed.total_cost == pytest.approx(0.0, abs=1e-9)
@@ -2054,7 +2046,6 @@ async def test_ledger_leaves_the_cost_of_a_call_with_cost_metering_suspended_una
     [m] = ledger.members
     # Inspect records the call's cost in no cost limit, so no swarm meter has it
     assert m.meter.cost == pytest.approx(1.0)
-    assert m.meter.suspended_cost == 0
     assert m.meter.usage.total_tokens == 2 * TOKENS_PER_CALL
     assert ledger.unattributed.total_tokens == 0
     assert ledger.unattributed.total_cost == pytest.approx(1.0)
@@ -2087,46 +2078,21 @@ async def test_ledger_attributes_native_compaction_to_the_member() -> None:
     assert m.meter.usage.total_tokens == 2 * TOKENS_PER_CALL
     assert m.meter.cost == pytest.approx(2.0)
     assert ledger.unattributed.total_tokens == 0
-    # a model the swarm used that can compact natively leaves the total a lower bound
-    assert any(c.endswith("NativeCompaction") for c in ledger.native_compaction_classes)
-    assert not ledger.total_complete
+    # completeness is judged from the call events, and the compaction's completed
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("where", ["controller", "final"])
-async def test_ledger_lists_a_native_compaction_model_the_runtime_or_final_step_used(
-    where: str,
-) -> None:
-    # the members use a model without native compaction; the native-capable model
-    # generates only in the controller or only in the final step's synthesize
-    native = _native_compaction_model(cost=1.0)
-    members = member(generator(scripted_model(cost=1.0), answer="7"), name="a")
-    if where == "controller":
-        agent_swarm = swarm(members, controller=_starting_all(native), channels=[])
-    else:
-        agent_swarm = swarm(
-            members,
-            controller=leaderless(stop="end", final=synthesize(model=native)),
-            channels=[],
-            result=answer_result(),
-        )
-    ledger = await _ledger(agent_swarm)
-    assert ledger.calls == Calls(calls=2)
-    assert any(c.endswith("NativeCompaction") for c in ledger.native_compaction_classes)
-    assert not ledger.total_complete
-
-
-@pytest.mark.anyio
-async def test_ledger_an_unused_native_compaction_class_leaves_total_complete() -> None:
-    # loaded, as importing a provider SDK loads its class, and used by the sample
-    # before the swarm, but not by the swarm
-    loaded = _native_compaction_model(cost=1.0)
-    ledger = await _ledger(
-        swarm(generator(scripted_model(cost=1.0)), channels=[]), before=[loaded]
-    )
-    assert ledger.calls == Calls(calls=1)
-    assert ledger.native_compaction_classes == []
-    assert ledger.total_complete
+async def test_ledger_a_compaction_with_an_empty_usage_report_clears_both_flags() -> (
+    None
+):
+    # Inspect prices an empty report at $0 when no cost limit is active
+    model = _native_compaction_model(cost=1.0, reported=False)
+    ledger = await _ledger(swarm(_compacting(model), channels=[]))
+    [m] = ledger.members
+    assert m.calls == Calls(calls=2, no_usage=1)
+    assert ledger.calls == Calls(calls=2, no_usage=1)
+    assert not ledger.total_complete and not ledger.attribution_complete
 
 
 @pytest.mark.anyio
@@ -2150,12 +2116,13 @@ async def test_ledger_an_unpriced_call_clears_total_complete() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
 @pytest.mark.parametrize("caller", ["member", "controller"])
 async def test_ledger_a_response_without_usage_clears_total_complete(
-    caller: str,
+    caller: str, empty: bool
 ) -> None:
     gc.collect()
-    model = _no_usage_model(cost=1.0)
+    model = _no_usage_model(cost=1.0, empty=empty)
     priced = scripted_model(cost=1.0)
     if caller == "member":
         agent_swarm = swarm(generator(model), channels=[])
@@ -2317,6 +2284,36 @@ async def test_ledger_counts_a_hard_stopped_call_as_errored() -> None:
     assert not ledger.total_complete
 
 
+@agent
+def _pending_call() -> Agent:
+    # publishes a model event as a bridge sink does when a call starts, and never
+    # updates it, as when the call's update comes after the swarm has ended
+    async def execute(state: AgentState) -> AgentState:
+        transcript()._event(  # pyright: ignore[reportPrivateUsage]
+            ModelEvent(
+                model="mockllm/model",
+                input=[],
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+                output=ModelOutput(),
+                pending=True,
+            )
+        )
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+async def test_ledger_counts_a_call_still_pending_at_the_end_as_errored() -> None:
+    ledger = await _ledger(swarm(_pending_call(), channels=[]))
+    [m] = ledger.members
+    assert m.calls == Calls(errored=1)
+    assert ledger.calls == Calls(errored=1)
+    assert not ledger.total_complete
+
+
 @pytest.mark.anyio
 async def test_ledger_records_the_cap_overshoot() -> None:
     gc.collect()
@@ -2361,7 +2358,8 @@ async def test_ledger_is_written_when_a_member_crashes() -> None:
     [m] = ledger.members
     assert m.status == "errored"
     assert ledger.interrupted
-    assert not ledger.total_complete
+    # judged from the call events alone: the crash left no call incomplete
+    assert ledger.total_complete
 
 
 @pytest.mark.anyio
@@ -2391,25 +2389,3 @@ async def test_pinned_a_priced_model_event_carries_its_cost(
     [event] = [e for e in fresh_transcript.events if isinstance(e, ModelEvent)]
     assert event.output.usage is not None
     assert event.output.usage.total_cost == pytest.approx(2.0)
-
-
-@pytest.mark.parametrize(
-    "attempt,expected",
-    [(None, False), ("initial", False), ("resume", True)],
-)
-def test_pinned_sample_resumed_reads_the_checkpointer_setup(
-    attempt: Literal["initial", "resume"] | None, expected: bool
-) -> None:
-    setup = _CheckpointerSetup(
-        config=cast(Any, None),
-        log_location="",
-        sample_id=1,
-        epoch=1,
-        resume_checkpoint=None if attempt is None else ResumeCheckpoint(attempt),
-    )
-    token = _sample_active.set(cast(Any, SimpleNamespace(checkpointer=setup)))
-    try:
-        assert sample_resumed() is expected
-    finally:
-        _sample_active.reset(token)
-    assert sample_resumed() is False

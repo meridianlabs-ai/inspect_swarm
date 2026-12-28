@@ -64,12 +64,12 @@ async def test_the_owner_runs_background_work_and_cancels_what_is_left() -> None
         # includes the task started while waiting
         await owner.wait()
         assert finished == ["a", "b"]
-        assert (owner.started, owner.running, owner.cancelled) == (3, 0, 0)
+        assert (owner.started, owner.running) == (3, 0)
         background(forever)
         await anyio.sleep(0.01)
     # its finally ran before the block was left
     assert cleaned == [True]
-    assert (owner.started, owner.running, owner.cancelled) == (4, 0, 1)
+    assert (owner.started, owner.running) == (4, 0)
     assert background_target.get() is None
     with pytest.raises(RuntimeError, match="background work has ended"):
         owner.start_soon(short, "c")
@@ -118,7 +118,7 @@ async def test_a_limit_from_a_contained_node_ends_only_its_task(
                 block_done = True
     assert sibling_done.is_set() is not raised
     assert block_done is not raised
-    assert owner.cancelled == (1 if raised else 0)
+    assert owner.running == 0
     assert [error.source for error in held] == ([node] if source == "sample" else [])
 
 
@@ -239,7 +239,7 @@ async def _by_enclosing_scope(owner: MemberBackground) -> None:
                 # the task finishes its cancellation before the owner's exit runs
                 with anyio.CancelScope(shield=True):
                     await anyio.sleep(0.01)
-                assert (owner.running, owner.cancelled) == (0, 1)
+                assert owner.running == 0
         reached_after = True
     # the owner re-raises the cancellation rather than absorbing it
     assert scope.cancelled_caught
@@ -255,20 +255,20 @@ async def _by_nothing(owner: MemberBackground) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "scenario,cancelled",
+    "scenario",
     [
-        pytest.param(_by_exit, 1, id="owner-exit"),
-        pytest.param(_by_foreign_error, 1, id="foreign-error"),
-        pytest.param(_by_block_error, 1, id="block-error"),
-        pytest.param(_by_enclosing_scope, 1, id="enclosing-scope"),
-        pytest.param(_by_nothing, 0, id="returned-or-absorbed"),
+        pytest.param(_by_exit, id="owner-exit"),
+        pytest.param(_by_foreign_error, id="foreign-error"),
+        pytest.param(_by_block_error, id="block-error"),
+        pytest.param(_by_enclosing_scope, id="enclosing-scope"),
+        pytest.param(_by_nothing, id="returned-or-absorbed"),
     ],
 )
-async def test_each_way_the_block_ends_cancels_and_counts_its_tasks(
-    scenario: Callable[[MemberBackground], Awaitable[None]], cancelled: int
+async def test_each_way_the_block_ends_cancels_its_tasks(
+    scenario: Callable[[MemberBackground], Awaitable[None]],
 ) -> None:
     owner = MemberBackground(_member(), contain=[])
     await scenario(owner)
+    # a task that sleeps forever ends only when it is cancelled
     assert owner.running == 0
-    assert owner.cancelled == cancelled
     assert background_target.get() is None
