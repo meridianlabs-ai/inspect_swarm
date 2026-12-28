@@ -995,7 +995,8 @@ async def test_members_with_their_own_sandboxes_clone_path_there(
                 )
             )
         assert (root(env) / "task" / "b").read_text() == "b\n"
-        assert only(swarm_events(transcript, "git_seed"))["clones"] == {"alice": "task"}
+        seed = only(swarm_events(transcript, "git_seed"))
+        assert (seed["base"], seed["clones"]) == (None, {"alice": "task"})
     finally:
         own.directory.cleanup()
 
