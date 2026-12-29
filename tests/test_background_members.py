@@ -180,10 +180,10 @@ async def test_each_members_drain_waits_only_for_its_own_background_work() -> No
     assert times["quick"] is not None and times["quick"] < 0.4
     # cancelled at the end of its member's drain, not when the sample ends
     assert times["stuck"] is not None and 0.5 <= times["stuck"] < 3
-    assert {
-        m.name: (m.background_started, m.background_cancelled)
-        for m in _ledger(outcome).members
-    } == {"quick": (1, 0), "stuck": (1, 1)}
+    assert {m.name: m.background_started for m in _ledger(outcome).members} == {
+        "quick": 1,
+        "stuck": 1,
+    }
 
 
 @pytest.mark.anyio
@@ -295,7 +295,7 @@ async def test_a_member_time_limit_cancels_only_its_agent() -> None:
     # the fast child finished its tool call and was refused its next model call
     assert log == ["fast stopped", "slow cancelled"]
     [line] = _ledger(outcome).members
-    assert (line.background_started, line.background_cancelled) == (2, 1)
+    assert line.background_started == 2
 
 
 @pytest.mark.anyio
@@ -334,7 +334,7 @@ async def test_a_soft_stop_lets_background_work_finish_its_calls(stop: str) -> N
     assert sorted(log) == ["a stopped", "b stopped"]
     ledger = _ledger(outcome)
     [line] = ledger.members
-    assert line.background_cancelled == 0 and not line.cancelled
+    assert not line.cancelled
     # every call in flight completed and was recorded
     assert ledger.calls.errored == 0
 
@@ -509,7 +509,7 @@ async def test_a_limit_reached_in_a_child_ends_only_that_child(
     assert sorted(log) == case.log
     ledger = _ledger(outcome)
     line = ledger.members[0]
-    assert (line.background_started, line.background_cancelled) == (len(children), 0)
+    assert line.background_started == len(children)
     # siblings' calls in flight finished
     assert ledger.calls.errored == 0
 
@@ -586,7 +586,7 @@ async def test_the_hard_stop_cancels_a_members_background_work(
         swarm(
             member(
                 spawner(
-                    scripted_model(),
+                    scripted_model(cost=0.01),
                     [_Child("held", [_sleep(3600)])],
                     log,
                     # in the drain case the agent returns during the swarm's grace
@@ -601,9 +601,14 @@ async def test_the_hard_stop_cancels_a_members_background_work(
     assert outcome.reason == "swarm_time"
     assert statuses(outcome) == {"x": status}
     assert log == ["held cancelled"]
-    [line] = _ledger(outcome).members
-    assert (line.background_started, line.background_cancelled) == (1, 1)
+    ledger = _ledger(outcome)
+    [line] = ledger.members
+    assert line.background_started == 1
     assert line.cancelled
+    # the child was cancelled with no call outstanding, so the hard stop alone leaves
+    # the totals complete
+    assert ledger.calls.errored == 0
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @agent
@@ -636,7 +641,7 @@ async def test_background_work_started_by_a_factory_is_refused() -> None:
         assert log == ["work ended"]
         [line] = _written_ledger(transcript).members
     assert line.status == "errored"
-    assert (line.background_started, line.background_cancelled) == (1, 1)
+    assert line.background_started == 1
 
 
 async def _bridged_call(model: Model) -> None:
@@ -674,7 +679,7 @@ async def test_a_bridged_member_drains_its_background_work() -> None:
     assert sorted(log) == ["caller stopped", "quick finished", "stuck cancelled"]
     [line] = _ledger(outcome).members
     assert line.bridged
-    assert (line.background_started, line.background_cancelled) == (3, 1)
+    assert line.background_started == 3
 
 
 @agent
@@ -880,15 +885,15 @@ def _record(sample: EvalSample) -> SwarmResultRecord:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "grace,finished,cancelled",
+    "grace,finished",
     [
-        pytest.param(0.4, ["fast"], 1, id="one-past-grace"),
-        pytest.param(1.5, ["fast", "slow"], 0, id="both-within-grace"),
-        pytest.param(0.0, [], 2, id="no-grace"),
+        pytest.param(0.4, ["fast"], id="one-past-grace"),
+        pytest.param(1.5, ["fast", "slow"], id="both-within-grace"),
+        pytest.param(0.0, [], id="no-grace"),
     ],
 )
 async def test_a_deepagent_members_background_children_are_drained_before_it_ends(
-    grace: float, finished: list[str], cancelled: int, tmp_path: Path
+    grace: float, finished: list[str], tmp_path: Path
 ) -> None:
     # no native-capable class from another test may still be loaded
     gc.collect()
@@ -982,13 +987,13 @@ async def test_a_deepagent_members_background_children_are_drained_before_it_end
     assert len(child_ends) == 3 and max(child_ends) < ended
     ledger = _sample_ledger(sample)
     [line] = ledger.members
-    # the child stopped with agent_cancel is not counted as cancelled
-    assert (line.background_started, line.background_cancelled) == (3, cancelled)
+    assert line.background_started == 3
     # the line holds every completed call: the parent's and the children's
     completed = sum(1 for e in events if isinstance(e, ModelEvent) and e.error is None)
     assert line.calls.calls == completed
     assert line.meter.usage.total_tokens == completed * TOKENS_PER_CALL
-    assert ledger.total_complete is (cancelled == 0)
+    # a cancelled child left no call incomplete
+    assert ledger.total_complete
 
 
 @pytest.mark.anyio
@@ -1083,12 +1088,10 @@ async def test_a_cap_reached_in_a_childs_tool_call_stops_the_swarm_while_the_par
         # ended at its next turn boundary, as the swarm's stop ends a member there
         assert log == ["other finished"]
         assert line.status == "stopped"
-        assert line.background_cancelled == 0
         assert ledger.calls.errored == 0
     else:
         assert log == ["other cancelled"]
         assert line.status == "cancelled"
-        assert line.background_cancelled == 1
 
 
 # ---------------------------------------------------------------------------

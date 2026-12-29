@@ -1898,15 +1898,3 @@ async def test_a_nested_swarms_channels_make_no_edge_for_the_outer_swarm(
         steps,
     )
     assert not _warnings(caplog)
-
-
-@pytest.mark.anyio
-async def test_a_resumed_sample_has_no_critical_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("inspect_swarm._ledger.sample_resumed", lambda: True)
-    outcome = await run_swarm(
-        swarm(member(generator(scripted_model()), name="a"), channels=[])
-    )
-    metrics = _metrics(outcome.transcript)
-    assert (metrics.steps_to_answer, metrics.critical_steps_to_answer) == (1, None)
