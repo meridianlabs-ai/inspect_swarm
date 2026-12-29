@@ -1,6 +1,6 @@
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -8,13 +8,9 @@ from typing import Literal
 
 import anyio
 import anyio.lowlevel
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import is_registry_object, registry_info
 from inspect_ai.agent import Agent, AgentChannel
-from inspect_ai.model import Model, ModelUsage
-from inspect_ai.model._model_info import (
-    _get_model_info_direct,  # pyright: ignore[reportPrivateUsage]
-)
+from inspect_ai.model import ModelUsage
 from inspect_ai.util import Limit, LimitExceededError, SampleLimits, sample_limits
 from inspect_ai.util._limit import (
     _CostLimit,  # pyright: ignore[reportPrivateUsage]
@@ -351,30 +347,6 @@ def _token_shares(cap: int, fractions: Sequence[Fraction]) -> list[int]:
             f"The swarm's token cap of {cap:,} is too small to split between its {len(fractions)} members: a member's share would be zero tokens. Raise the token cap, or use split='pool'."
         )
     return shares
-
-
-def check_cost_data(
-    models: Sequence[str | Model], *, built: Set[str] = frozenset()
-) -> None:
-    # run at swarm start when a swarm cost cap or a sample cost limit applies, as Inspect does for the task's models.
-    # The lookup is the one metering uses at generation time, cached by the model's
-    # string, so the check and the price charged agree. Two configurations that share
-    # a model string share that cached price, as they do under Inspect's cost_limit.
-    # `built` names the models of built members, known only by their logged name.
-    missing = list(
-        dict.fromkeys(
-            str(model)
-            for model in models
-            if (info := _get_model_info_direct(model)) is None or info.cost is None
-        )
-    )
-    if missing:
-        remedy = "Use set_model_cost() or --model-cost-config to configure pricing."
-        if any(name in built for name in missing):
-            remedy += " A built member's model is looked up by its name alone; to look it up as configured, use the member's factory form, member(factory, args={'model': ...})."
-        raise PrerequisiteError(
-            f"A swarm cost cap or a sample cost limit requires cost data for every member's model. Missing cost data for: {', '.join(missing)}. {remedy}"
-        )
 
 
 def is_bridged(agent: Agent, bridged: bool | None) -> bool:
