@@ -136,7 +136,7 @@ class GitChannel(Channel):
             f"Your own copy of the team's git repository is {clone}. Work there with the git command line: commit, branch, merge and rebase as usual. {start}"
             "Its remote, origin, is reached only with the git_fetch and git_push tools; git fetch, git pull and git push from the command line fail. "
             "Nothing moves between members until one pushes and another fetches, so call git_fetch before you start and often after. "
-            "A push must fast-forward the shared branch: when one is refused, call git_fetch, merge or rebase onto origin/<branch>, resolve any conflicts, commit and push again. "
+            "A push must fast-forward the shared branch. If the branch moved, call git_fetch, merge or rebase onto origin/<branch>, resolve any conflicts, commit and push again. If the branch name is refused, rename the branch and push again. "
             "Pushes are accepted only while the swarm runs and are refused once it begins to stop, so push finished work as you go rather than at the end. "
             f"The team's result is the branch {self.branch} on the shared repository when the swarm ends; other branches can share work in progress. "
             "Shared branch names use only a-z, 0-9, '.', '_', '-' and '/'. "
@@ -150,20 +150,20 @@ def git(path: str = "/workspace", branch: str = "main") -> Channel:
 
     Each member works in a git clone of its own with the git command line, and shares work through one shared repository that the swarm keeps outside every sandbox. Members get two tools: `git_fetch` brings every shared branch into the clone as `origin/<branch>`, and `git_push` sends one branch to the shared branch of the same name. A push must fast-forward the shared branch; when another member pushed first, it is refused, and the member fetches, merges or rebases, resolves conflicts and pushes again. The swarm never merges. After setup, `git_fetch` updates the clone's `origin/*` refs and object store. It leaves the working tree, index and local branches alone.
 
-    The shared repository starts from `path` in the sample's default sandbox. When `path` is a git repository with a commit checked out, that commit and its history are kept, and members' clones read the task's history. When every member has ended, the files where the tip of `branch` differs from that start are written into `path`, and everything else there, its `.git` included, is left as it was.
+    The shared repository starts from `path` in the sample's default sandbox. When `path` is a git repository with a commit checked out, that commit and its history are kept, and members' clones read the task's history. When every member has ended, the swarm writes the changes from the starting tree to the tip of `branch` into `path`. A file can replace a whole directory, including ignored and untracked contents. A file in the way of a new directory is removed. Other files and the task's `.git` stay as they were.
 
     Each push is a record on the swarm's bus (`g-1`, `g-2`, ...) that names its member, branch, commits and files; each fetch is a read of the pushes it brought. Pushes are refused once the swarm begins to stop, or once it learns that a member failed. While a failing member's error is still unwinding, before the swarm learns of it, another member's push can still change the result.
 
     Clones are at `/scratch/<member>/work` in a shared sandbox, at `<home>/work` under users isolation (where members also start in them), at `path` in a member's own sandbox, and at `scratch/<member>/work` in the `local` sandbox's sample directory. A task with a base commit needs a shared sandbox: with a sandbox per member, the clone directory at `path` must have no `.git`. The host and every sandbox the channel uses need git 2.34 or later.
 
-    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, anything at or below `path` that a member could write, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). The comparison cannot see a subdirectory of one of these directories mounted inside another, so a task must not mount one that way. Under users isolation, `swarm()` raises `ValueError` if the configured path overlaps a read-write share or the directory that holds the members' homes. A visible overlap through a mount or link raises `RuntimeError` at startup.
+    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). The comparison cannot see a subdirectory of one of these directories mounted inside another, so a task must not mount one that way. Under users isolation, `swarm()` raises `ValueError` if the configured path overlaps a read-write share or the directory that holds the members' homes. A visible overlap through a mount or link raises `RuntimeError` at startup. Under users isolation, the swarm shares `path` read-only with all members. The read-only share rules in `users()` apply, including the checks for readability and nested mounts.
 
     A refused start fails the sample. It can leave changes in the sample's own sandboxes, such as those empty directories or users isolation's setup, which Inspect discards with the sample. It leaves nothing on the host outside the sample's directory.
 
     A sandbox per member works only with the `local` and Docker providers. Device and inode numbers find a volume shared at `path`, and a network volume shared across nodes (as on Kubernetes) does not keep them the same on every node. A shared sandbox works with any provider.
 
     Args:
-        path: A normalised directory in the sample's default sandbox: it seeds the shared repository and receives the team's result.
+        path: A normalised directory in the sample's default sandbox: it seeds the shared repository and receives the team's result. Under users isolation, `path` must be a valid share path. It can match an existing read-only share exactly but cannot otherwise overlap a share.
         branch: The shared branch whose tip is the team's result, and the branch each clone starts on. Use only `a-z`, `0-9`, `.`, `_`, `-` and `/`.
 
     Returns:
@@ -658,6 +658,8 @@ class GitState:
                 )
                 name = check.branch
                 if check.outcome == "up_to_date":
+                    # sent nowhere, so the bus's check of the sender does not see it
+                    self._refuse_ended(member)
                     return f"{name} is up to date: the shared {name} is already at {_short(check.new)}."
                 # a push that does not fast-forward is refused at admission, as one
                 # whose branch moved while it was checked

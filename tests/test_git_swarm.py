@@ -61,6 +61,7 @@ from inspect_ai.util._store import store
 import inspect_swarm._channel.git as git_module
 import inspect_swarm._git as git_module_git
 import inspect_swarm._isolation as isolation_module
+import inspect_swarm._swarm as swarm_module
 from inspect_swarm import (
     Budget,
     Share,
@@ -79,7 +80,7 @@ from inspect_swarm import (
 )
 from inspect_swarm._bus._bus import current_bus
 from inspect_swarm._evidence import LEDGER_KEY
-from inspect_swarm._isolation import IsolationSetup, MemberIdentity
+from inspect_swarm._isolation import IsolationSetup, MemberIdentity, UserIsolation
 from inspect_swarm._ledger import SwarmLedger
 from inspect_swarm._record import SwarmResultRecord, _transcript_result
 from inspect_swarm._registry import resolve
@@ -271,6 +272,14 @@ def test_the_preamble_says_where_commands_start_and_names_the_tools() -> None:
         assert start in text
         assert "git_fetch" in text and "git_push" in text
         assert "the branch team on the shared repository" in text
+        # a moved branch is integrated, a refused name renamed
+        assert (
+            "If the branch moved, call git_fetch, merge or rebase onto origin/<branch>"
+            in text
+        )
+        assert (
+            "If the branch name is refused, rename the branch and push again." in text
+        )
 
 
 @agent
@@ -287,6 +296,48 @@ def test_swarm_takes_the_channel_beside_messages_and_an_unverified_artifact() ->
         channels=[git(), messages()],
         result=artifact_result(),
     )
+
+
+# Under users isolation, path is shared read-only once, whether or not the task lists
+# it, and the task's own isolation value is left as it was
+@pytest.mark.parametrize("listed", [False, True])
+async def test_under_users_isolation_path_is_one_read_only_share(
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, listed: bool
+) -> None:
+    given = users(
+        home="/home/{member}",
+        shared=[Share(path="/task", access="ro")] if listed else [],
+    )
+    before = given.model_dump()
+    seen: list[UserIsolation] = []
+    preambles: list[str] = []
+    told = swarm_module.isolation_preamble
+
+    def telling(isolation: UserIsolation, name: str) -> str:
+        preambles.append(told(isolation, name))
+        return preambles[-1]
+
+    async def setup(isolation: UserIsolation, names: list[str]) -> Any:
+        seen.append(isolation)
+        raise RuntimeError("setup reached")
+
+    monkeypatch.setattr(swarm_module, "isolation_preamble", telling)
+    monkeypatch.setattr(swarm_module, "setup_isolation", setup)
+    async with sandboxes({"default": env}), sample():
+        with pytest.raises(RuntimeError, match="setup reached"):
+            await _run(
+                swarm(
+                    [member(waiting(), name="alice")],
+                    channels=[git(path="/task")],
+                    isolation=given,
+                )
+            )
+    [isolation] = seen
+    assert isolation.shared == (Share(path="/task", access="ro"),)
+    [text] = preambles
+    assert text.count("/task") == 1
+    assert "Shared with all members: /task (read only)." in text
+    assert given.model_dump() == before
 
 
 @pytest.mark.parametrize(
@@ -328,6 +379,26 @@ def test_swarm_takes_the_channel_beside_messages_and_an_unverified_artifact() ->
                 "overlaps the members' homes' parent '/scratch'",
             )
             for path in ["/scratch", "/scratch/task", "/"]
+        ),
+        # path is a read-only share, under isolation's rules for shares
+        (
+            {"channels": [git(path="/tmp/task")], "isolation": users(shared=[])},
+            "the share '/tmp/task' overlaps '/tmp'",
+        ),
+        (
+            {"channels": [git(path="/ta\tsk")], "isolation": users(shared=[])},
+            "shared must be an absolute, normalised path",
+        ),
+        (
+            {"channels": [git(path="/ta\\sk")], "isolation": users(shared=[])},
+            "shared must be an absolute, normalised path",
+        ),
+        (
+            {
+                "channels": [git(path="/data/task")],
+                "isolation": users(shared=[Share(path="/data", access="ro")]),
+            },
+            "the shares '/data' and '/data/task' overlap",
         ),
         ({"names": [".."]}, "would not have a clone directory of its own"),
         ({"names": ["."]}, "would not have a clone directory of its own"),
@@ -755,7 +826,7 @@ async def test_a_push_is_refused_once_the_swarm_is_stopping(
 # A task that kept an ended member's context, so its calls are the member's
 @pytest.mark.parametrize(
     ("call", "when"),
-    [("fetch", "after"), ("push", "after"), ("fetch", "during")],
+    [("fetch", "after"), ("push", "after"), ("fetch", "during"), ("push", "during")],
 )
 async def test_a_call_for_a_member_that_has_ended_is_refused(
     env: LocalSandboxEnvironment,
@@ -767,9 +838,11 @@ async def test_a_call_for_a_member_that_has_ended_is_refused(
     kept: list[tuple[contextvars.Context, Seen]] = []
     fetching = anyio.Event()
     said: list[str] = []
-    transfer = git_module.fetch
+    # the fetch's transfer, or the check of a push that changes nothing
+    step = "fetch" if call == "fetch" else "receive_push"
+    transfer = getattr(git_module, step)
 
-    # a fetch whose transfer ends after alice has
+    # a transfer or check that ends after alice has
     async def held(*args: Any, **kwargs: Any) -> Any:
         fetching.set()
         bus = current_bus.get()
@@ -779,17 +852,22 @@ async def test_a_call_for_a_member_that_has_ended_is_refused(
         return await transfer(*args, **kwargs)
 
     if when == "during":
-        monkeypatch.setattr(git_module, "fetch", held)
+        monkeypatch.setattr(git_module, step, held)
+
+    # alice's late push changes nothing: the shared main is already at her tip
+    no_op = (call, when) == ("push", "during")
 
     async def alice(me: Seen) -> None:
-        commit(clone_dir(env, "alice"), {"a2": "a2\n"})
+        if not no_op:
+            commit(clone_dir(env, "alice"), {"a2": "a2\n"})
         kept.append((contextvars.copy_context(), me))
         if when == "during":
             await fetching.wait()
 
     async def bob(me: Seen) -> None:
-        commit(clone_dir(env, "bob"), {"c": "c\n"})
-        await me.push()
+        if not no_op:
+            commit(clone_dir(env, "bob"), {"c": "c\n"})
+            await me.push()
         bus = current_bus.get()
         assert bus is not None
         while not kept or (when == "after" and bus.running("alice")):
@@ -811,7 +889,9 @@ async def test_a_call_for_a_member_that_has_ended_is_refused(
 
     assert said == ["alice has ended."]
     assert [e.agent for e in git_events(outcome.transcript, "read")] == []
-    assert [e.agent for e in git_events(outcome.transcript, "delivered")] == ["bob"]
+    assert [e.agent for e in git_events(outcome.transcript, "delivered")] == (
+        [] if no_op else ["bob"]
+    )
 
 
 @pytest.mark.parametrize("when", ["after", "during"])
@@ -1403,7 +1483,8 @@ async def test_a_startup_check_that_stalls_is_bounded_and_leaves_no_hub(
     shell = git_module.privileged_shell
 
     async def stalling(*args: Any, **kwargs: Any) -> Any:
-        if stalls in args[1] and kwargs.get("timeout") is not None:
+        # the Git command deadline, which a shorter one would not reach
+        if stalls in args[1] and kwargs.get("timeout") == git_module._SANDBOX_TIMEOUT:  # pyright: ignore[reportPrivateUsage]
             raise TimeoutError()
         return await shell(*args, **kwargs)
 
@@ -1418,17 +1499,20 @@ async def test_a_startup_check_that_stalls_is_bounded_and_leaves_no_hub(
     ] == []
 
 
-async def test_the_isolated_path_scan_is_bounded(
-    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionError])
+async def test_the_isolated_path_scan_is_bounded_and_names_the_path(
+    env: LocalSandboxEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
 ) -> None:
-    async def stalling(*args: Any, **kwargs: Any) -> Any:
+    async def failing(*args: Any, **kwargs: Any) -> Any:
         assert kwargs["timeout"] == 300
-        raise TimeoutError()
+        raise error("no answer")
 
-    monkeypatch.setattr(isolation_module, "privileged_shell", stalling)
+    monkeypatch.setattr(isolation_module, "privileged_shell", failing)
     with pytest.raises(
         RuntimeError,
-        match="'task' in the default sandbox did not finish within 300 seconds",
+        match=f"could not check 'task' in the default sandbox: {error.__name__}: no answer",
     ):
         await isolation_module.check_git_path(env, "task", 300)
 
@@ -1833,7 +1917,7 @@ _SAW: dict[str, dict[str, str]] = {}
 
 @agent
 def committer(saw: str) -> Agent:
-    """Commit a file in its clone, from where its commands start, and push it."""
+    """Read the task, try to write in it, then commit a file in its clone, from where its commands start, and push it."""
 
     async def execute(state: AgentState) -> AgentState:
         tools = {ToolDef(t).name: t for t in await swarm_tools().tools()}
@@ -1841,19 +1925,27 @@ def committer(saw: str) -> Agent:
             [
                 "sh",
                 "-c",
-                'pwd && echo "$HOME" && echo b > b && git add b && git commit -qm B',
+                'pwd && echo "$HOME" && cat /task/a'
+                " && { touch /task/x 2>/dev/null && echo wrote || echo refused; }"
+                " && echo b > b && git add b && git commit -qm B",
             ]
         )
         assert result.success, result.stderr
-        pwd, home = result.stdout.split()
+        pwd, home, read, write = result.stdout.split()
         _SAW[saw] = {
             "pwd": pwd,
             "home": home,
+            "read": read,
+            "write": write,
             "push": str(await tools["git_push"]()),
         }
         return state
 
     return execute
+
+
+# the isolation of an isolated sample, by id, when not users()'s default
+_ISOLATION = {"explicit": users(shared=[Share(path="/task", access="ro")])}
 
 
 # with `user`, the swarm runs in a task's identity scope for that user, which starts
@@ -1873,7 +1965,9 @@ def _git_swarm(isolated: bool, user: str | None = None) -> Solver:
                     member(committer(str(state.sample_id)), name="alice"),
                     controller=leaderless(stop="end"),
                     channels=[git(path="/task")],
-                    isolation="users" if isolated else None,
+                    isolation=_ISOLATION.get(str(state.sample_id), "users")
+                    if isolated
+                    else None,
                 ),
                 "task",
             )
@@ -1923,32 +2017,45 @@ def test_under_users_isolation_members_start_in_their_clones_and_root_writes_pat
         tmp_path,
         {
             "ok": _TASK,
+            # path listed as a read-only share by the task too
+            "explicit": _TASK,
+            # a file the image's build user owns, which members can read and not write
+            "built": f"{_TASK} && chown 1000:1000 /task/a",
             "writable": f"{_TASK} && chmod o+w /task/a",
+            "private": f"{_TASK} && chmod 600 /task/a",
             # an object of the task's history that members cannot read
             "unreadable": f"{_TASK} && chmod 600 $(find /task/.git/objects -type f | head -n 1)",
-            # history kept in another store, which the check cannot see
+            # history kept in another store, which the share's checks cannot see
             "alternates": f"{_TASK} && echo /elsewhere > /task/.git/objects/info/alternates",
             "linked": f"{_TASK} && mkdir -p /elsewhere && mv /task/.git/objects/pack /elsewhere/ && ln -s /elsewhere/pack /task/.git/objects/pack",
         },
         isolated=True,
     )
-    ok = samples["ok"]
-    assert ok.error is None, ok.error.message
-    # the member starts in its clone, inside its home
-    assert (ok.metadata["pwd"], ok.metadata["home"]) == (
-        "/scratch/alice/work",
-        "/scratch/alice",
-    )
-    assert ok.metadata["push"].startswith("Pushed main as g-1: ")
-    assert ok.metadata["written"] == ["b", "root", "??", "b"]
-    writable = samples["writable"].error
-    assert writable is not None
-    assert "/task/a is mode 646" in writable.message
+    for name in ["ok", "explicit", "built"]:
+        ok = samples[name]
+        assert ok.error is None, ok.error.message
+        # the member starts in its clone, inside its home, reads the task and cannot
+        # write in it
+        assert (ok.metadata["pwd"], ok.metadata["home"]) == (
+            "/scratch/alice/work",
+            "/scratch/alice",
+        )
+        assert (ok.metadata["read"], ok.metadata["write"]) == ("a", "refused")
+        assert ok.metadata["push"].startswith("Pushed main as g-1: ")
+        # root writes the result
+        assert ok.metadata["written"] == ["b", "root", "??", "b"]
+    for name, why in [
+        ("writable", "/task/a is writable by others (mode 646)"),
+        ("private", "/task/a is not readable by others (mode 600)"),
+        ("unreadable", "is not readable by others (mode 600)"),
+    ]:
+        error = samples[name].error
+        assert error is not None
+        assert "the read-only shared directory /task" in error.message
+        assert why in error.message
     unreadable = samples["unreadable"].error
     assert unreadable is not None
-    assert "/task/.git/objects, so everything there must be readable by others" in (
-        unreadable.message
-    )
+    assert "/task/.git/objects/" in unreadable.message
     for name, why in [
         ("alternates", "/task/.git/objects/info/alternates borrows objects"),
         ("linked", "/task/.git/objects/pack is a symbolic link"),
@@ -1959,6 +2066,21 @@ def test_under_users_isolation_members_start_in_their_clones_and_root_writes_pat
             error.message
         )
         assert why in error.message
+
+
+@pytest.mark.slow
+def test_under_users_isolation_a_mount_inside_path_is_refused(tmp_path: Path) -> None:
+    samples = _docker_eval(
+        tmp_path,
+        {"mount": _TASK},
+        isolated=True,
+        extra="    tmpfs:\n      - /task/mnt\n",
+    )
+    error = samples["mount"].error
+    assert error is not None
+    assert "does not support a mount inside the shared directory /task" in (
+        error.message
+    )
 
 
 @pytest.mark.slow

@@ -34,9 +34,11 @@ from ._controller.leaderless import leaderless
 from ._evidence import PHASE_NAMES
 from ._final import check_chain, final_chain
 from ._isolation import (
+    Share,
     UserIsolation,
     _nested,  # pyright: ignore[reportPrivateUsage]
     check_isolated_roster,
+    check_isolation,
     isolation_preamble,
     resolve_isolation,
     setup_isolation,
@@ -82,7 +84,7 @@ def swarm(
     Raises:
         TypeError: If `members` holds a bare `@agent` factory, an ACP agent, or anything other than agents and `member()` records, `result` is the type name a log records for it, or an argument has the wrong type.
         PrerequisiteError: If the returned agent runs in a sample with checkpointing on: checkpoint and resume are not supported for swarms yet.
-        ValueError: If member names collide, two member names differ only in case, a member is named `init`, `solvers` or `scorers`, the same agent object is in two members, a channel is given twice, two channels share a record name or prefix, a name does not resolve, the controller or a channel refuses the roster, a bridged member is in a swarm with a channel that has records other than `messages` and `shared_memory` (`swarm_bridged_tools()` serves only those two), `messages(inject=True)` is used with a bridged member, a member chooses its own name (`choose_name=True`) beside a channel other than `filesystem`, some members have their own sandbox and others do not, two members have the same sandbox, a member lists another member's sandbox in `visible_sandboxes`, the controller's `final` chain has `verify` without a verifier in `result`, `vote` without an answer key, `synthesize` without a result contract of kind `answer` or more than once, or a reporter, which the swarm does not run yet, the `filesystem` channel is given without `shared_volume=True` while members have their own sandboxes, or with it while members share the sample's sandbox; the `git` channel is given beside the `filesystem` channel or an `artifact_result()` with a verifier, or under users isolation with a relative path or a path that overlaps a configured read-write share or the directory containing the members' homes; under users isolation, if a member name is not a valid user-name suffix, a member chooses its own name or has its own sandbox, or the `filesystem` channel's `scratch` is not `home`, its `shared` is not a `rw` share or its notes file is in none; or, when the returned agent runs, if it runs in a span that is not an agent span, in an agent span named `init`, `solvers` or `scorers`, or in the span of another swarm still running, if the sample already has a swarm member named after one of its members, or does not have a sandbox a member names.
+        ValueError: If member names collide, two member names differ only in case, a member is named `init`, `solvers` or `scorers`, the same agent object is in two members, a channel is given twice, two channels share a record name or prefix, a name does not resolve, the controller or a channel refuses the roster, a bridged member is in a swarm with a channel that has records other than `messages` and `shared_memory` (`swarm_bridged_tools()` serves only those two), `messages(inject=True)` is used with a bridged member, a member chooses its own name (`choose_name=True`) beside a channel other than `filesystem`, some members have their own sandbox and others do not, two members have the same sandbox, a member lists another member's sandbox in `visible_sandboxes`, the controller's `final` chain has `verify` without a verifier in `result`, `vote` without an answer key, `synthesize` without a result contract of kind `answer` or more than once, or a reporter, which the swarm does not run yet, the `filesystem` channel is given without `shared_volume=True` while members have their own sandboxes, or with it while members share the sample's sandbox; the `git` channel is given beside the `filesystem` channel or an `artifact_result()` with a verifier, or under users isolation with a path that breaks the read-only share rules; under users isolation, if a member name is not a valid user-name suffix, a member chooses its own name or has its own sandbox, or the `filesystem` channel's `scratch` is not `home`, its `shared` is not a `rw` share or its notes file is in none; or, when the returned agent runs, if it runs in a span that is not an agent span, in an agent span named `init`, `solvers` or `scorers`, or in the span of another swarm still running, if the sample already has a swarm member named after one of its members, or does not have a sandbox a member names.
         RuntimeError: Under users isolation, when the returned agent runs, if it runs inside a sandbox identity scope (such as a member of a swarm with users isolation), another swarm with users isolation in the sample has set up the same sandbox, the sandbox cannot run commands as other users, the image lacks a tool setup needs, a path is unsafe, or the self-test finds a boundary that does not hold. With the `git` channel, when the returned agent runs, if its start refuses the host, a sandbox, the path or a clone (see `git()`), or if writing the team's result into the path fails when the swarm ends.
     """
     records = _members(members)
@@ -117,6 +119,7 @@ def swarm(
     check_chain(chain, resolved_result)
     resolved_isolation = resolve_isolation(isolation)
     git_channel = _check_git(resolved_channels, resolved_result, resolved_isolation)
+    resolved_isolation = _git_isolation(resolved_isolation, git_channel)
     if resolved_isolation is not None:
         filesystems = [c for c in resolved_channels if isinstance(c, FilesystemChannel)]
         check_isolated_roster(
@@ -373,6 +376,26 @@ def _check_git(
                     f"swarm(): the git channel's path {git.path!r} overlaps {what} {other!r}, which users isolation changes when it starts. Give git(path=...) a directory apart from it."
                 )
     return git
+
+
+# Under users isolation with the git channel, the isolation the swarm sets up and tells
+# members about: the task's shares with `path` added once as `ro` (a task's identical
+# `ro` share is that share), checked by isolation's rules for shares. The task's own
+# value is left as it is.
+def _git_isolation(
+    isolation: UserIsolation | None, git: GitChannel | None
+) -> UserIsolation | None:
+    if isolation is None or git is None:
+        return isolation
+    share = Share(path=git.path, access="ro")
+    if share in isolation.shared:
+        return isolation
+    effective = isolation.model_copy(update={"shared": (*isolation.shared, share)})
+    check_isolation(
+        effective,
+        f"swarm(): under users isolation the git channel's path {git.path!r} is a read-only share, and isolation",
+    )
+    return effective
 
 
 def _members(members: object) -> list[Member]:
