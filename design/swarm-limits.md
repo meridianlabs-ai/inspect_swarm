@@ -167,7 +167,7 @@ This is what makes the cap a sample-level number: each arm reads its budget from
 - a sample **message limit** applies to each member's conversation separately (leaf-only), unless a member's own message limit or an enclosing message scope is the active one ([Stopping](#stopping), Member wrapper and statuses);
 - a sample **working limit** ends the swarm by cancellation, as its time limit does ([Each limit kind](#each-limit-kind)).
 
-**Cost data.** The swarm does not check its members' models for cost data: while a cost limit with a value is active (a swarm cost cap, a cost share, a member cost limit or the sample's) and cost is not suspended, Inspect refuses a provider call to a model without it before the request is sent ([limit-handling.md, Unpriced models](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/limit-handling.md#unpriced-models)).
+**Cost data.** The swarm does not check its members' models for cost data: while a cost limit with a value is active (a swarm cost cap, a cost share, a member cost limit or the sample's) and cost is not suspended, Inspect refuses a generation or native compaction request to a model without it before the request is sent ([limit-handling.md, Unpriced models](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/limit-handling.md#unpriced-models)).
 
 ### Swarm nodes
 

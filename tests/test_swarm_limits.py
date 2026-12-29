@@ -1952,25 +1952,13 @@ async def test_an_unpriced_call_under_a_cost_limit_fails_the_swarm(
     assert [m.status for m in ledger.members] == ["errored"]
 
 
-_PRICED_DEFAULT = str(scripted_model(cost=1.0))
+_DEFAULT_MODEL = "mockllm/default-model-generator"
 
 
-@agent
-def default_model_generator(model: str = _PRICED_DEFAULT) -> Agent:
-    return generator(get_model(model, memoize=False, custom_outputs=Script()))
-
-
-@agent
-def delegator(model: Agent) -> Agent:
-    # as react() delegates its calls to an agent given as its model
-    return model
-
-
-def _priced_by_canonical_name() -> Model:
-    model = scripted_model()
-    assert model.canonical_name() != str(model)
+def _price(name: str) -> None:
+    # $1 a call
     set_model_info(
-        model.canonical_name(),
+        name,
         ModelInfo(
             cost=ModelCost(
                 input=0,
@@ -1980,24 +1968,43 @@ def _priced_by_canonical_name() -> Model:
             )
         ),
     )
+
+
+@agent
+def default_model_generator(model: str = _DEFAULT_MODEL) -> Agent:
+    return generator(get_model(model, memoize=False, custom_outputs=Script()))
+
+
+@agent
+def delegator(model: Agent) -> Agent:
+    # as react() delegates its calls to an agent given as its model
     return model
+
+
+def _with_default_model() -> Member:
+    _price(_DEFAULT_MODEL)
+    return member(default_model_generator)
+
+
+def _priced_by_canonical_name() -> Member:
+    model = scripted_model()
+    assert model.canonical_name() != str(model)
+    _price(model.canonical_name())
+    return member(generator(model))
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "build",
     [
-        pytest.param(lambda: member(default_model_generator), id="default-model"),
+        pytest.param(_with_default_model, id="default-model"),
         pytest.param(
             lambda: member(
                 delegator, args={"model": generator(scripted_model(cost=1.0))}
             ),
             id="agent-as-model",
         ),
-        pytest.param(
-            lambda: member(generator(_priced_by_canonical_name())),
-            id="canonical-price",
-        ),
+        pytest.param(_priced_by_canonical_name, id="canonical-price"),
     ],
 )
 async def test_a_priced_member_runs_and_is_charged_under_a_cost_cap(
