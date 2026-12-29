@@ -54,7 +54,7 @@ A split needs a cost or token cap, so with no explicit cap use `split="pool"`.
 
 ## Cost data
 
-Under any active cost limit, Inspect refuses generation and native compaction requests to unpriced models with `UnmeteredCallError`. Cache hits and calls with cost metering suspended skip this check. A reached limit takes precedence. Other members may already have incurred costs. Configure prices with `set_model_cost()` or `--model-cost-config` ([Model Cost](https://inspect.aisi.org.uk/setting-limits.html#model-cost)).
+Under any active cost limit, Inspect refuses generation and native compaction requests to unpriced models with `UnmeteredCallError`. Cache hits and calls with cost metering suspended skip this check. Inspect checks the limits that apply to the request before checking the model's price. Other members may already have incurred costs. Configure prices with `set_model_cost()` or `--model-cost-config` ([Model Cost](https://inspect.aisi.org.uk/setting-limits.html#model-cost)).
 
 ## Splits
 
