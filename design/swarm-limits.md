@@ -159,7 +159,7 @@ A **testing cap** is a cost or token cap node that tests itself: an explicit cos
 
 An explicit cap larger than what is left of a comparable sample limit (the same kind, and for tokens the same metering) is allowed, with a warning that the sample's limit can end the swarm first, logged only where that limit can end it (`_check_explicit()` in `src/inspect_swarm/_budget.py`).
 
-Under `derive=False` nothing is derived: a cap left `None` is no cap, as it is under a sample without that limit, an explicit cap is checked and applied as above, and `reserve` has no effect. The sample's token, cost, turn and message limits are held as under the default budget ([Sample limits are held](#sample-limits-are-held)); its time and working limits cancel it. An explicit cost or token cap is a testing cap. A split with neither a cost nor a token cap is refused at start, as it is under a sample without those limits. A sample cost limit still needs cost data for every member's model (**Cost data** below), since Inspect refuses a call to an unpriced model under it.
+Under `derive=False` nothing is derived: a cap left `None` is no cap, as it is under a sample without that limit, an explicit cap is checked and applied as above, and `reserve` has no effect. The sample's token, cost, turn and message limits are held as under the default budget ([Sample limits are held](#sample-limits-are-held)); its time and working limits cancel it. An explicit cost or token cap is a testing cap. A split with neither a cost nor a token cap is refused at start, as it is under a sample without those limits.
 
 This is what makes the cap a sample-level number: each arm reads its budget from the task's `cost_limit` and can spend to it, ending on that limit when a check raises it. The single-agent and swarm arms set `cost_limit=B`; Inspect applies the limit to each epoch, so the epochs arm sets `B / k` for `k` epochs ([swarm.md Eval questions](swarm.md#eval-questions-and-the-experimental-design-they-imply); [swarm-scoring.md Opting in](swarm-scoring.md#opting-in)). The other limit kinds a task can set do not derive caps:
 
@@ -167,7 +167,7 @@ This is what makes the cap a sample-level number: each arm reads its budget from
 - a sample **message limit** applies to each member's conversation separately (leaf-only), unless a member's own message limit or an enclosing message scope is the active one ([Stopping](#stopping), Member wrapper and statuses);
 - a sample **working limit** ends the swarm by cancellation, as its time limit does ([Each limit kind](#each-limit-kind)).
 
-**Cost data.** The swarm does not check its members' models for cost data: while a cost limit with a value is active (a swarm cost cap, a cost share, a member cost limit or the sample's) and cost is not suspended, Inspect refuses a provider call to a model without it, before anything is spent ([limit-handling.md, Unpriced models](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/limit-handling.md#unpriced-models)).
+**Cost data.** The swarm does not check its members' models for cost data: while a cost limit with a value is active (a swarm cost cap, a cost share, a member cost limit or the sample's) and cost is not suspended, Inspect refuses a provider call to a model without it before the request is sent ([limit-handling.md, Unpriced models](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/limit-handling.md#unpriced-models)).
 
 ### Swarm nodes
 
