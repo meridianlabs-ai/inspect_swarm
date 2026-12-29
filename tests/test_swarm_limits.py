@@ -9,7 +9,6 @@ import anyio
 import pytest
 from inspect_ai import Task, eval  # pyright: ignore[reportUnknownVariableType]
 from inspect_ai._sentinel._scope import sentinel_solving
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import Agent, AgentState, agent, react, run
 from inspect_ai.dataset import Sample
@@ -23,13 +22,10 @@ from inspect_ai.model import (
     CompactionNative,
     GenerateConfig,
     Model,
-    ModelCost,
-    ModelInfo,
     ModelOutput,
     ModelUsage,
     execute_tools,
     get_model,
-    set_model_info,
 )
 from inspect_ai.scorer import CORRECT, Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -1922,129 +1918,30 @@ async def test_a_cap_reached_in_a_controllers_tool_call_stops_the_swarm(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
-@pytest.mark.parametrize("priced", ["name", "canonical"])
-async def test_the_cost_check_looks_a_model_up_as_metering_does(
-    form: str, priced: str
-) -> None:
-    # a live model (a factory's arg) is found under its name or its canonical name, as
-    # metering finds it; a built member's model is known only by its logged name
-    model = get_model(f"mockllm/m-{uuid4().hex}", memoize=False)
-    assert model.canonical_name() != str(model)
-    set_model_info(
-        str(model) if priced == "name" else model.canonical_name(),
-        ModelInfo(
-            cost=ModelCost(input=0, output=1, input_cache_write=0, input_cache_read=0)
-        ),
-    )
-    record = (
-        member(generator(model))
-        if form == "built"
-        else member(generator, args={"model": model})
-    )
-    agent_swarm = swarm(record, channels=[], budget=Budget(cost=10.0))
-    if form == "built" and priced == "canonical":
-        with pytest.raises(PrerequisiteError, match="use the member's factory form"):
-            await run_swarm(agent_swarm)
-    else:
-        stop = await run_swarm(agent_swarm)
-        assert statuses(stop) == {"generator": "submitted"}
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
 @pytest.mark.parametrize(
-    "budget, sample_cost",
+    "limits, budget, sample_cost",
     [
-        pytest.param(Budget(cost=10.0), None, id="swarm-cap"),
-        # no swarm cap, but the sample's cost limit would never see an unpriced call
-        pytest.param(Budget(derive=False), 10.0, id="sample-limit"),
+        pytest.param([cost_limit(1.0)], Budget(), None, id="member-limit"),
+        pytest.param([], Budget(cost=10.0), None, id="swarm-cap"),
+        pytest.param([], Budget(derive=False), 10.0, id="sample-limit"),
     ],
 )
-async def test_the_cost_check_refuses_an_unpriced_model(
-    form: str, budget: Budget, sample_cost: float | None
+async def test_an_unpriced_call_under_a_cost_limit_fails_the_swarm(
+    limits: list[Limit], budget: Budget, sample_cost: float | None
 ) -> None:
+    # Inspect refuses the call before dispatch, and the error is not a limit, so it is
+    # foreign
     script = Script()
-    model = scripted_model(script)
-    record = (
-        member(generator(model))
-        if form == "built"
-        else member(generator, args={"model": model})
-    )
-    with pytest.raises(PrerequisiteError, match="Missing cost data"):
-        await run_swarm(swarm(record, channels=[], budget=budget), cost=sample_cost)
-    assert script.calls == 0
-
-
-@pytest.mark.anyio
-async def test_an_unpriced_call_under_a_member_cost_limit_fails_the_swarm() -> None:
-    # no swarm cap or sample cost limit, so the start check does not apply; Inspect
-    # refuses the call before dispatch, and the error is not a limit, so it is foreign
-    script = Script()
-    async with sample():
+    async with sample(cost=sample_cost):
         with pytest.raises(UnmeteredCallError):
             await swarm(
-                member(generator(scripted_model(script)), limits=[cost_limit(1.0)]),
+                member(generator(scripted_model(script)), limits=limits),
                 channels=[],
+                budget=budget,
             )(AgentState(messages=[ChatMessageUser(content="task")]))
         ledger = _ledger()
     assert script.calls == 0
     assert [m.status for m in ledger.members] == ["errored"]
-
-
-@agent
-def default_model_generator(model: str = "mockllm/unpriced-default") -> Agent:
-    # a factory whose model has a default other than None, which no registered agent has
-    return generator(get_model(model, memoize=False))
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
-@pytest.mark.parametrize("model", ["default", "explicit"])
-async def test_the_cost_check_refuses_a_member_using_its_default_model(
-    form: str, model: str
-) -> None:
-    args = {"model": str(scripted_model(cost=1.0))} if model == "explicit" else {}
-    record = (
-        member(default_model_generator(**args))
-        if form == "built"
-        else member(default_model_generator, args=args)
-    )
-    agent_swarm = swarm(record, channels=[], budget=Budget(cost=10.0))
-    if model == "default":
-        with pytest.raises(PrerequisiteError, match="default of its model parameter"):
-            await run_swarm(agent_swarm)
-    else:
-        stop = await run_swarm(agent_swarm)
-        assert statuses(stop) == {"default_model_generator": "submitted"}
-
-
-@agent
-def delegator(model: Agent | Model) -> Agent:
-    # react's model may be an agent it delegates its calls to
-    if isinstance(model, Model):
-        return generator(model)
-    return model
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
-@pytest.mark.parametrize("model", ["agent", "model"])
-async def test_the_cost_check_refuses_a_model_argument_it_cannot_price(
-    form: str, model: str
-) -> None:
-    priced = scripted_model(cost=1.0)
-    args = {"model": generator(priced) if model == "agent" else priced}
-    record = (
-        member(delegator(**args)) if form == "built" else member(delegator, args=args)
-    )
-    agent_swarm = swarm(record, channels=[], budget=Budget(cost=10.0))
-    if model == "agent":
-        with pytest.raises(PrerequisiteError, match="not a model name or Model"):
-            await run_swarm(agent_swarm)
-    else:
-        stop = await run_swarm(agent_swarm)
-        assert statuses(stop) == {"delegator": "submitted"}
 
 
 # ---------------------------------------------------------------------------

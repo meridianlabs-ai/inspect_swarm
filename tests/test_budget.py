@@ -15,7 +15,6 @@ import httpx
 import pytest
 from inspect_ai import Task, eval  # pyright: ignore[reportUnknownVariableType]
 from inspect_ai._eval.evalset import task_identifier
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import RegistryInfo, set_registry_info
 from inspect_ai.agent import Agent, AgentState, agent, run
 from inspect_ai.dataset import Sample
@@ -96,7 +95,6 @@ from inspect_swarm._budget import (
     SwarmNode,
     SwarmTokenNode,
     SwarmTurnNode,
-    check_cost_data,
     derive_caps,
     is_bridged,
     share_nodes,
@@ -742,15 +740,6 @@ async def test_a_split_with_no_caps_to_derive_is_refused(
         budget = budget.model_copy(update={"cost": 4.0})
         shares = share_nodes(budget, derive_caps(budget, 2), ["a", "b"])
     assert [[n.limit for n in nodes] for nodes in shares.values()] == [[2.0], [2.0]]
-
-
-def test_check_cost_data() -> None:
-    priced = _model(cost_per_call=1.0)
-    unpriced = _model()
-    check_cost_data([priced, str(priced)])
-    with pytest.raises(PrerequisiteError, match=str(unpriced)) as raised:
-        check_cost_data([priced, unpriced, unpriced])
-    assert str(priced) not in str(raised.value)
 
 
 # ---------------------------------------------------------------------------
