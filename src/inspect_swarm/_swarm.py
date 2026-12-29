@@ -1,18 +1,12 @@
-import inspect
 from collections.abc import Mapping, Sequence
 from typing import Literal, cast
 
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import (
-    is_model_dict,
     registry_info,
-    registry_lookup,
-    registry_params,
     registry_unqualified_name,
 )
 from inspect_ai.agent import Agent, AgentState, agent
-from inspect_ai.model import Model, get_model
-from inspect_ai.util import Limit, sample_limits
+from inspect_ai.util import Limit
 from inspect_ai.util._sandbox.context import (
     sandbox_environments_context_var,  # pyright: ignore[reportPrivateUsage]
 )
@@ -21,7 +15,6 @@ from ._budget import (
     Budget,
     SwarmCostNode,
     SwarmTokenNode,
-    check_cost_data,
     derive_caps,
     is_bridged,
     rederive_time_cap,
@@ -141,14 +134,6 @@ def swarm(
         caps = derive_caps(
             resolved_budget, len(roster), check_time=resolved_isolation is None
         )
-        # under derive=False the sample's cost limit can apply with no swarm cap, and an
-        # unpriced member's calls would never advance it
-        if caps.cost is not None or sample_limits().cost.limit is not None:
-            models = [_model(record) for record in records]
-            check_cost_data(
-                [model for model, _ in models],
-                built={str(model) for model, logged in models if logged},
-            )
         # a derived cost or token cap tests nothing: the sample-limit watch stops the
         # swarm at the sample's limit, where the cap is set
         cap_nodes: list[Limit] = []
@@ -295,45 +280,6 @@ def _preamble(
     if isolation is not None:
         parts.append(isolation_preamble(isolation, member.name))
     return "\n\n".join(parts)
-
-
-def _model(record: Member) -> tuple[str | Model, bool]:
-    # the member's configured model, else the sample's, and whether it is known only
-    # from a built agent's logged params; a model the agent resolves itself at run time
-    # cannot be checked. The logged dict's name is the string metering prices it under.
-    if record.agent is not None:
-        params = registry_params(record.agent)
-        factory = registry_lookup("agent", registry_info(record.agent).name)
-    else:
-        params, factory = record.args, record.factory
-    if "model" not in params and _default_model(factory) is not None:
-        # the logged params and a factory's args leave defaults out; no registered
-        # agent defaults its model to anything but None
-        name = registry_info(record.agent or factory).name
-        raise PrerequisiteError(
-            f"A swarm cost cap or a sample cost limit requires cost data for every member's model, and {name} uses the default of its model parameter, which the swarm does not check. Give the member its model explicitly."
-        )
-    model = params.get("model")
-    if is_model_dict(model):
-        return model["model"], True
-    if isinstance(model, str | Model):
-        return model, False
-    if model is not None:
-        # an agent or other object the member delegates its calls to
-        name = registry_info(record.agent or factory).name
-        raise PrerequisiteError(
-            f"A swarm cost cap or a sample cost limit requires cost data for every member's model, and {name} is given a model argument that is not a model name or Model, which the swarm cannot check. Give the member a model name or Model."
-        )
-    return get_model(), False
-
-
-def _default_model(factory: object) -> object:
-    if not callable(factory):
-        return None
-    parameter = inspect.signature(factory).parameters.get("model")
-    if parameter is None or parameter.default is inspect.Parameter.empty:
-        return None
-    return parameter.default
 
 
 def _members(members: object) -> list[Member]:
