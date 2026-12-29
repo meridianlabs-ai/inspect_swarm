@@ -27,10 +27,12 @@ from pydantic import JsonValue
 from .._bus._record import Draft, Record, thaw_json
 from .._controller._controller import MemberInfo
 from .._git import (
+    _SANDBOX_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     GitTarget,
     Hub,
     _bound,  # pyright: ignore[reportPrivateUsage]
     _folded,  # pyright: ignore[reportPrivateUsage]
+    _start_call,  # pyright: ignore[reportPrivateUsage]
     branch_name_error,
     check_host_git,
     check_sandbox_git,
@@ -154,7 +156,9 @@ def git(path: str = "/workspace", branch: str = "main") -> Channel:
 
     Clones are at `/scratch/<member>/work` in a shared sandbox, at `<home>/work` under users isolation (where members also start in them), at `path` in a member's own sandbox, and at `scratch/<member>/work` in the `local` sandbox's sample directory. A task with a base commit needs a shared sandbox: with a sandbox per member, the clone directory at `path` must have no `.git`. The host and every sandbox the channel uses need git 2.34 or later.
 
-    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, anything at or below `path` that a member could write, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). A refused start can leave those empty directories behind. The comparison cannot see a subdirectory of one of these directories mounted inside another, so a task must not mount one that way. Under users isolation, `swarm()` raises `ValueError` before setting up any user when `path` overlaps a read-write share or the directory that holds the members' homes.
+    When the swarm starts, it makes `path` and each clone's directory, empty, then compares them by device and inode, so a link, a mount or a shared volume counts as the directory it leads to. It raises `RuntimeError` for a layout the channel cannot serve, among them: a `path` that overlaps a clone, the clones' tree or a read-write share, or that holds the sandbox's working directory (members start there without isolation); two clones that overlap; with a sandbox per member, a provider other than `local` and Docker, or a default sandbox that a member can reach; and under users isolation, a default user that is not root, anything at or below `path` that a member could write, or history kept outside `path/.git/objects` (a symbolic link there, or an alternates file). The comparison cannot see a subdirectory of one of these directories mounted inside another, so a task must not mount one that way. Under users isolation, `swarm()` raises `ValueError` if the configured path overlaps a read-write share or the directory that holds the members' homes. A visible overlap through a mount or link raises `RuntimeError` at startup.
+
+    A refused start fails the sample. It can leave changes in the sample's own sandboxes, such as those empty directories or users isolation's setup, which Inspect discards with the sample. It leaves nothing on the host outside the sample's directory.
 
     A sandbox per member works only with the `local` and Docker providers. Device and inode numbers find a volume shared at `path`, and a network volume shared across nodes (as on Kubernetes) does not keep them the same on every node. A shared sandbox works with any provider.
 
@@ -299,7 +303,7 @@ async def start_git(
             ) from ex
         await check_sandbox_git(env, place.sandbox, user)
     if isolation is not None:
-        await check_git_path(default, channel.path)
+        await check_git_path(default, channel.path, _SANDBOX_TIMEOUT)
     clones = {
         member: GitTarget(
             environments[place.sandbox],
@@ -342,13 +346,17 @@ async def _make_directory(target: GitTarget, sandbox_name: str, clone: bool) -> 
         target,
         f"git channel: the directory {target.dir!r} in sandbox {sandbox_name!r}",
     )
-    result = await privileged_shell(
-        target.sandbox,
-        'mkdir -p -- "$1"',
-        target.dir,
-        user=sandbox_operation_user(target.sandbox, target.user) if clone else None,
-        # a relative path lies in the sandbox's working directory
-        cwd="/" if target.dir.startswith("/") else None,
+    result = await _start_call(
+        privileged_shell(
+            target.sandbox,
+            'mkdir -p -- "$1"',
+            target.dir,
+            user=sandbox_operation_user(target.sandbox, target.user) if clone else None,
+            # a relative path lies in the sandbox's working directory
+            cwd="/" if target.dir.startswith("/") else None,
+            timeout=_SANDBOX_TIMEOUT,
+        ),
+        f"git channel: could not make the directory {target.dir!r} in sandbox {sandbox_name!r}",
     )
     if not result.success:
         raise RuntimeError(
@@ -357,11 +365,13 @@ async def _make_directory(target: GitTarget, sandbox_name: str, clone: bool) -> 
 
 
 # Prints a line for each argument: the device and inode of its directory and of every
-# directory above it up to the root, symbolic links resolved. A relative argument lies in
-# the working directory.
+# directory above it up to the root, symbolic links resolved, between `begin` and `end`
+# lines, so that output a provider cut short shows. A relative argument lies in the
+# working directory.
 _IDENTITIES = r"""
 ident() { stat -L -c %d:%i -- "$1" 2> /dev/null || stat -L -f %d:%i -- "$1"; }
 root=$(ident /) || exit 1
+echo begin
 for p; do
   case $p in /*) ;; *) p=$PWD/$p ;; esac
   (
@@ -375,6 +385,7 @@ for p; do
   ) || exit 1
   echo
 done
+echo end
 """
 
 
@@ -429,17 +440,33 @@ async def _check_placement(
     placed: list[_Placed] = []
     for name, entries in wanted.items():
         entries = list(dict.fromkeys(entries))
-        result = await privileged_shell(
-            environments[name], _IDENTITIES, *(p for _, p in entries), user=None
+        paths = ", ".join(repr(p) for _, p in entries)
+        result = await _start_call(
+            privileged_shell(
+                environments[name],
+                _IDENTITIES,
+                *(p for _, p in entries),
+                user=None,
+                timeout=_SANDBOX_TIMEOUT,
+            ),
+            f"git channel: could not inspect {paths} in sandbox {name!r}",
         )
         if not result.success:
             raise RuntimeError(
-                f"git channel: could not inspect {', '.join(repr(p) for _, p in entries)} in sandbox {name!r}: {result.stderr.strip()}"
+                f"git channel: could not inspect {paths} in sandbox {name!r}: {result.stderr.strip()}"
             )
         lines = result.stdout.split("\n")[:-1]
+        if (
+            lines[:1] != ["begin"]
+            or lines[-1:] != ["end"]
+            or len(lines) != len(entries) + 2
+        ):
+            raise RuntimeError(
+                f"git channel: the check of {paths} in sandbox {name!r} came back incomplete (the provider may limit command output), so the channel cannot tell whether they overlap."
+            )
         placed += [
             _Placed(what, name, path, line.split())
-            for (what, path), line in zip(entries, lines, strict=True)
+            for (what, path), line in zip(entries, lines[1:-1], strict=True)
         ]
     [task] = [p for p in placed if p.what == "task"]
     clones = [p for p in placed if p.what.startswith("clone:")]
@@ -449,7 +476,12 @@ async def _check_placement(
                 cwd = other.path
                 if cwd == ".":
                     # the sandbox's own, by name for the message
-                    here = await privileged_shell(default, "pwd -P", user=None)
+                    here = await _start_call(
+                        privileged_shell(
+                            default, "pwd -P", user=None, timeout=_SANDBOX_TIMEOUT
+                        ),
+                        f"git channel: could not read the working directory of sandbox {default_name!r}",
+                    )
                     cwd = here.stdout.strip() or cwd
                 raise RuntimeError(
                     f"git channel: the default sandbox's working directory {cwd!r} is the path {channel.path!r} or lies inside it, and members start there, so a member that forgot to change into its clone would change the task's files directly. Give the sandbox another working directory."
@@ -577,10 +609,13 @@ class GitState:
             """Fetch the shared branches."""
             member, start = self._caller("git_fetch")
             async with self._locks[member]:
+                self._refuse_ended(member)
                 # the tips and pushes as they are now, with no await between
                 tips = dict(self.tips)
                 counts = {b: len(p) for b, p in self._pushes.items()}
                 await fetch(start.hub, start.clones[member], tips)
+                # a member that ended during the transfer reads nothing
+                self._refuse_ended(member)
                 lines: list[str] = []
                 brought: list[str] = []
                 for branch in sorted(tips):
@@ -615,6 +650,7 @@ class GitState:
             if self._bus.stopping or not self._active():
                 raise ToolError(_STOPPING)
             async with self._locks[member]:
+                self._refuse_ended(member)
                 # the tips as they are now, for the whole push
                 tips = dict(self.tips)
                 check = await receive_push(
@@ -658,6 +694,12 @@ class GitState:
             description=_PUSH,
             parameters=_PUSH_PARAMETERS.model_copy(deep=True),
         ).as_tool()
+
+    # a call from a member that has ended, queued behind the lock or made from a context
+    # the task kept, is refused, as by the other channels
+    def _refuse_ended(self, member: str) -> None:
+        if not self._bus.running(member):
+            raise ToolError(f"{member} has ended.")
 
     # the calling member and the run's start
     def _caller(self, tool: str) -> tuple[str, GitStart]:

@@ -1,5 +1,7 @@
 """The git channel in a running swarm: `git()`, its tools, the start and the final write, on the `local` sandbox."""
 
+import contextvars
+import dataclasses
 import getpass
 import os
 import shutil
@@ -58,6 +60,7 @@ from inspect_ai.util._store import store
 
 import inspect_swarm._channel.git as git_module
 import inspect_swarm._git as git_module_git
+import inspect_swarm._isolation as isolation_module
 from inspect_swarm import (
     Budget,
     Share,
@@ -749,6 +752,68 @@ async def test_a_push_is_refused_once_the_swarm_is_stopping(
     assert outcome.record.git_result_commit == outcome.record.git_seed_commit
 
 
+# A task that kept an ended member's context, so its calls are the member's
+@pytest.mark.parametrize(
+    ("call", "when"),
+    [("fetch", "after"), ("push", "after"), ("fetch", "during")],
+)
+async def test_a_call_for_a_member_that_has_ended_is_refused(
+    env: LocalSandboxEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+    call: str,
+    when: str,
+) -> None:
+    make_task(env)
+    kept: list[tuple[contextvars.Context, Seen]] = []
+    fetching = anyio.Event()
+    said: list[str] = []
+    transfer = git_module.fetch
+
+    # a fetch whose transfer ends after alice has
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        fetching.set()
+        bus = current_bus.get()
+        assert bus is not None
+        while bus.running("alice"):
+            await anyio.sleep(0.01)
+        return await transfer(*args, **kwargs)
+
+    if when == "during":
+        monkeypatch.setattr(git_module, "fetch", held)
+
+    async def alice(me: Seen) -> None:
+        commit(clone_dir(env, "alice"), {"a2": "a2\n"})
+        kept.append((contextvars.copy_context(), me))
+        if when == "during":
+            await fetching.wait()
+
+    async def bob(me: Seen) -> None:
+        commit(clone_dir(env, "bob"), {"c": "c\n"})
+        await me.push()
+        bus = current_bus.get()
+        assert bus is not None
+        while not kept or (when == "after" and bus.running("alice")):
+            await anyio.sleep(0.01)
+        context, alices = kept[0]
+
+        async def late() -> None:
+            try:
+                said.append(
+                    await (alices.fetch() if call == "fetch" else alices.push())
+                )
+            except ToolError as ex:
+                said.append(ex.message)
+
+        async with anyio.create_task_group() as tg:
+            context.run(tg.start_soon, late)
+
+    outcome = await run_local(env, {"alice": alice, "bob": bob})
+
+    assert said == ["alice has ended."]
+    assert [e.agent for e in git_events(outcome.transcript, "read")] == []
+    assert [e.agent for e in git_events(outcome.transcript, "delivered")] == ["bob"]
+
+
 @pytest.mark.parametrize("when", ["after", "during"])
 async def test_a_push_once_a_member_error_ends_the_run_is_refused(
     env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, when: str
@@ -877,8 +942,9 @@ async def test_a_push_while_a_members_mixed_error_unwinds_is_accepted(
     assert (root(env) / "task" / "c").read_text() == "c\n"
 
 
-async def test_a_push_as_the_verifier_fails_is_refused(
-    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fails", ["verifier", "answer key"])
+async def test_a_push_as_the_result_handling_fails_is_refused(
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, fails: str
 ) -> None:
     make_task(env)
     checked = anyio.Event()
@@ -886,7 +952,7 @@ async def test_a_push_as_the_verifier_fails_is_refused(
     said: list[str] = []
     changes = git_module.push_changes
 
-    # a push past its checks, delivered as soon as the verifier fails
+    # a push past its checks, delivered as soon as the result's handling fails
     async def held(*args: Any, **kwargs: Any) -> Any:
         listed = await changes(*args, **kwargs)
         checked.set()
@@ -898,10 +964,19 @@ async def test_a_push_as_the_verifier_fails_is_refused(
     async def verifier(answer: str, metadata: dict[str, Any]) -> Verdict:
         await checked.wait()
         failed.set()
-        raise ValueError("the verifier broke")
+        raise ValueError("the result broke")
+
+    # fails on alice's answer, the first
+    def key(text: str) -> str | None:
+        if failed.is_set():
+            return text
+        failed.set()
+        raise ValueError("the result broke")
 
     async def alice(me: Seen) -> None:
-        pass
+        if fails == "answer key":
+            # submits once bob's push is past its checks
+            await checked.wait()
 
     async def bob(me: Seen) -> None:
         commit(clone_dir(env, "bob"), {"c": "c\n"})
@@ -912,7 +987,7 @@ async def test_a_push_as_the_verifier_fails_is_refused(
                 said.append(ex.message)
 
     async with sandboxes({"default": env}), sample():
-        with pytest.raises(ValueError, match="the verifier broke"):
+        with pytest.raises(ValueError, match="the result broke"):
             await _run(
                 swarm(
                     [
@@ -921,7 +996,9 @@ async def test_a_push_as_the_verifier_fails_is_refused(
                     ],
                     controller=leaderless(stop="end"),
                     channels=[git(path="task")],
-                    result=answer_result(verifier=verifier),
+                    result=answer_result(verifier=verifier)
+                    if fails == "verifier"
+                    else answer_result(answer_key=key),
                 )
             )
         record = _transcript_result(store())
@@ -1273,6 +1350,87 @@ async def test_a_clone_linked_into_path_is_refused_before_any_clone(
         assert not (root(env) / target).exists()
     else:
         assert no_files(root(env) / target)
+
+
+# A provider that cuts long output, as local exec keeps only its tail
+@pytest.mark.parametrize("cut", ["inside the first line", "a line"])
+async def test_a_placement_check_cut_short_is_refused_before_any_clone(
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    make_task(env)
+    shell = git_module.privileged_shell
+
+    async def cutting(*args: Any, **kwargs: Any) -> Any:
+        result = await shell(*args, **kwargs)
+        if args[1] != git_module._IDENTITIES:  # pyright: ignore[reportPrivateUsage]
+            return result
+        lines = result.stdout.split("\n")
+        if cut == "a line":
+            out = "\n".join(lines[:1] + lines[2:])
+        else:
+            out = result.stdout[len("begin\n") + 3 :]
+        return dataclasses.replace(result, stdout=out)
+
+    monkeypatch.setattr(git_module, "privileged_shell", cutting)
+    async with sandboxes({"default": env}), sample():
+        with pytest.raises(RuntimeError, match="came back incomplete"):
+            await _run(
+                swarm(
+                    [member(waiting(), name="alice"), member(waiting(), name="bob")],
+                    channels=[git(path="task")],
+                )
+            )
+    assert no_files(root(env) / "scratch")
+
+
+# A provider that stalls on a startup check unless given a deadline
+@pytest.mark.parametrize(
+    ("stalls", "refusal"),
+    [
+        ("mkdir", "could not make the directory 'task' in sandbox 'default'"),
+        ("stat", "could not inspect 'task', .* in sandbox 'default'"),
+    ],
+)
+async def test_a_startup_check_that_stalls_is_bounded_and_leaves_no_hub(
+    env: LocalSandboxEnvironment,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stalls: str,
+    refusal: str,
+) -> None:
+    make_task(env)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    shell = git_module.privileged_shell
+
+    async def stalling(*args: Any, **kwargs: Any) -> Any:
+        if stalls in args[1] and kwargs.get("timeout") is not None:
+            raise TimeoutError()
+        return await shell(*args, **kwargs)
+
+    monkeypatch.setattr(git_module, "privileged_shell", stalling)
+    async with sandboxes({"default": env}), sample():
+        with pytest.raises(RuntimeError, match=f"{refusal}: TimeoutError"):
+            await _run(
+                swarm([member(waiting(), name="alice")], channels=[git(path="task")])
+            )
+    assert [
+        p for p in tmp_path.iterdir() if p.name.startswith("inspect-swarm-hub-")
+    ] == []
+
+
+async def test_the_isolated_path_scan_is_bounded(
+    env: LocalSandboxEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stalling(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["timeout"] == 300
+        raise TimeoutError()
+
+    monkeypatch.setattr(isolation_module, "privileged_shell", stalling)
+    with pytest.raises(
+        RuntimeError,
+        match="'task' in the default sandbox did not finish within 300 seconds",
+    ):
+        await isolation_module.check_git_path(env, "task", 300)
 
 
 async def test_a_clone_linked_into_another_members_clone_is_refused(

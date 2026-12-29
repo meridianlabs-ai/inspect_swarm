@@ -621,9 +621,17 @@ bad=$(printf '%s\n' "$acls" | grep -v -e '^#' -e '^$' | head -n 1)
 
 
 # Refuses, under users isolation, a task directory members could change or redirect,
-# or a default sandbox whose default user is not root (see _GIT_PATH).
-async def check_git_path(env: SandboxEnvironment, path: str) -> None:
-    result = await privileged_shell(env, _GIT_PATH, path, user=None)
+# or a default sandbox whose default user is not root (see _GIT_PATH); `timeout` bounds
+# the scan.
+async def check_git_path(env: SandboxEnvironment, path: str, timeout: int) -> None:
+    try:
+        result = await privileged_shell(
+            env, _GIT_PATH, path, user=None, timeout=timeout
+        )
+    except TimeoutError as ex:
+        raise RuntimeError(
+            f"git channel: the check of {path!r} in the default sandbox did not finish within {timeout} seconds."
+        ) from ex
     if not result.success:
         raise RuntimeError(
             f"git channel: {path!r} in the default sandbox: {_message(result)}."

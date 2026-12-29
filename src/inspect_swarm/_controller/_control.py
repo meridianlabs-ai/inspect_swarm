@@ -802,7 +802,10 @@ class SwarmRun:
         # of the runtime lever, whichever task starts it
         # a member ended while pending ends in its task before any setup
         self._member_ctx.copy().run(
-            self._members_tg.start_soon, self._run_member, m, messages, name=m.name
+            self._members_tg.start_soon,
+            self._runtime_task,
+            functools.partial(self._run_member, m, messages),
+            name=m.name,
         )
         self._notify()
 
@@ -1330,9 +1333,10 @@ class SwarmRun:
             self._held = error
         self.stop("sample_limit")
 
-    # The controller's or the verifier's task: an error leaving it ends the swarm, so the
-    # stop guard closes as it leaves, before the task group learns of it (on asyncio, a
-    # callback later).
+    # A member's, the controller's or the verifier's task: an error leaving it ends the
+    # swarm, so the stop guard closes as it leaves, before the task group learns of it
+    # (on asyncio, a callback later). A member's covers its result's handling too, such
+    # as the answer key.
     async def _runtime_task(self, run: Callable[[], Awaitable[None]]) -> None:
         try:
             await run()
