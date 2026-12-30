@@ -106,6 +106,11 @@ def run_lines(job: dict[str, Any]) -> list[str]:
     ]
 
 
+def needed_jobs(job: dict[str, Any]) -> set[str]:
+    needs = job.get("needs", [])
+    return {needs} if isinstance(needs, str) else set(needs)
+
+
 def jobs() -> list[tuple[str, dict[str, Any], Any]]:
     return [
         (
@@ -340,7 +345,7 @@ def test_builds_use_the_hashed_toolchain_without_isolation() -> None:
         for where, job, _ in jobs()
         if job.get("uses", "").startswith(SHARED_BUILD)
     ]
-    assert shared == ["publish.yaml:build"]
+    assert shared == ["release.yaml:build"]
 
 
 # The build runs in the shared workflow, in a job with no publishing
@@ -369,12 +374,11 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
     unlinked = [
         where
         for where, job in publishers
-        for needs in [job.get("needs", [])]
-        if "build" not in ([needs] if isinstance(needs, str) else needs)
+        if "build" not in needed_jobs(job)
         or job["steps"][0].get("with") != DOWNLOAD_INPUTS
     ]
     assert unlinked == [], f"download only the shared build artifact in {unlinked}"
-    build = yaml.safe_load((WORKFLOWS / "publish.yaml").read_text())["jobs"]["build"]
+    build = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["build"]
     assert build["uses"].startswith(SHARED_BUILD), build["uses"]
     ref = build["uses"].split("@")[1].split()[0]
     assert re.fullmatch(r"[0-9a-f]{40}", ref), "pin a 40-character SHA"
@@ -389,19 +393,57 @@ def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
         if isinstance(permissions, dict)
         and cast(dict[str, str], permissions).get("id-token") == "write"
     ]
-    assert holders == ["publish.yaml:publish", "publish.yaml:docs"]
-    docs = yaml.safe_load((WORKFLOWS / "publish.yaml").read_text())["jobs"]["docs"]
+    assert holders == ["release.yaml:publish", "release.yaml:docs"]
+    docs = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["docs"]
     assert docs["permissions"] == {
         "contents": "read",
         "pages": "write",
         "id-token": "write",
     }
-    assert docs["needs"] == "publish"
-    assert docs["if"] == "${{ github.event_name == 'release' }}"
+    assert needed_jobs(docs) == {"release-please", "publish"}
     workflow, ref = docs["uses"].split("@")
     assert workflow == "meridianlabs-ai/actions/.github/workflows/publish-docs.yml"
     assert re.fullmatch(r"[0-9a-f]{40}", ref.split()[0]), "pin a 40-character SHA"
     assert docs["with"]["extras"] == "doc"
+
+
+# Releases are built, published, documented and announced only in the run of
+# the shared Release Please workflow, from the outputs it sets for a release
+# that passed its checks. No workflow starts on a release event.
+def test_releases_publish_only_from_the_checked_release_outputs() -> None:
+    triggers = {
+        path.name: [on] if isinstance(on, str) else list(on)
+        for path in workflows()
+        for workflow in [yaml.safe_load(path.read_text())]
+        for on in [workflow.get("on", workflow.get(True))]
+    }
+    assert [name for name, on in triggers.items() if "release" in on] == []
+    release = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    outputs = "needs.release-please.outputs"
+    released = f"${{{{ {outputs}.release_created && {outputs}.tag_name != '' }}}}"
+    gated = {name: job for name, job in release.items() if name != "release-please"}
+    assert set(gated) == {"build", "publish", "docs", "announce"}
+    for name, job in gated.items():
+        assert job["if"] == released, name
+        assert "release-please" in needed_jobs(job), name
+    # The build and the docs are of the release, not of the run's commit.
+    for name in ("build", "docs"):
+        assert release[name]["with"]["tag"] == f"${{{{ {outputs}.tag_name }}}}", name
+
+
+# The release check, the build's tag check and the docs' branch rule work
+# together, so the three shared workflows move to a new commit as one.
+def test_shared_release_workflows_share_one_pin() -> None:
+    release = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    pins = dict(job["uses"].split("@") for job in release.values() if "uses" in job)
+    shared = SHARED_ACTIONS + ".github/workflows/"
+    assert set(pins) == {
+        shared + "release-please-python.yml",
+        shared + "build-python-dist.yml",
+        shared + "publish-docs.yml",
+    }
+    [pin] = set(pins.values())
+    assert re.fullmatch(r"[0-9a-f]{40}", pin), "pin a 40-character SHA"
 
 
 def test_no_workflow_opts_out_of_the_cooldown() -> None:

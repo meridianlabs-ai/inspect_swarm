@@ -556,4 +556,4 @@ None.
 
 Noticed while planning and left out, for Ransom to file if wanted:
 
-- **A docs-publishing workflow.** Since added: `publish.yaml` deploys the site to GitHub Pages with each release ([CONTRIBUTING.md Documentation](../CONTRIBUTING.md#documentation)).
+- **A docs-publishing workflow.** Since added: `release.yaml` deploys the site to GitHub Pages with each release ([CONTRIBUTING.md Documentation](../CONTRIBUTING.md#documentation)).
