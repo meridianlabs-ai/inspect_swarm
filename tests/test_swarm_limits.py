@@ -9,7 +9,6 @@ import anyio
 import pytest
 from inspect_ai import Task, eval  # pyright: ignore[reportUnknownVariableType]
 from inspect_ai._sentinel._scope import sentinel_solving
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import Agent, AgentState, agent, react, run
 from inspect_ai.dataset import Sample
@@ -51,7 +50,6 @@ from inspect_ai.util._limit import (
     _MessageLimit,
     _TimeLimit,
     _TokenLimit,
-    suspend_cost_limit,
     suspend_token_limit,
 )
 from inspect_ai.util._limit_overrides import (
@@ -62,6 +60,7 @@ from inspect_ai.util._limit_overrides import (
 from inspect_swarm import (
     Budget,
     Controller,
+    Member,
     StopReason,
     SwarmControl,
     Verdict,
@@ -332,9 +331,7 @@ def approver(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "suspend", [suspend_token_limit, suspend_cost_limit], ids=["token", "cost"]
-)
+@pytest.mark.parametrize("suspend", [suspend_token_limit], ids=["token"])
 async def test_the_soft_stop_refuses_the_next_suspended_call(
     suspend: Callable[[], AbstractContextManager[None]],
 ) -> None:
@@ -1367,12 +1364,9 @@ def test_a_sample_limit_leaves_the_ledger_and_the_provisional_answer(
     # the ledger
     ledger = SwarmLedger.model_validate(sample.store[LEDGER_KEY])
     assert ledger.stop_reason == ("sample_limit" if held else None)
-    assert ledger.ended_by == (
-        "operator" if limit == "operator" else f"sample_limit:{limit}"
-    )
+    # only a held limit names the end; Inspect records the others on the sample
+    assert ledger.ended_by == ("sample_limit:message" if held else None)
     assert ledger.interrupted == (not held)
-    if not held:
-        assert not ledger.total_complete
     assert {m.name: m.status for m in ledger.members} == {
         "early": "submitted",
         "busy": "sample_limit:message" if held else "cancelled",
@@ -1395,9 +1389,8 @@ def cleanup_crash() -> Agent:
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_error_after_a_sample_limit_records_an_unknown_end() -> None:
-    # the error and the sample's limit cannot be ordered from what they show, so
-    # neither is recorded as the end; Inspect records the crash
+async def test_a_cleanup_error_after_a_sample_limit_records_no_end() -> None:
+    # no limit was held, so nothing is recorded as the end; Inspect records the crash
     ledgers: list[SwarmLedger] = []
     # bare on asyncio, grouped with the cancellation on trio
     with pytest.raises(BaseException) as raised:
@@ -1413,15 +1406,13 @@ async def test_a_cleanup_error_after_a_sample_limit_records_an_unknown_end() -> 
     [ledger] = ledgers
     assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
         None,
-        "unknown",
+        None,
         True,
     )
 
 
 @pytest.mark.anyio
-async def test_a_cancellation_the_sample_does_not_explain_records_an_unknown_end() -> (
-    None
-):
+async def test_a_cancellation_from_outside_records_no_end() -> None:
     ledgers: list[SwarmLedger] = []
     async with sample():
         with anyio.move_on_after(0.01):
@@ -1434,9 +1425,12 @@ async def test_a_cancellation_the_sample_does_not_explain_records_an_unknown_end
     [ledger] = ledgers
     assert (ledger.stop_reason, ledger.ended_by, ledger.interrupted) == (
         None,
-        "unknown",
+        None,
         True,
     )
+    # the cancellation ended work with no call outstanding, so nothing is missing
+    assert ledger.calls.errored == 0
+    assert ledger.total_complete and ledger.attribution_complete
 
 
 @contextmanager
@@ -1689,12 +1683,12 @@ def leaves_work_that_stops_itself() -> Agent:
 
 
 @pytest.mark.anyio
-async def test_background_work_cancelled_beside_its_stop_of_itself_is_counted(
-    anyio_backend: str,
-) -> None:
+async def test_background_work_cancelled_beside_its_stop_of_itself_leaves_the_member_submitted() -> (
+    None
+):
     # the drain cancels the work, and the owner removes the child's stop of itself
-    # from the work's group. Trio keeps the cancellation beside it, which is counted,
-    # so the totals are not complete; asyncio's group holds the stop alone
+    # from the work's group. Trio keeps the cancellation beside it; asyncio's group
+    # holds the stop alone. Either way the member keeps its status
     async with sample():
         await swarm(
             member(leaves_work_that_stops_itself()),
@@ -1704,9 +1698,8 @@ async def test_background_work_cancelled_beside_its_stop_of_itself_is_counted(
         ledger = _ledger()
     [line] = ledger.members
     assert line.status == "submitted"
-    cancelled = 1 if anyio_backend == "trio" else 0
-    assert (line.background_started, line.background_cancelled) == (1, cancelled)
-    assert ledger.total_complete is (cancelled == 0)
+    assert line.background_started == 1
+    assert ledger.total_complete
 
 
 @pytest.mark.anyio
@@ -1929,129 +1922,102 @@ async def test_a_cap_reached_in_a_controllers_tool_call_stops_the_swarm(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
-@pytest.mark.parametrize("priced", ["name", "canonical"])
-async def test_the_cost_check_looks_a_model_up_as_metering_does(
-    form: str, priced: str
-) -> None:
-    # a live model (a factory's arg) is found under its name or its canonical name, as
-    # metering finds it; a built member's model is known only by its logged name
-    model = get_model(f"mockllm/m-{uuid4().hex}", memoize=False)
-    assert model.canonical_name() != str(model)
-    set_model_info(
-        str(model) if priced == "name" else model.canonical_name(),
-        ModelInfo(
-            cost=ModelCost(input=0, output=1, input_cache_write=0, input_cache_read=0)
-        ),
-    )
-    record = (
-        member(generator(model))
-        if form == "built"
-        else member(generator, args={"model": model})
-    )
-    agent_swarm = swarm(record, channels=[], budget=Budget(cost=10.0))
-    if form == "built" and priced == "canonical":
-        with pytest.raises(PrerequisiteError, match="use the member's factory form"):
-            await run_swarm(agent_swarm)
-    else:
-        stop = await run_swarm(agent_swarm)
-        assert statuses(stop) == {"generator": "submitted"}
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
 @pytest.mark.parametrize(
-    "budget, sample_cost",
+    "limits, budget, sample_cost, factory",
     [
-        pytest.param(Budget(cost=10.0), None, id="swarm-cap"),
-        # no swarm cap, but the sample's cost limit would never see an unpriced call
-        pytest.param(Budget(derive=False), 10.0, id="sample-limit"),
+        pytest.param([cost_limit(1.0)], Budget(), None, False, id="member-limit"),
+        pytest.param([], Budget(cost=10.0), None, False, id="swarm-cap"),
+        pytest.param([], Budget(cost=10.0), None, True, id="swarm-cap-factory"),
+        pytest.param([], Budget(derive=False), 10.0, False, id="sample-limit"),
     ],
 )
-async def test_the_cost_check_refuses_an_unpriced_model(
-    form: str, budget: Budget, sample_cost: float | None
+async def test_an_unpriced_call_under_a_cost_limit_fails_the_swarm(
+    limits: list[Limit], budget: Budget, sample_cost: float | None, factory: bool
 ) -> None:
+    # Inspect refuses the call before dispatch, and the error is not a limit, so it is
+    # foreign
     script = Script()
     model = scripted_model(script)
-    record = (
-        member(generator(model))
-        if form == "built"
-        else member(generator, args={"model": model})
-    )
-    with pytest.raises(PrerequisiteError, match="Missing cost data"):
-        await run_swarm(swarm(record, channels=[], budget=budget), cost=sample_cost)
-    assert script.calls == 0
-
-
-@pytest.mark.anyio
-async def test_an_unpriced_call_under_a_member_cost_limit_fails_the_swarm() -> None:
-    # no swarm cap or sample cost limit, so the start check does not apply; Inspect
-    # refuses the call before dispatch, and the error is not a limit, so it is foreign
-    script = Script()
-    async with sample():
+    async with sample(cost=sample_cost):
         with pytest.raises(UnmeteredCallError):
             await swarm(
-                member(generator(scripted_model(script)), limits=[cost_limit(1.0)]),
+                member(generator, args={"model": model}, limits=limits)
+                if factory
+                else member(generator(model), limits=limits),
                 channels=[],
+                budget=budget,
             )(AgentState(messages=[ChatMessageUser(content="task")]))
         ledger = _ledger()
-    assert script.calls == 0
+    assert script.started == 0
     assert [m.status for m in ledger.members] == ["errored"]
 
 
-@agent
-def default_model_generator(model: str = "mockllm/unpriced-default") -> Agent:
-    # a factory whose model has a default other than None, which no registered agent has
-    return generator(get_model(model, memoize=False))
+_DEFAULT_MODEL = "mockllm/default-model-generator"
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
-@pytest.mark.parametrize("model", ["default", "explicit"])
-async def test_the_cost_check_refuses_a_member_using_its_default_model(
-    form: str, model: str
-) -> None:
-    args = {"model": str(scripted_model(cost=1.0))} if model == "explicit" else {}
-    record = (
-        member(default_model_generator(**args))
-        if form == "built"
-        else member(default_model_generator, args=args)
+def _price(name: str) -> None:
+    # $1 a call
+    set_model_info(
+        name,
+        ModelInfo(
+            cost=ModelCost(
+                input=0,
+                output=1_000_000 / TOKENS_PER_CALL,
+                input_cache_write=0,
+                input_cache_read=0,
+            )
+        ),
     )
-    agent_swarm = swarm(record, channels=[], budget=Budget(cost=10.0))
-    if model == "default":
-        with pytest.raises(PrerequisiteError, match="default of its model parameter"):
-            await run_swarm(agent_swarm)
-    else:
-        stop = await run_swarm(agent_swarm)
-        assert statuses(stop) == {"default_model_generator": "submitted"}
 
 
 @agent
-def delegator(model: Agent | Model) -> Agent:
-    # react's model may be an agent it delegates its calls to
-    if isinstance(model, Model):
-        return generator(model)
+def default_model_generator(model: str = _DEFAULT_MODEL) -> Agent:
+    return generator(get_model(model, memoize=False, custom_outputs=Script()))
+
+
+@agent
+def delegator(model: Agent) -> Agent:
+    # as react() delegates its calls to an agent given as its model
     return model
 
 
+def _with_default_model() -> Member:
+    _price(_DEFAULT_MODEL)
+    return member(default_model_generator)
+
+
+def _priced_by_canonical_name() -> Member:
+    model = scripted_model()
+    assert model.canonical_name() != str(model)
+    _price(model.canonical_name())
+    return member(generator(model))
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("form", ["built", "factory"])
-@pytest.mark.parametrize("model", ["agent", "model"])
-async def test_the_cost_check_refuses_a_model_argument_it_cannot_price(
-    form: str, model: str
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(_with_default_model, id="default-model"),
+        pytest.param(
+            lambda: member(
+                delegator, args={"model": generator(scripted_model(cost=1.0))}
+            ),
+            id="agent-as-model",
+        ),
+        pytest.param(_priced_by_canonical_name, id="canonical-price"),
+    ],
+)
+async def test_a_priced_member_runs_and_is_charged_under_a_cost_cap(
+    build: Callable[[], Member],
 ) -> None:
-    priced = scripted_model(cost=1.0)
-    args = {"model": generator(priced) if model == "agent" else priced}
-    record = (
-        member(delegator(**args)) if form == "built" else member(delegator, args=args)
-    )
-    agent_swarm = swarm(record, channels=[], budget=Budget(cost=10.0))
-    if model == "agent":
-        with pytest.raises(PrerequisiteError, match="not a model name or Model"):
-            await run_swarm(agent_swarm)
-    else:
-        stop = await run_swarm(agent_swarm)
-        assert statuses(stop) == {"delegator": "submitted"}
+    # members whose price cannot be told from their configuration
+    async with sample():
+        await swarm(build(), channels=[], budget=Budget(cost=10.0))(
+            AgentState(messages=[ChatMessageUser(content="task")])
+        )
+        [line] = _ledger().members
+    assert line.status == "submitted"
+    assert line.meter.cost == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -2380,25 +2346,12 @@ async def test_a_bridged_members_kept_limits_combine(
     assert line.bridged and line.status == status
 
 
-@agent
-def cost_suspended(inner: Agent) -> Agent:
-    # runs `inner` with cost metering suspended
-    async def execute(state: AgentState) -> AgentState:
-        with suspend_cost_limit():
-            return await inner(state)
-
-    return execute
-
-
 @pytest.mark.anyio
-@pytest.mark.parametrize("suspended", [False, True])
-async def test_a_stop_leads_a_bridged_members_kept_token_error(
-    suspended: bool,
-) -> None:
+async def test_a_stop_leads_a_bridged_members_kept_token_error() -> None:
     # the member's first call crosses its token limit, which the bridge keeps; the
     # controller then closes the member's lever before the CLI retries. The lever,
-    # entered before the member's limits, leads the kept limits through whichever of
-    # its gates raises, so the member ends stopped
+    # entered before the member's limits, leads the kept limits through its gate, so
+    # the member ends stopped
     replied = anyio.Event()
     resume = anyio.Event()
     script = Script()
@@ -2420,7 +2373,7 @@ async def test_a_stop_leads_a_bridged_members_kept_token_error(
     stop = await run_swarm(
         swarm(
             member(
-                cost_suspended(agent_cli) if suspended else agent_cli,
+                agent_cli,
                 name="cli",
                 bridged=True,
                 limits=[token_limit(TOKENS_PER_CALL // 2)],
@@ -2668,9 +2621,9 @@ async def test_without_derived_caps_a_sample_cost_limit_raises_ahead_of_a_swarm_
         return "all_done"
 
     agent = cli(model, calls=None) if bridged else generator(model, calls=None)
-    # a split needs a second member, which is never started; a cost cap needs its model's price
+    # a split needs a second member, which is never started, so its model needs no price
     sibling = (
-        [member(generator(scripted_model(cost=CALL_COST)), name="sibling")]
+        [member(generator(scripted_model()), name="sibling")]
         if budget.split != "pool"
         else []
     )
@@ -3207,11 +3160,7 @@ async def test_a_cancellation_grouped_with_a_held_limit_ends_the_final_step(
                 )
         ledger = _ledger()
     assert scope.cancelled_caught and len(calls) == 2
-    assert (ledger.ended_by, ledger.interrupted, ledger.final_cancelled) == (
-        "sample_limit:turn",
-        True,
-        True,
-    )
+    assert (ledger.ended_by, ledger.interrupted) == ("sample_limit:turn", True)
 
 
 @pytest.mark.anyio
@@ -3263,8 +3212,7 @@ async def test_the_watch_holds_a_sample_limit_reached_with_an_explicit_cap(
 
 @agent
 def _idles(model: Model, seconds: float) -> Agent:
-    # waits, as a member in a long tool call does, with a priced model for the swarm's
-    # cost check
+    # waits, as a member in a long tool call does
     async def execute(state: AgentState) -> AgentState:
         await anyio.sleep(seconds)
         state.output = ModelOutput.from_content(str(model), "done")
@@ -3482,12 +3430,22 @@ _NO_CAPS: dict[str, float | None] = {"cost": None, "tokens": None, "time": None}
 
 
 @pytest.mark.parametrize(
-    "limits, budget, calls, caps, stop_reason",
+    "limits, budget, judge_cost, calls, caps, stop_reason",
     [
         # the solver's one call spends exactly the sample's cost and token limits
         (
             {"cost_limit": 1.0, "token_limit": TOKENS_PER_CALL},
             Budget(),
+            1.0,
+            5,
+            _NO_CAPS,
+            "submitted",
+        ),
+        # no cost limit is active, so an unpriced judge's calls are not refused
+        (
+            {"cost_limit": 1.0, "token_limit": TOKENS_PER_CALL},
+            Budget(),
+            None,
             5,
             _NO_CAPS,
             "submitted",
@@ -3497,6 +3455,7 @@ _NO_CAPS: dict[str, float | None] = {"cost": None, "tokens": None, "time": None}
         (
             {"cost_limit": 2.5, "token_limit": 3 * TOKENS_PER_CALL, "time_limit": 60},
             Budget(),
+            1.0,
             5,
             _NO_CAPS,
             "submitted",
@@ -3504,17 +3463,19 @@ _NO_CAPS: dict[str, float | None] = {"cost": None, "tokens": None, "time": None}
         (
             {"cost_limit": 1.0, "token_limit": TOKENS_PER_CALL},
             Budget(cost=2.5),
+            1.0,
             3,
             {**_NO_CAPS, "cost": 2.5},
             "swarm_cap",
         ),
     ],
-    ids=["spent", "left", "explicit-cost"],
+    ids=["spent", "unpriced-judge", "left", "explicit-cost"],
 )
 def test_a_scorers_swarm_derives_no_caps(
     tmp_path: Path,
     limits: dict[str, Any],
     budget: Budget,
+    judge_cost: float | None,
     calls: int,
     caps: dict[str, float | None],
     stop_reason: str,
@@ -3525,7 +3486,9 @@ def test_a_scorers_swarm_derives_no_caps(
     model = scripted_model(cost=1.0)
     script = Script()
     judge = swarm(
-        member(generator(scripted_model(script, cost=1.0), calls=5), name="judge"),
+        member(
+            generator(scripted_model(script, cost=judge_cost), calls=5), name="judge"
+        ),
         channels=[],
         budget=budget,
     )
@@ -3554,5 +3517,6 @@ def test_a_scorers_swarm_derives_no_caps(
     assert log.status == "success"
     [ledger] = ledgers
     assert script.calls == calls
+    assert ledger.calls.unpriced == (calls if judge_cost is None else 0)
     assert ledger.caps == caps
     assert ledger.stop_reason == stop_reason

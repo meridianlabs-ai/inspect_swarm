@@ -2,7 +2,6 @@ import json
 import logging
 import time
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -17,16 +16,12 @@ from inspect_ai.event import (
     SpanBeginEvent,
     ToolEvent,
 )
-from inspect_ai.log._samples import sample_active
 from inspect_ai.log._transcript import transcript
-from inspect_ai.model import ModelAPI, ModelUsage
-from inspect_ai.model._model import (
-    CollectedGeneration,
-    collect_model_events,
-    sample_model_usage,
-)
+from inspect_ai.model import ModelUsage
+from inspect_ai.model._model import sample_model_usage
 from inspect_ai.scorer import Value
 from inspect_ai.util import Limit, current_span_id, sample_limits
+from inspect_ai.util._limit import usage_reported
 from inspect_ai.util._sandbox._framework_operation import (
     in_framework_sandbox_operation,
 )
@@ -64,13 +59,10 @@ class Meter(BaseModel):
     model_config = ConfigDict(use_attribute_docstrings=True)
 
     usage: ModelUsage
-    """Token usage of the calls recorded, except those made while token metering was suspended (approval and review calls)."""
+    """Token usage of the calls recorded. A call made while token metering was suspended adds no tokens here."""
 
     cost: float
-    """Cost in dollars of the priced calls recorded, including those made while token metering was suspended. A call made while cost metering was suspended adds no cost here; its cost stays in the sample's usage and is unattributed."""
-
-    suspended_cost: float
-    """The part of `cost` recorded while token metering was suspended (approval and review calls)."""
+    """Cost in dollars of the priced calls recorded. A call made while cost metering was suspended adds no cost here; its cost stays in the sample's usage and is unattributed. Approval, review and in-process sentinel calls run with both suspended, so they add neither."""
 
 
 class Calls(BaseModel):
@@ -88,10 +80,10 @@ class Calls(BaseModel):
     """Model events replayed from the cache (`cache="read"`). They cost nothing."""
 
     errored: int = 0
-    """Model calls that ended in an error or were cancelled, plus the requests a provider's client retried inside one call. Their usage is unknown."""
+    """Model calls whose last event showed an error or was still pending when the ledger closed, plus the requests a provider's client retried inside one call. Their usage is unknown."""
 
     no_usage: int = 0
-    """Model calls that completed with output but no usage."""
+    """Model calls that completed with no usage report or no positive input, output, total, cache-read or cache-write token count. Reasoning tokens alone do not qualify."""
 
     unpriced: int = 0
     """Model calls that completed with usage but no cost (`total_cost` is `None`)."""
@@ -123,9 +115,6 @@ class MemberLedger(BaseModel):
     background_started: int = 0
     """Tasks the member's agent started with `background()`, such as `deepagent()` background subagents."""
 
-    background_cancelled: int = 0
-    """Of `background_started`, the tasks that were cancelled: still running when the member's drain ended, or cancelled by an error from the member's work or by the hard stop."""
-
     end_origin: str | None = None
     """Who asked the member to end, when an end request decided how it ended, as `MemberResult.end_origin`. `None` when no end request did."""
 
@@ -135,12 +124,12 @@ class SwarmLedger(BaseModel):
 
     The swarm writes its ledger once, when it ends, to the sample store as `inspect_swarm:ledger` and as a `SwarmEvent` of kind `ledger` whose `data` is the store entry. Read it from a sample with `swarm_ledger()`.
 
-    The store entry's shape follows `version`. This inspect_swarm reads version 1 only.
+    The store entry's shape follows `version`. This inspect_swarm writes version 2 and reads versions 1 and 2. A version 1 ledger reads without the fields version 2 dropped, and its `total_complete` and `ended_by` keep version 1's meanings.
     """
 
     model_config = ConfigDict(use_attribute_docstrings=True)
 
-    version: Literal[1] = 1
+    version: Literal[1, 2] = 2
     """Format version of the ledger."""
 
     budget: Budget
@@ -179,9 +168,6 @@ class SwarmLedger(BaseModel):
     unpriced_models: list[str]
     """Models in `sample_delta` with tokens but no cost."""
 
-    native_compaction_classes: list[str]
-    """The `ModelAPI` classes that override `compact()`, among those of the models the swarm's generations used. Native compaction emits model events, but the ledger still marks the totals incomplete whenever this list is nonempty."""
-
     overshoot: dict[str, float]
     """How far usage at the end went past each cap, keyed by `cost`, `tokens` and `time`. Only kinds over their cap appear."""
 
@@ -189,19 +175,13 @@ class SwarmLedger(BaseModel):
     """The reason the swarm stopped its members, from the first stop begun: `sample_limit` when a sample token, cost, turn or message limit began it. `None` when no stop began, and in place of `operator` when the swarm failed or was cancelled."""
 
     ended_by: str | None
-    """The sample limit (`sample_limit:<type>`) or operator interrupt (`operator`) that ended the swarm, even during its own stop. A sample limit the swarm stopped on is named however the swarm then ended. `unknown` when an outside cause may have ended it but cannot be named. `None` when nothing from outside ended it."""
+    """The first sample limit the swarm held (`sample_limit:<type>`), however the swarm then ended. `None` when it held none. `ended_by` names only a sample limit the swarm held. Other outside causes, such as an operator interruption, are recorded on the sample by Inspect, not in the ledger."""
 
     interrupted: bool
     """An error or a cancellation ended the swarm before or during its final step. A sample limit the swarm stopped on does not, even when it ended the final step."""
 
-    final_cancelled: bool
-    """The final step was cancelled."""
-
-    resumed: bool
-    """The sample resumed from a checkpoint, so the swarm restarted its caps from zero. Swarms now refuse checkpointing, so only logs from earlier versions can have it true."""
-
     total_complete: bool
-    """No call is known to be missing from the swarm's usage and cost: no member, member background task or final step was cancelled, the swarm was not interrupted, every call completed with priced usage, every model in `sample_delta` is priced, and no model the swarm generated with can compact natively."""
+    """No call is known to be missing from the swarm's usage and cost: every model event in the swarm's span tree completed with priced usage, the swarm meter recorded no call with usage but no cost, and every model in `sample_delta` is priced. A request retried by the provider client counts as an error even when the model event completes with priced usage. Cache replays incur no new charge and need no usage report. Completeness relies on the prices Inspect records: a native compaction served by a fallback model can be priced at the requested model's rate and still count as complete. The ledger counts the model events it observes before it closes, so a cancelled attempt whose event is published later can be missing even when `total_complete` is true."""
 
     attribution_complete: bool
     """`total_complete`, and the swarm meter recorded all the sample used over the swarm's lifetime: `unattributed` is zero, to within rounding."""
@@ -218,7 +198,6 @@ class MemberAccount:
     span_id: str | None
     cancelled: bool
     background_started: int
-    background_cancelled: int
     # the model calls in flight when a stop or an end cancelled one of the member's
     # boundary callback chains, by event id
     cancelled_calls: Sequence[str] = ()
@@ -411,22 +390,12 @@ def _comm_record(event: CommunicationEvent) -> CommRecord:
 
 # The ledger's view of the swarm's interval: what it reads when the swarm starts, and
 # the ledger it builds from that and the runtime's state when the swarm ends. `roster`
-# is the swarm's members, for the critical path; a resumed sample records none, since
-# its transcript receives the earlier attempt's events, counted before they are notified
-# and about commits this run did not make.
+# is the swarm's members, for the critical path.
 class LedgerInterval:
     def __init__(self, *, roster: Collection[str]) -> None:
-        self._resumed = sample_resumed()
-        self._events = EventLog(None if self._resumed else PathLog(roster))
-        # the generations started in the swarm's context, members' and the runtime's
-        # included, with the models that made them; each transcript event moves those
-        # collected so far into the classes, so the list does not keep their events
-        # alive for the whole swarm
-        self._classes: set[str] = set()
-        self._collecting = ExitStack()
-        self._generations = self._collecting.enter_context(collect_model_events())
+        self._events = EventLog(PathLog(roster))
         self._unsubscribe = transcript()._subscribe(  # pyright: ignore[reportPrivateUsage]
-            self._observe
+            self._events
         )
         self._span_id = current_span_id()
         self._start_usage = _usage_snapshot()
@@ -445,16 +414,6 @@ class LedgerInterval:
     def events(self) -> EventLog:
         return self._events
 
-    def _observe(self, event: Event) -> None:
-        self._events(event)
-        self._take_generations()
-
-    # moves the generations collected so far into the native compaction classes
-    def _take_generations(self) -> None:
-        if self._generations:
-            self._classes |= native_compaction_classes(self._generations)
-            self._generations.clear()
-
     # the model calls in flight now, by event id
     def pending_calls(self) -> list[str]:
         return [uuid for uuid, call in self._events.calls.items() if call.pending]
@@ -463,7 +422,6 @@ class LedgerInterval:
     # however the swarm ends
     def close(self) -> None:
         self._unsubscribe()
-        self._collecting.close()
 
     # where the spans of the interval lie, given the spans of the members that entered one
     def places(self, member_spans: Mapping[str, str]) -> "SpanPlaces":
@@ -482,7 +440,6 @@ class LedgerInterval:
         stop_reason: str | None,
         ended_by: str | None,
         interrupted: bool,
-        final_cancelled: bool,
     ) -> SwarmLedger:
         # synchronous, so that it runs under cancellation too
         self.close()
@@ -504,8 +461,6 @@ class LedgerInterval:
             logger.error(
                 f"The swarm's ledger does not reconcile with the sample's usage: the swarm meter recorded more than the sample did over the swarm's lifetime. Unattributed: {unattributed.model_dump(exclude_none=True)}."
             )
-        self._take_generations()
-        classes = sorted(self._classes)
         member_ledgers = [
             MemberLedger(
                 name=m.name,
@@ -515,23 +470,19 @@ class LedgerInterval:
                 calls=member_calls.get(m.name, Calls()),
                 cancelled=m.cancelled or self._in_flight(m, places),
                 background_started=m.background_started,
-                background_cancelled=m.background_cancelled,
                 end_origin=m.end_origin,
             )
             for m in members
         ]
+        # judged from the observed calls and from prices in both the swarm meter and the
+        # sample usage delta: a call cancelled in flight leaves an error event, and one
+        # still pending counts as errored, so cancellation needs no condition of its own
         total_complete = (
-            # a cancelled agent loop, background ones included, may have had work in
-            # flight that left no trace
-            not any(m.cancelled or m.background_cancelled for m in member_ledgers)
-            and not interrupted
-            and not final_cancelled
-            and calls.errored == 0
+            calls.errored == 0
             and calls.no_usage == 0
             and calls.unpriced == 0
             and swarm.token_node.unpriced_calls == 0
             and not unpriced_models
-            and not classes
         )
         attribution_complete = (
             total_complete
@@ -552,13 +503,10 @@ class LedgerInterval:
             sample_delta=delta,
             unattributed=unattributed,
             unpriced_models=unpriced_models,
-            native_compaction_classes=classes,
             overshoot=_overshoot(caps, time_cap, time.monotonic() - self._start_time),
             stop_reason=stop_reason,
             ended_by=ended_by,
             interrupted=interrupted,
-            final_cancelled=final_cancelled,
-            resumed=self._resumed,
             total_complete=total_complete,
             attribution_complete=attribution_complete,
         )
@@ -633,7 +581,8 @@ def count_call(calls: Calls, call: CallRecord) -> None:
         calls.errored += 1
     else:
         calls.calls += 1
-        if call.usage is None:
+        if call.usage is None or not usage_reported(call.usage):
+            # an empty report, which Inspect can price at $0, is no report
             calls.no_usage += 1
         elif call.usage.total_cost is None:
             # read when the swarm ends: Inspect prices a call's usage in place,
@@ -641,33 +590,10 @@ def count_call(calls: Calls, call: CallRecord) -> None:
             calls.unpriced += 1
 
 
-# The ModelAPI classes that override compact(), among those of the models that made
-# the generations. Native compaction emits model events, but the ledger keeps this
-# capability check and marks the totals incomplete for any class found; a model that
-# compacted without generating is not seen.
-def native_compaction_classes(generations: Sequence[CollectedGeneration]) -> set[str]:
-    found: set[str] = set()
-    for generation in generations:
-        cls = type(generation.model.api)
-        if cls.compact is not ModelAPI.compact:
-            found.add(f"{cls.__module__}.{cls.__qualname__}")
-    return found
-
-
-def sample_resumed() -> bool:
-    # inspect_ai keeps the resume signal on the sample's checkpointer setup only
-    active = sample_active()
-    if active is None:
-        return False
-    resume = getattr(active.checkpointer, "_resume_checkpoint", None)
-    return resume is not None and resume.attempt != "initial"
-
-
 def _meter(meter: MeterNodes) -> Meter:
     return Meter(
         usage=meter.token_node.model_usage.model_copy(),
         cost=meter.cost_node.usage,
-        suspended_cost=meter.cost_node.suspended_cost,
     )
 
 

@@ -248,7 +248,7 @@ def member(
 
     Scoring with member sandboxes. The task's scorers run after the swarm, outside every member, where `sandbox()` is `default`. A scorer that grades the members' work names each member's sandbox itself, as in `sandbox("agent-1")`, and the `sandbox` field of each member in the swarm's result record says which member used which.
 
-    Background work belongs to the member. Work its agent starts with `background()`, such as `deepagent(background=...)` subagents, spends through the member's limits and share, and is the member's in the ledger. When the member's agent returns, the swarm stops the background work from starting model calls, gives it the swarm's grace period to finish calls and tool calls in flight, and cancels what is left. The member ends after that, with the status its agent ended with; `Budget.grace=0` cancels background work at once. A member time limit bounds its agent only: after the agent returns, its background work gets the grace period too, and the cancelled work's cleanup is awaited. Background work must be started by the agent while it runs; a factory that starts it while building the agent makes the member `errored`. A sourceless custom limit error raised in background work ends only the task that raised it; the member's agent and its other background work continue. Work started outside `background()` (an `asyncio` task, a process left running in the sandbox) is not stopped.
+    Background work belongs to the member. Work its agent starts with `background()`, such as `deepagent(background=...)` subagents, spends through the member's limits and share, and is the member's in the ledger. When the member's agent returns, the swarm stops the background work from starting model calls, except calls made with cost metering suspended, gives it the swarm's grace period to finish calls and tool calls in flight, and cancels what is left. The member ends after that, with the status its agent ended with; `Budget.grace=0` cancels background work at once. A member time limit bounds its agent only: after the agent returns, its background work gets the grace period too, and the cancelled work's cleanup is awaited. Background work must be started by the agent while it runs; a factory that starts it while building the agent makes the member `errored`. A sourceless custom limit error raised in background work ends only the task that raised it; the member's agent and its other background work continue. Work started outside `background()` (an `asyncio` task, a process left running in the sandbox) is not stopped.
 
     ACP agents, which wait for their caller to drive them rather than returning, are refused: a built one when `member()` is called, and a factory's when the member is built.
 
@@ -476,13 +476,12 @@ def persistent_refusal(agent: Agent, name: str) -> ValueError | None:
 
 
 # What the member wrapper leaves on the member's run record: the state the agent
-# returned, set before the drain, which may raise, and the counts of its background
+# returned, set before the drain, which may raise, and the count of its background
 # work, set after the owner has ended it.
 @dataclass
 class MemberOutcome:
     state: AgentState | None = None
     background_started: int = 0
-    background_cancelled: int = 0
 
 
 # The member wrapper. Runs the member on `state` with `input` as its conversation, in
@@ -715,9 +714,8 @@ async def _run_member(
                     gate.draining = True
                     await _drain(name, owner, lever, grace)
             finally:
-                # after the owner has ended its work, so its cancellations are counted
+                # after the owner has ended its work
                 outcome.background_started = owner.started
-                outcome.background_cancelled = owner.cancelled
         if called and gate.unsupervised() and (returned or own is not None):
             # a callback registered while the member's background work drained, which
             # never ran; nothing awaits between here and the member's end

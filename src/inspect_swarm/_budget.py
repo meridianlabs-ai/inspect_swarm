@@ -1,6 +1,6 @@
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -8,13 +8,9 @@ from typing import Literal
 
 import anyio
 import anyio.lowlevel
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import is_registry_object, registry_info
 from inspect_ai.agent import Agent, AgentChannel
-from inspect_ai.model import Model, ModelUsage
-from inspect_ai.model._model_info import (
-    _get_model_info_direct,  # pyright: ignore[reportPrivateUsage]
-)
+from inspect_ai.model import ModelUsage
 from inspect_ai.util import Limit, LimitExceededError, SampleLimits, sample_limits
 from inspect_ai.util._limit import (
     _CostLimit,  # pyright: ignore[reportPrivateUsage]
@@ -353,30 +349,6 @@ def _token_shares(cap: int, fractions: Sequence[Fraction]) -> list[int]:
     return shares
 
 
-def check_cost_data(
-    models: Sequence[str | Model], *, built: Set[str] = frozenset()
-) -> None:
-    # run at swarm start when a swarm cost cap or a sample cost limit applies, as Inspect does for the task's models.
-    # The lookup is the one metering uses at generation time, cached by the model's
-    # string, so the check and the price charged agree. Two configurations that share
-    # a model string share that cached price, as they do under Inspect's cost_limit.
-    # `built` names the models of built members, known only by their logged name.
-    missing = list(
-        dict.fromkeys(
-            str(model)
-            for model in models
-            if (info := _get_model_info_direct(model)) is None or info.cost is None
-        )
-    )
-    if missing:
-        remedy = "Use set_model_cost() or --model-cost-config to configure pricing."
-        if any(name in built for name in missing):
-            remedy += " A built member's model is looked up by its name alone; to look it up as configured, use the member's factory form, member(factory, args={'model': ...})."
-        raise PrerequisiteError(
-            f"A swarm cost cap or a sample cost limit requires cost data for every member's model. Missing cost data for: {', '.join(missing)}. {remedy}"
-        )
-
-
 def is_bridged(agent: Agent, bridged: bool | None) -> bool:
     # an explicit declaration wins; otherwise inspect_swe's agents are bridged
     if bridged is not None:
@@ -531,9 +503,6 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         # since the sample-limit watch stops the swarm at the same budget
         self.testing = testing
         self.unpriced_calls = 0
-        # a lever's stop gate for calls made while cost metering is suspended, when
-        # Inspect skips the cost tree and its gate there
-        self.reason: str | None = None
 
     @property
     def model_usage(self) -> ModelUsage:
@@ -548,9 +517,6 @@ class SwarmTokenNode(SwarmNode, _TokenLimit):
         if self.hold is not None:
             self._watch(raise_for_equal)
         total = self._metering.value(self._usage)
-        if self.reason is not None and cost_limit_tree.is_suspended():
-            self.exceeded("custom", "token", total, total, "", self.reason)
-            return
         limit = self.limit
         if (
             self.testing
@@ -577,16 +543,9 @@ class SwarmCostNode(SwarmNode, _CostLimit):
         self.role = role
         # as the token node's
         self.testing = testing
-        # the part of the cost recorded while token metering was suspended
-        self.suspended_cost = 0.0
         # a lever's stop gate: once closed, the node refuses every call it is checked
         # for, and raises after a call in flight
         self.reason: str | None = None
-
-    def record(self, cost: float) -> None:
-        super().record(cost)
-        if token_limit_tree.is_suspended():
-            self.suspended_cost += cost
 
     def _check_self(self, raise_for_equal: bool = False) -> None:
         if self.hold is not None:
@@ -645,11 +604,10 @@ class Lever(MeterNodes):
         return self.cost_node.reason
 
     def close(self, reason: str) -> None:
-        # closes the stop gate on both nodes, so a call is refused whichever tree is
-        # suspended; the first reason stays
+        # closes the stop gate, on the cost node: a call checked against the cost tree
+        # is refused; the first reason stays
         if self.cost_node.reason is None:
             self.cost_node.reason = reason
-            self.token_node.reason = reason
 
     def stop_error(self, reason: str) -> LimitExceededError:
         # closes the lever and returns the error its next check would raise, for the

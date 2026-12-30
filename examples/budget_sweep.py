@@ -1,10 +1,10 @@
 """Budgets as task parameters: agent count, total budget and split.
 
-The task sets the sample's cost limit, and the swarm derives its cap from it, holding back 5% for calls in flight when it stops. Each member can check the budget with the `swarm_resources()` tool. For example, eight members with $1 each:
+The task sets the sample's cost limit, and the swarm derives its cap from it: what is left of the limit when the swarm starts, here all of it. Each member can check the budget with the `swarm_resources()` tool. For example, eight members with $1 each:
 
     inspect eval examples/budget_sweep.py --model openai/gpt-5-mini -T k=8 -T budget=8 -T split=equal
 
-A cost cap needs cost data for every member's model. Inspect has it for many models; configure the rest with `--model-cost-config`.
+This example sets a sample cost limit, so Inspect checks the task model's price before any sample runs. Inspect has it for many models; configure the rest with `--model-cost-config`.
 """
 
 from typing import Literal

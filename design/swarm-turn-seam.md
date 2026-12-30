@@ -92,10 +92,10 @@ An appended system message is a rewrite because react's compaction handler keeps
 
 ### Ending a member from outside the chain
 
-The chain is serial, so a callback can end the member only when its turn comes, and an earlier callback may wait indefinitely. `MemberHandle.end(origin=...)` ends the member without the other callers' cooperation. The first request wins and later ones change nothing; a request for an ended member changes nothing. It closes the member's lever with `ended by <origin>`, so its next model call is refused, and:
+The chain is serial, so a callback can end the member only when its turn comes, and an earlier callback may wait indefinitely. `MemberHandle.end(origin=...)` ends the member without the other callers' cooperation. The first request wins and later ones change nothing; a request for an ended member changes nothing. It closes the member's lever with `ended by <origin>`, so its model calls are refused unless cost metering is suspended ([swarm-limits.md Swarm nodes](swarm-limits.md#swarm-nodes), The closed-lever rule), and:
 
 - **Held**: it cancels the chain through the gate's own cancel scope. The waiting callback gets a cancellation, later ones do not run, and at the release the gate ends the member ([Stopping](#stopping)). Cancelling is only a request, so the gate also checks for a stop or an end request after every callback returns; a callback that calls `end()` and returns, or catches the cancellation, gets the same result.
-- **Mid-turn or in setup**: the closed lever refuses its next model call, and the gate ends the member at its next boundary. A turn can also end the loop with no boundary after it (a final submit tool already running, a `react(submit=False)` reply), so the member wrapper also reads the request when the agent returns.
+- **Mid-turn or in setup**: the closed lever refuses its model calls unless cost metering is suspended, and the gate ends the member at its next boundary. A turn can also end the loop with no boundary after it (a final submit tool already running, a `react(submit=False)` reply), so the member wrapper also reads the request when the agent returns.
 - **Pending**: the member wrapper reads the request as soon as the member is started, before its sandboxes, background owner, agent build or any model call, and runs none of them.
 - **Draining its background work** after its agent returned: the drain's own grace bounds it, and the member wrapper reads the request again after the drain (decision: Ransom, 2026-11-04).
 
