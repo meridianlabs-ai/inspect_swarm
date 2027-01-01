@@ -3,7 +3,7 @@
 ## [0.5.0](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.5...0.5.0) (2027-01-01)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * The `swarm_resumed` analysis column is removed from `SwarmColumns`. The ledger (now version 2) drops `resumed`, `final_cancelled`, `native_compaction_classes`, members' `background_cancelled` and meters' `suspended_cost`. `ended_by` no longer holds `operator` or `unknown`. Older inspect_swarm versions reject a version 2 ledger.
 
