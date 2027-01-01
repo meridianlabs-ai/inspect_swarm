@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.5.0](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.5...0.5.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* The `swarm_resumed` analysis column is removed from `SwarmColumns`. The ledger (now version 2) drops `resumed`, `final_cancelled`, `native_compaction_classes`, members' `background_cancelled` and meters' `suspended_cost`. `ended_by` no longer holds `operator` or `unknown`. Older inspect_swarm versions reject a version 2 ledger.
+
+### Security
+
+* **release:** publish only releases that pass the Release Please checks ([#299](https://github.com/meridianlabs-ai/inspect_swarm/issues/299)) ([253408d](https://github.com/meridianlabs-ai/inspect_swarm/commit/253408da574b3a2395250cfce6de784b5d5ce710))
+
+
+### Features
+
+* derive cost and token caps without a reserve ([#273](https://github.com/meridianlabs-ai/inspect_swarm/issues/273)) ([02e5112](https://github.com/meridianlabs-ai/inspect_swarm/commit/02e51127ba36f5b8667c41ca5b8d6960ee5438d1))
+* hold sample limits in the swarm runtime ([#269](https://github.com/meridianlabs-ai/inspect_swarm/issues/269)) ([d18fe18](https://github.com/meridianlabs-ai/inspect_swarm/commit/d18fe180ae308838c665bcbf04e0c64eb94a2ae8))
+
+
+### Bug Fixes
+
+* drop the swarm's start-time cost-data check ([#312](https://github.com/meridianlabs-ai/inspect_swarm/issues/312)) ([5f54588](https://github.com/meridianlabs-ai/inspect_swarm/commit/5f54588792495020961bbf5f97194e668cbeb0a1))
+* judge ledger completeness per call, drop fields and swarm_resumed, and narrow ended_by to held limits ([#301](https://github.com/meridianlabs-ai/inspect_swarm/issues/301)) ([2529c37](https://github.com/meridianlabs-ai/inspect_swarm/commit/2529c3768c66b6035ff2bb41676945412cd574f0))
+* require inspect-ai 0.3.298 and drop the stale working-limit warning ([#289](https://github.com/meridianlabs-ai/inspect_swarm/issues/289)) ([1f20bc0](https://github.com/meridianlabs-ai/inspect_swarm/commit/1f20bc0ca127c03b67fc924187c838e4d6ca2899))
+* swarms derive no caps after the solvers ([#300](https://github.com/meridianlabs-ai/inspect_swarm/issues/300)) ([e9612f0](https://github.com/meridianlabs-ai/inspect_swarm/commit/e9612f0f609607ac7293bf48226e4cfccfa05dc8))
+
 ## [0.4.5](https://github.com/meridianlabs-ai/inspect_swarm/compare/0.4.4...0.4.5) (2026-12-09)
 
 
