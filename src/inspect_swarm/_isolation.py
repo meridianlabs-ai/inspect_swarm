@@ -70,7 +70,7 @@ def users(
 ) -> UserIsolation:
     """Run each member as its own Linux user in one shared sandbox.
 
-    When the swarm starts, before any member does, it creates a non-root user `swarm-<member>` for each member, with a new private home directory (the image's `/etc/skel` is not copied), sets up the read-write shares, checks the read-only ones, and checks that the boundaries hold by running commands as the members. It refuses to start if any check fails. Each member then runs inside a sandbox identity scope, so that the built-in tools that run commands in the sandbox (`bash()`, `python()`, `bash_session()`, `text_editor()`, `grep()`, `list_files()` and the `read_file()` tool) run as its user and start in its home. Custom tools' `exec()`, `read_file()` and `write_file()` calls that name no user also run as the member. Raw `exec()` calls keep the sandbox's working directory unless they pass `cwd`; use absolute paths for raw file calls. Its preamble tells it its user and directories.
+    When the swarm starts, before any member does, it creates a non-root user `swarm-<member>` for each member, with a new private home directory (the image's `/etc/skel` is not copied), sets up the read-write shares, checks the read-only ones, and checks that the boundaries hold by running commands as the members. It refuses to start if any check fails. Each member then runs inside a sandbox identity scope, so that the built-in tools that run commands in the sandbox (`bash()`, `python()`, `bash_session()`, `text_editor()`, `grep()`, `list_files()` and the `read_file()` tool) run as its user and start in its home, or in its clone with the `git` channel; `$HOME` stays the same. Custom tools' `exec()`, `read_file()` and `write_file()` calls that name no user also run as the member. Raw `exec()` calls keep the sandbox's working directory unless they pass `cwd`; use absolute paths for raw file calls. Its preamble tells it its user and directories.
 
     When a member ends, the swarm kills every process still running as its user, and records what it found in the member's result (`MemberResult.reap`). If processes survive, or the sandbox does not answer, the result record's `isolation_incomplete` is `True`. When the swarm ends, it records who owns the files in the read-write shares and in `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock` and the other world-writable directories on the root filesystem, as a `census` evidence event.
 
@@ -90,7 +90,7 @@ def users(
 
     Args:
         sandbox: The sandbox environment the members share, by its name in the sample. `default` is the sample's default sandbox.
-        home: Each member's private directory, which is also its `$HOME` and where its tools start. `{member}` stands for the member's name and must be in the last path component.
+        home: Each member's private directory, which is also its `$HOME` and where its tools start (in its clone with the `git` channel). `{member}` stands for the member's name and must be in the last path component.
         shared: The directories every member shares, each read-write (`rw`) or read-only (`ro`). A `rw` share's files stay group-writable whatever a member's umask, through a default ACL. A `ro` share is used as it is. Directories that do not exist are created.
         peers: `none`: only the member can read its home. `read`: every member can read every other member's home, but not change it.
 
@@ -233,13 +233,15 @@ def check_isolated_roster(
         )
 
 
-# A member's Linux user, set up when the swarm started, and the sandbox it is in.
+# A member's Linux user, set up when the swarm started, the sandbox it is in, and the
+# directory its tools start in when not its home (its clone, with the git channel).
 @dataclass(frozen=True)
 class MemberIdentity:
     user: str
     uid: int
     home: str
     sandbox: str
+    cwd: str | None = None
 
 
 # A directory the census counts the owners of the entries in: a rw share, one of the
@@ -271,13 +273,15 @@ def member_home(isolation: UserIsolation, name: str) -> str:
 
 
 # The member's identity scope: the built-in tools' sandbox commands run as its user,
-# starting in its home.
+# starting in its `cwd`, or else its home.
 @contextmanager
 def member_identity(identity: MemberIdentity | None) -> Generator[None, None, None]:
     if identity is None:
         yield
         return
-    with sandbox_identity(identity.user, cwd=identity.home, sandbox=identity.sandbox):
+    with sandbox_identity(
+        identity.user, cwd=identity.cwd or identity.home, sandbox=identity.sandbox
+    ):
         yield
 
 
@@ -571,6 +575,52 @@ check_chain() {
   done
 }
 """
+
+# The git channel's check of the task's directory under users isolation, run in the
+# default sandbox as its default user, who seeds the hub and makes the final write
+# there: that user is root, and the task's history is stored in `path/.git/objects`
+# itself, with no symbolic link there and no alternates file naming another store, so
+# that members' clones read only history the read-only share's checks cover. Isolation's
+# setup has already checked `path` as a read-only share: no member can write there.
+# $1 path
+_GIT_PATH = (
+    _PRELUDE
+    + r"""
+path=$1
+uid=$(id -u) || fail "could not read the default user's id"
+[ "$uid" = 0 ] || fail "the default sandbox's default user is uid $uid, and under users isolation it must be root, which seeds the channel and writes the result there"
+objects=$path/.git/objects
+stored="under users isolation the task's history must be stored in $objects itself, which the read-only share's checks cover"
+[ ! -L "$objects" ] || fail "$stored, and $objects is a symbolic link"
+if [ -d "$objects" ]; then
+  if [ -e "$objects/info/alternates" ] || [ -L "$objects/info/alternates" ]; then
+    fail "$stored, and $objects/info/alternates borrows objects from another store (as git clone --shared or --reference makes); run git repack -a -d in $path and remove that file"
+  fi
+  linked=$(find -P "$objects" -type l -printf '%p' -quit 2>&1) \
+    || fail "could not scan all of $objects: $(printf '%s' "$linked" | head -n 1)"
+  [ -z "$linked" ] || fail "$stored, and $linked is a symbolic link"
+fi
+"""
+)
+
+
+# Refuses, under users isolation, a default sandbox whose default user is not root, or
+# task history kept outside `path/.git/objects` (see _GIT_PATH); `timeout` bounds the
+# check. A failure to run it names the path.
+async def check_git_path(env: SandboxEnvironment, path: str, timeout: int) -> None:
+    try:
+        result = await privileged_shell(
+            env, _GIT_PATH, path, user=None, timeout=timeout
+        )
+    except Exception as ex:
+        raise RuntimeError(
+            f"git channel: could not check {path!r} in the default sandbox: {type(ex).__name__}: {ex}"
+        ) from ex
+    if not result.success:
+        raise RuntimeError(
+            f"git channel: {path!r} in the default sandbox: {_message(result)}."
+        )
+
 
 # Creates the group, the users and their homes, and prepares the rw shares. It runs once
 # per sandbox, before any member exists, so no member can change a share while it does.
